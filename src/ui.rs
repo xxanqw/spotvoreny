@@ -725,7 +725,11 @@ impl Spot {
                 .gap(px(16.))
                 .child(gradient(180., 0x20362eff, 0x121212ff))
                 .child(bold("Spotvoreny", 36., INK))
-                .child(label("Увійди, щоб побачити свою медіатеку", 15., SUB))
+                .child(label(
+                    "Підключи власний застосунок Spotify Web API",
+                    15.,
+                    SUB,
+                ))
                 .child(
                     clickable("signin", Cmd::Login, cx)
                         .debug_selector(|| "signin".into())
@@ -1375,6 +1379,65 @@ impl Spot {
             .child(label(format!("{} · {}", t.artist, t.album), 17., SUB))
     }
 
+    fn web_api_dialog(&self, cx: &Cx) -> Div {
+        let field =
+            |name: &'static str, selector: &'static str, entry: &Entity<TextInput>, copy: bool| {
+                col()
+                    .w_full()
+                    .gap(px(5.))
+                    .flex_none()
+                    .child(bold(name, 13., INK))
+                    .child(
+                        row()
+                            .debug_selector(|| selector.into())
+                            .w_full()
+                            .h(px(38.))
+                            .rounded(px(5.))
+                            .bg(rgb(0x121212))
+                            .px(px(10.))
+                            .border_1()
+                            .border_color(rgb(0x505050))
+                            .child(div().h_full().min_w_0().flex_1().child(entry.clone()))
+                            .when(copy, |s| {
+                                s.child(
+                                    action("copy-redirect", Cmd::CopyRedirect, cx)
+                                        .px(px(6.))
+                                        .h(px(28.))
+                                        .child(bold("Копіювати", 12., GREEN)),
+                                )
+                            }),
+                    )
+            };
+        let busy = self.live.as_ref().is_some_and(|l| l.busy);
+        let card=col().id("web-api").occlude().w(px(484.)).bg(rgb(0x202020)).p(px(22.)).gap(px(12.)).rounded(px(12.)).shadow_lg()
+            .child(row().w_full().gap(px(10.)).child(icon("spotify",22.,GREEN)).child(bold("Spotify Web API",21.,INK)).child(space()).child(button("close-api","close",18.,SUB,Cmd::Close,cx)))
+            .when(busy,|s|s.child(label("Очікуємо на підтвердження Spotify…",15.,SUB)).child(pill("cancel-login","Скасувати",false,Cmd::Close,cx)))
+            .when(!busy,|s|s
+                .child(row().gap(px(6.)).child(label("Створи застосунок у",13.,SUB)).child(clickable("api-dashboard",Cmd::WebDashboard,cx).child(bold("Spotify Dashboard ↗",13.,GREEN))))
+                .child(field("Client ID","web-id",&self.web.id,false))
+                .child(field("Client Secret","web-secret",&self.web.secret,false))
+                .child(field("Redirect URI","web-redirect",&self.web.redirect,true))
+                .child(div().w_full().text_size(px(13.)).line_height(px(17.)).text_color(rgb(if self.web.error.is_some(){0xff9b93}else{SUB})).child(self.web.error.unwrap_or("Додай таку саму адресу в Redirect URIs у Dashboard. Ключ Soloist налаштовується окремо.")))
+                .child(clickable("authorize",Cmd::Authorize,cx).debug_selector(||"authorize".into()).h(px(42.)).w_full().justify_center().rounded_full().bg(rgb(GREEN)).hover(|e|e.bg(rgb(0x39e777))).child(bold("Увійти через Spotify",15.,0))));
+        row()
+            .absolute()
+            .inset_0()
+            .justify_center()
+            .child(
+                div()
+                    .id("web-mask")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x000000aa))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| s.dispatch(Cmd::Close, w, cx)),
+                    ),
+            )
+            .child(card)
+    }
+
     fn overlay(&mut self, menu: Popup, width: f32, height: f32, cx: &Cx) -> Div {
         let p = &self.player;
         let modal = matches!(menu, Popup::Edit(_) | Popup::Settings);
@@ -1382,6 +1445,7 @@ impl Spot {
         let mut note = None;
         let mut custom_note = None;
         let title = match menu {
+            Popup::WebApi => return self.web_api_dialog(cx),
             Popup::Settings => {
                 lines.push((
                     "compact",
@@ -1406,8 +1470,8 @@ impl Spot {
                             false,
                         ))
                     }
-                    note = Some(if l.session {
-                        "Spotify Web API · librespot"
+                    note = Some(if !l.profile.is_empty() {
+                        "Spotify Web API · Вийди, щоб змінити застосунок"
                     } else {
                         "Вхід через браузер · Spotify Web API"
                     });

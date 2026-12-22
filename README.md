@@ -1,6 +1,6 @@
 # Spotvoreny
 
-An unofficial Ukrainian-language Spotify client for Linux, written in Rust and GPUI 0.2.2. Soloist owns audio playback. The account connection uses librespot and the Spotify Web API. Live mode is the default.
+An unofficial Ukrainian-language Spotify client for Linux, written in Rust and GPUI 0.2.2. Soloist owns audio playback. The account connection uses your own Spotify Web API application. Optional metadata comes from librespot. Live mode is the default.
 
 ## Arch Linux / KDE
 
@@ -15,11 +15,19 @@ For a standalone executable, run `cargo build --release --locked`. The app embed
 
 ## First run
 
-1. Click **Увійти в Spotify** and sign in in your browser. The app uses OAuth authorization code with PKCE and a temporary loopback callback on `http://127.0.0.1:8898/login`. Leave port 8898 free. The refresh token is saved through the system Secret Service when available. Without an unlocked keyring you may have to sign in again on restart.
-2. Open **Налаштувати Soloist** or the devices button at bottom right. Generate your own [Soloist API key](https://developer.spotify.com/dashboard/soloist) with a Premium account. Copy it, click **Вставити ключ із буфера**, then clear it from your clipboard history. The app reads the clipboard only for this action and sends the key to the local Soloist setup command over stdin. Never put a key in source code or a bug report.
-3. When Soloist starts, open Spotify on the same local network and choose **Spotvoreny** in Spotify Connect. Use the same account for both connections. Spotify Connect restores pairing from the Soloist data directory on subsequent launches. Signing out of the media library clears its OAuth login independently of Soloist pairing.
+1. Create a Web API application in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard). Under **Redirect URIs**, register `http://127.0.0.1:8888/callback` and save. If that port is in use, choose another port in both places. The app accepts HTTP loopback callbacks on an explicit IP and port, including IPv6. Spotify rejects `localhost`.
+2. Click **Увійти в Spotify** in Spotvoreny. Enter that application's **Client ID**, **Client Secret** and the exact **Redirect URI**. The **Копіювати** button copies the URI. You can optionally prefill the ID with `SPOTVORENY_CLIENT_ID`. There is no built-in Spotify Desktop ID or fallback account.
+3. Click **Увійти через Spotify**. Approve access in the browser and return to Spotvoreny. The app listens only on the configured loopback address while you sign in. Escape cancels the attempt.
+4. Open **Налаштувати Soloist** or the devices button at bottom right. Generate your own [Soloist API key](https://developer.spotify.com/dashboard/soloist) with a Premium account. Copy it, click **Вставити ключ із буфера**, then clear it from your clipboard history. The app reads the clipboard only for this action and sends the key to the local Soloist setup command over stdin. Never put a key in source code or a bug report.
+5. When Soloist starts, open Spotify on the same local network and choose **Spotvoreny** in Spotify Connect. Use the same account for both connections. Spotify Connect restores pairing from the Soloist data directory on subsequent launches. Signing out of the media library clears its OAuth login independently of Soloist pairing.
 
-By default the account flow uses the client ID from librespot's Linux configuration. Spotify can restrict available scopes, tracks and playlists. To use your own developer application, register the exact redirect URI above, then run `SPOTVORENY_CLIENT_ID=your_client_id cargo run --locked`. This public client ID is separate from the Soloist key. No client secret is needed.
+### How sign-in works
+
+Spotvoreny uses the [Authorization Code flow](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-flow) for a personally configured app. The local client sends your app credentials to Spotify's token endpoint with HTTP Basic authentication for both code exchange and refresh. The browser receives the public Client ID and a random state value. A successful `GET /v1/me` identifies the signed-in user. Spotify controls access. Spotvoreny does not check the subscription tier.
+
+Keep the Client Secret private. Each person should configure their own app. Never bundle a shared secret in a distributed binary. For a general-purpose public desktop client Spotify recommends [PKCE](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow). Here, the secret and refresh token are saved together through the system Secret Service only after successful sign-in. If the keyring is unavailable, the session is memory-only. Sign out via the profile menu to remove saved credentials and switch applications. Old login entries from the previous client are ignored.
+
+The library does not wait for librespot. Artist details and lyrics can start a separate metadata process on demand. It receives only the public client ID and short-lived access token through a private pipe. Failure of this optional session leaves Web API login and Soloist independent.
 
 ## Playback and updates
 
@@ -59,6 +67,6 @@ cargo build --locked
 
 Demo mode opens a local Night Drive catalog and uses simulated playback without account or network access. Only the demo stores playlists in `$XDG_STATE_HOME/spotvoreny/demo-v1.json` or `~/.local/state/spotvoreny/demo-v1.json`.
 
-GPUI tests exercise layout, transport commands, stale metadata and virtualization of 100,000 rows. The WebSocket test uses a local test server. The opt-in archive test downloads the official Linux build to a temporary directory and runs its version check. These tests do not require a Spotify account or play audio.
+GPUI tests exercise layout, transport commands, stale metadata and virtualization of 100,000 rows. The WebSocket and callback tests use local test servers. OAuth tests check the authorization URL, code exchange and token refresh with mock credentials. The opt-in archive test downloads the official Linux build to a temporary directory and runs its version check. These tests do not require a Spotify account or play audio.
 
 The text input adapts the GPUI Apache-2.0 example. See [LICENSE-input](LICENSE-input). Inter subsets are distributed under the [SIL Open Font License](assets/OFL.txt). Spotify names and marks belong to their respective owners.

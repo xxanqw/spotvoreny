@@ -16,7 +16,7 @@ pub struct Live {
     index: HashMap<String, Id>,
     pub profile: String,
     pub busy: bool,
-    pub session: bool,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     pub results: Option<(String, Vec<Id>)>,
     pub panel: Option<Panel>,
     pub card: Option<account::Card>,
@@ -65,7 +65,7 @@ impl Live {
             api,
             index: HashMap::new(),
             profile: String::new(),
-            session: false,
+            cancel: None,
             busy: false,
             status: Default::default(),
             results: None,
@@ -78,6 +78,12 @@ impl Live {
         }
     }
 
+    fn login(&mut self, login: auth::Login) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cancel = Some(tx);
+        self.busy = true;
+        self.request(Request::Login(login, rx));
+    }
     pub fn request(&self, job: Request) {
         let _ = self.api.send(job);
     }
@@ -246,18 +252,26 @@ impl Spot {
             }
         })
         .detach();
-        let saved = cx.read_credentials(&account::keyring());
+        let saved = cx.read_credentials(auth::KEYRING);
         cx.spawn(async move |weak, cx| {
             if let Ok(Some((_, data))) = saved.await
-                && let Ok(token) = String::from_utf8(data)
+                && let Ok(login) = serde_json::from_slice::<auth::Login>(&data)
+                && login.validate().is_ok()
+                && login.refresh.is_some()
             {
                 let _ = weak.update(cx, |s, cx| {
                     if let Some(l) = s.live.as_mut()
                         && l.profile.is_empty()
                         && !l.busy
+                        && !s.web.opened
                     {
-                        l.busy = true;
-                        l.request(Request::Login(Some(token)));
+                        s.web
+                            .id
+                            .update(cx, |input, cx| input.set(&login.client_id, cx));
+                        s.web
+                            .redirect
+                            .update(cx, |input, cx| input.set(&login.redirect, cx));
+                        l.login(login);
                         cx.notify()
                     }
                 });
@@ -316,8 +330,11 @@ impl Spot {
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
         match reply {
-            Reply::Token(token) => {
-                let task = cx.write_credentials(&account::keyring(), "spotify", token.as_bytes());
+            Reply::Save(login) => {
+                let Ok(bytes) = serde_json::to_vec(&login) else {
+                    return;
+                };
+                let task = cx.write_credentials(auth::KEYRING, "spotify", &bytes);
                 cx.spawn(async move |weak, cx| {
                     if task.await.is_err() {
                         let _ = weak.update(cx, |s, cx| {
@@ -328,23 +345,31 @@ impl Spot {
                 })
                 .detach()
             }
-            Reply::Profile(name, session) => {
+            Reply::Profile(name) => {
                 l.profile = name;
-                l.session = session;
+                l.cancel = None;
+                self.web.error = None;
+                if self.popup == Some(Popup::WebApi) {
+                    self.popup = None
+                }
                 l.busy = false;
                 for collection in [Collection::Library, Collection::Recent, Collection::Liked] {
                     l.request(Request::Load(collection, 0))
                 }
                 l.details(p.track());
             }
-            Reply::LoginFailed => {
+            Reply::LoginFailed(message) => {
                 l.busy = false;
-                self.message("Не вдалося увійти. Перевір Client ID та порт 8898.")
+                l.cancel = None;
+                self.web.error = Some(message);
+                if self.popup != Some(Popup::WebApi) {
+                    self.message(message)
+                }
             }
             Reply::LoggedOut => {
                 l.profile.clear();
                 l.busy = false;
-                l.session = false;
+                l.cancel = None;
                 l.index.clear();
                 l.results = None;
                 l.card = None;
@@ -360,7 +385,16 @@ impl Spot {
                 self.forward.clear();
                 self.popup = None;
                 self.change(Page::Home, cx);
-                cx.delete_credentials(&account::keyring()).detach()
+                let task = cx.delete_credentials(auth::KEYRING);
+                cx.spawn(async move |weak, cx| {
+                    if task.await.is_err() {
+                        let _ = weak.update(cx, |s, cx| {
+                            s.message("Не вдалося видалити дані входу із системного сховища");
+                            cx.notify()
+                        });
+                    }
+                })
+                .detach()
             }
             Reply::Failure(msg) => {
                 l.loading = false;
@@ -525,10 +559,49 @@ impl Spot {
         let auth = l.status.logged_in;
         match cmd {
             Login => {
-                if !l.busy {
-                    l.busy = true;
-                    l.request(Request::Login(None));
-                    self.message("Продовж вхід у браузері")
+                if l.profile.is_empty() {
+                    self.web.opened = true;
+                    self.popup = Some(Popup::WebApi);
+                    if !l.busy {
+                        self.web.id.focus_handle(cx).focus(w)
+                    }
+                }
+            }
+            WebDashboard => {
+                self.popup = Some(Popup::WebApi);
+                cx.open_url("https://developer.spotify.com/dashboard")
+            }
+            CopyRedirect => {
+                self.popup = Some(Popup::WebApi);
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    self.web.redirect.read(cx).content.trim().into(),
+                ));
+            }
+            Authorize if popup == Some(Popup::WebApi) => {
+                self.popup = popup;
+                if l.busy {
+                    return true;
+                }
+                match auth::Login::new(
+                    &self.web.id.read(cx).content,
+                    &self.web.secret.read(cx).content,
+                    &self.web.redirect.read(cx).content,
+                ) {
+                    Ok(login) => {
+                        self.web.clear_secret(cx);
+                        self.web.error = None;
+                        l.login(login)
+                    }
+                    Err(message) => {
+                        self.web.error = Some(message);
+                    }
+                }
+            }
+            Close if popup == Some(Popup::WebApi) => {
+                self.web.clear_secret(cx);
+                self.web.error = None;
+                if let Some(cancel) = l.cancel.take() {
+                    let _ = cancel.send(());
                 }
             }
             Logout => {
@@ -841,5 +914,44 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("queued-99999").is_some());
         assert!(cx.debug_bounds("queued-50000").is_none());
+    }
+    #[gpui::test]
+    fn web_api_login_dialog(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind);
+        let (l, _commands, jobs) = mock();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.live = Some(l);
+            s.page = Page::Home;
+            s
+        });
+        cx.simulate_resize(size(px(760.), px(490.)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let pos = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked()
+        };
+        click(cx, "signin");
+        assert!(jobs.is_empty());
+        assert!(cx.debug_bounds("authorize").unwrap().bottom() <= px(490.));
+        assert!(cx.debug_bounds("web-id").unwrap().top() > px(0.));
+        click(cx, "authorize");
+        assert!(jobs.is_empty());
+        click(cx, "web-id");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("0123456789abcdef0123456789abcdef");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("mock-secret");
+        cx.simulate_keystrokes("tab ctrl-a");
+        cx.simulate_input("http://127.0.0.1:9812/custom/path");
+        click(cx, "authorize");
+        let Ok(Request::Login(settings, mut cancel)) = jobs.try_recv() else {
+            panic!("missing login request")
+        };
+        assert_eq!(settings.redirect, "http://127.0.0.1:9812/custom/path");
+        assert!(spot.read_with(cx, |s, cx| s.web.secret.read(cx).content.is_empty()));
+        cx.simulate_keystrokes("escape");
+        assert!(cancel.try_recv().is_ok());
     }
 }

@@ -1,4 +1,6 @@
+mod auth;
 mod live;
+mod metadata;
 use scroll::{Motion, Pane};
 mod account;
 mod assets;
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Popup {
+    WebApi,
     Settings,
     Device,
     Sort,
@@ -26,6 +29,9 @@ enum Popup {
 }
 #[derive(Clone, Copy, Debug)]
 enum Command {
+    Authorize,
+    WebDashboard,
+    CopyRedirect,
     Login,
     Logout,
     Dashboard,
@@ -66,7 +72,45 @@ enum Command {
     Submit,
     AppendList,
 }
+struct WebForm {
+    id: Entity<TextInput>,
+    secret: Entity<TextInput>,
+    redirect: Entity<TextInput>,
+    error: Option<&'static str>,
+    opened: bool,
+}
+impl WebForm {
+    fn new(cx: &mut Context<Spot>) -> Self {
+        let id = cx.new(|cx| {
+            let mut field = TextInput::new("Client ID", cx);
+            if let Ok(value) = std::env::var("SPOTVORENY_CLIENT_ID") {
+                field.set(&value, cx)
+            }
+            field
+        });
+        let secret = cx.new(TextInput::secret);
+        let redirect = cx.new(|cx| {
+            let mut field = TextInput::new(auth::DEFAULT_URI, cx);
+            field.set(auth::DEFAULT_URI, cx);
+            field
+        });
+        Self {
+            id,
+            secret,
+            redirect,
+            error: None,
+            opened: false,
+        }
+    }
+    fn clear_secret(&self, cx: &mut App) {
+        self.secret.update(cx, |field, cx| {
+            field.reset();
+            cx.notify()
+        })
+    }
+}
 struct Spot {
+    web: WebForm,
     player: Player,
     page: Page,
     back: Vec<Page>,
@@ -116,6 +160,7 @@ impl Spot {
         })
         .detach();
         Self {
+            web: WebForm::new(cx),
             player,
             page: Page::List(0),
             back: vec![Page::Home],
@@ -302,6 +347,26 @@ impl Spot {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        if self.popup == Some(Popup::WebApi) {
+            match key {
+                "escape" => self.dispatch(Command::Close, w, cx),
+                "enter" if self.live.as_ref().is_some_and(|l| !l.busy) => {
+                    self.dispatch(Command::Authorize, w, cx)
+                }
+                "tab" if self.live.as_ref().is_some_and(|l| !l.busy) => {
+                    let fields = [&self.web.id, &self.web.secret, &self.web.redirect];
+                    let index = fields
+                        .iter()
+                        .position(|field| field.focus_handle(cx).is_focused(w))
+                        .unwrap_or_default();
+                    fields[(index + if e.keystroke.modifiers.shift { 2 } else { 1 }) % 3]
+                        .focus_handle(cx)
+                        .focus(w);
+                }
+                _ => (),
+            }
+            return;
+        }
         if key == "escape" {
             if self.popup.is_some() {
                 self.popup = None
@@ -340,6 +405,10 @@ impl Spot {
                 if self.search.focus_handle(cx).is_focused(w)
                     && let Some(l) = &self.live
                 {
+                    if l.profile.is_empty() {
+                        self.dispatch(Command::Login, w, cx);
+                        return;
+                    }
                     let term = self.search.read(cx).content.to_string();
                     if !term.trim().is_empty() {
                         l.request(account::Request::Search(term));
@@ -393,8 +462,8 @@ impl Spot {
             return;
         }
         match cmd {
-            Login | Logout | Dashboard | PasteKey | Update | Restart | Activate | Artist
-            | Lyrics | OpenArtist | OpenTrack(_) => {}
+            Login | Authorize | WebDashboard | CopyRedirect | Logout | Dashboard | PasteKey
+            | Update | Restart | Activate | Artist | Lyrics | OpenArtist | OpenTrack(_) => {}
             SeekMs(ms) => self.seek_ms(ms),
             Go(page) => self.go(page, cx),
             History(f) => self.travel(f, cx),
@@ -576,6 +645,15 @@ impl Spot {
     }
 }
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--metadata-worker")
+    {
+        if metadata::run().is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     Application::new()
         .with_assets(assets::Assets::new())
         .run(|cx: &mut App| {

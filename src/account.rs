@@ -1,31 +1,13 @@
 //! OAuth, library mutations and metadata. No audio backend or Connect player here.
+use crate::auth::Login;
 use crate::model::{Playlist, Track};
 use anyhow::{Context, Result, ensure};
-use librespot_core::{
-    Session, SpotifyId, SpotifyUri, authentication::Credentials, config::SessionConfig,
-};
-use librespot_metadata::{Artist, Lyrics, Metadata};
-use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, RedirectUrl, RefreshToken,
-    Scope, TokenResponse, TokenUrl, basic::BasicClient,
-};
-use reqwest::{Client, Method, Url};
+use oauth2::TokenResponse;
+use reqwest::{Client, Method};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    time::timeout,
-};
-
-const REDIRECT: &str = "http://127.0.0.1:8898/login";
 const API: &str = "https://api.spotify.com/v1";
-pub fn client_id() -> String {
-    std::env::var("SPOTVORENY_CLIENT_ID").unwrap_or_else(|_| SessionConfig::default().client_id)
-}
-pub fn keyring() -> String {
-    format!("https://accounts.spotify.com/spotvoreny/{}", client_id())
-}
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Collection {
@@ -35,7 +17,7 @@ pub enum Collection {
     List(String),
 }
 pub enum Request {
-    Login(Option<String>),
+    Login(Login, tokio::sync::oneshot::Receiver<()>),
     Logout,
     Load(Collection, usize),
     Search(String),
@@ -45,7 +27,7 @@ pub enum Request {
     Artist(String, String),
     Lyrics(String),
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
     pub name: String,
@@ -53,17 +35,18 @@ pub struct Card {
     pub bio: String,
     pub credits: Vec<(String, String)>,
 }
+#[derive(Serialize, Deserialize)]
 pub struct Words {
     pub lines: Vec<(u64, String)>,
     pub synced: bool,
     pub provider: String,
 }
 pub enum Reply {
-    Token(String),
-    Profile(String, bool),
+    Save(Login),
+    Profile(String),
     LoggedOut,
     Failure(String),
-    LoginFailed,
+    LoginFailed(&'static str),
     Lists(usize, Vec<Playlist>),
     Tracks(Collection, usize, Vec<Track>, bool),
     Results(String, Vec<Track>),
@@ -130,130 +113,76 @@ fn playlist(v: &Value) -> Option<Playlist> {
         tracks: vec![],
     })
 }
-fn callback(line: &str, state: &str) -> Option<String> {
-    let path = line.strip_prefix("GET ")?.split_whitespace().next()?;
-    if !path.starts_with("/login?") {
-        return None;
-    }
-    let url = Url::parse(&format!("http://127.0.0.1:8898{path}")).ok()?;
-    let value = |k: &str| {
-        url.query_pairs()
-            .find(|(key, _)| key == k)
-            .map(|(_, v)| v.into_owned())
-    };
-    (value("state")? == state).then(|| value("code").unwrap_or_default())
-}
-async fn login_code(url: Url, state: CsrfToken) -> Result<AuthorizationCode> {
-    let listener = TcpListener::bind("127.0.0.1:8898").await?;
-    tokio::task::spawn_blocking(move || open::that(url.as_str())).await??;
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut line = String::new();
-        if let Ok(Ok(_)) = timeout(
-            Duration::from_secs(3),
-            BufReader::new((&mut stream).take(8192)).read_line(&mut line),
-        )
-        .await
-            && let Some(code) = callback(&line, state.secret())
-        {
-            let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to Spotvoreny.").await;
-            ensure!(!code.is_empty(), "denied");
-            return Ok(AuthorizationCode::new(code));
-        }
-        let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-            .await;
-    }
-}
 struct Account {
     http: Client,
     access: String,
-    refresh: Option<String>,
+    login: Option<Login>,
     expires: Instant,
-    session: Option<Session>,
+    session: Option<crate::metadata::Worker>,
+    retry_after: Instant,
     events: flume::Sender<Reply>,
 }
+fn profile_name(me: &Value) -> Option<String> {
+    me["display_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or(me["id"].as_str())
+        .or(me["account_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
 impl Account {
-    async fn authenticate(&mut self, refresh: Option<String>) -> Result<()> {
-        let client = BasicClient::new(ClientId::new(client_id()))
-            .set_auth_uri(AuthUrl::new(
-                "https://accounts.spotify.com/authorize".into(),
-            )?)
-            .set_token_uri(TokenUrl::new(
-                "https://accounts.spotify.com/api/token".into(),
-            )?)
-            .set_redirect_uri(RedirectUrl::new(REDIRECT.into())?);
-        let token = if let Some(value) = refresh.as_ref() {
-            client
-                .exchange_refresh_token(&RefreshToken::new(value.clone()))
-                .request_async(&self.http)
-                .await?
+    fn clear(&mut self) {
+        self.login = None;
+        self.access.clear();
+        self.session = None;
+        self.retry_after = Instant::now();
+        self.expires = Instant::now()
+    }
+    async fn authenticate(
+        &mut self,
+        mut login: Login,
+        initial: bool,
+    ) -> std::result::Result<(), &'static str> {
+        let token = login.token(&self.http).await?;
+        let access = token.access_token().secret();
+        let name = if initial {
+            let res = self
+                .http
+                .get(format!("{API}/me"))
+                .bearer_auth(access)
+                .send()
+                .await
+                .map_err(|_| "Spotify Web API недоступний.")?;
+            if res.status() == 403 {
+                return Err("Перевір доступ акаунта до застосунку в Dashboard.");
+            }
+            let me = res
+                .error_for_status()
+                .map_err(|_| "Spotify відхилив запит профілю.")?
+                .json::<Value>()
+                .await
+                .map_err(|_| "Не вдалося прочитати профіль Spotify.")?;
+            Some(profile_name(&me).ok_or("Spotify не повернув профіль.")?)
         } else {
-            let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-            let (url,state)=client.authorize_url(CsrfToken::new_random)
-                .add_scopes("streaming user-read-private playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played".split_whitespace().map(|s|Scope::new(s.into())))
-                .set_pkce_challenge(challenge).url();
-            let code = timeout(Duration::from_secs(180), login_code(url, state)).await??;
-            client
-                .exchange_code(code)
-                .set_pkce_verifier(verifier)
-                .request_async(&self.http)
-                .await?
+            None
         };
-        self.access = token.access_token().secret().clone();
+        self.access = access.clone();
         self.expires = Instant::now()
             + token
                 .expires_in()
                 .unwrap_or(Duration::from_secs(3600))
                 .saturating_sub(Duration::from_secs(90));
-        self.refresh = token
-            .refresh_token()
-            .map(|t| t.secret().clone())
-            .or(refresh);
-        if let Some(t) = &self.refresh {
-            let _ = self.events.send(Reply::Token(t.clone()));
+        if let Some(refresh) = token.refresh_token() {
+            login.refresh = Some(refresh.secret().clone())
         }
-        Ok(())
-    }
-    async fn profile(&mut self) -> Result<()> {
-        let session = Session::new(
-            SessionConfig {
-                client_id: client_id(),
-                ..Default::default()
-            },
-            None,
-        );
-        let mut name = String::new();
-        if let Ok(Ok(())) = timeout(
-            Duration::from_secs(12),
-            session.connect(Credentials::with_access_token(self.access.clone()), false),
-        )
-        .await
-        {
-            name = session.username();
-            if let Ok(Ok(data)) = timeout(
-                Duration::from_secs(6),
-                session.spclient().get_user_profile(&name, Some(0), Some(0)),
-            )
-            .await
-                && let Ok(v) = serde_json::from_slice::<Value>(&data)
-                && let Some(display) = v["name"].as_str()
-            {
-                name = display.into()
-            }
-            self.session = Some(session);
+        if login.refresh.is_some() && (initial || token.refresh_token().is_some()) {
+            let _ = self.events.send(Reply::Save(login.clone()));
         }
-        if let Ok(me) = self.get("/me", &[]).await {
-            name = me["display_name"]
-                .as_str()
-                .or(me["id"].as_str())
-                .unwrap_or(&name)
-                .to_owned()
+        self.login = Some(login);
+        if let Some(name) = name {
+            let _ = self.events.send(Reply::Profile(name));
         }
-        ensure!(!name.is_empty(), "profile");
-        let _ = self
-            .events
-            .send(Reply::Profile(name, self.session.is_some()));
         Ok(())
     }
     async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
@@ -268,37 +197,25 @@ impl Account {
             .json()
             .await?)
     }
-    async fn artist(&self, uri: &str, artist: &str) -> Card {
+    async fn metadata(&mut self) -> Option<&mut crate::metadata::Worker> {
+        if self.session.is_none() && Instant::now() >= self.retry_after {
+            let login = self.login.as_ref()?;
+            self.session = crate::metadata::Worker::start(&login.client_id, &self.access)
+                .await
+                .ok();
+            self.retry_after = Instant::now() + Duration::from_secs(60);
+        }
+        self.session.as_mut()
+    }
+    async fn artist(&mut self, uri: &str, artist: &str) -> Card {
         let mut card = Card {
             id: artist.to_owned(),
             ..Default::default()
         };
-        if let Some(session) = &self.session
-            && let Ok(key) = SpotifyUri::from_uri(uri)
-            && let Ok(Ok(meta)) = timeout(
-                Duration::from_secs(6),
-                librespot_metadata::Track::get(session, &key),
-            )
-            .await
-        {
-            if let Some(first) = meta.artists.first() {
-                card.name = first.name.clone();
-                if card.id.is_empty() {
-                    card.id = first.id.to_id().unwrap_or_default()
-                }
-            }
-            for a in meta.artists_with_role.iter() {
-                let role = match a.role as i32 {
-                    1 => "Виконавець",
-                    2 => "За участі",
-                    3 => "Ремікс",
-                    4 => "Актор",
-                    5 => "Композитор",
-                    6 => "Диригент",
-                    7 => "Оркестр",
-                    _ => "Учасник",
-                };
-                card.credits.push((a.name.clone(), role.into()))
+        if let Some(worker) = self.metadata().await {
+            match worker.artist(uri, artist).await {
+                Ok(data) => card = data,
+                Err(_) => self.session = None,
             }
         }
         if !valid(&card.id)
@@ -307,54 +224,31 @@ impl Account {
         {
             card.id = string(&v["artists"][0]["id"])
         }
-        if valid(&card.id) {
-            if let Ok(v) = self.get(&format!("/artists/{}", card.id), &[]).await {
-                card.name = string(&v["name"]);
-                card.photo = art(&v["images"]);
-            }
-            if let Some(session) = &self.session
-                && let Ok(key) = SpotifyUri::from_uri(&format!("spotify:artist:{}", card.id))
-                && let Ok(Ok(meta)) =
-                    timeout(Duration::from_secs(6), Artist::get(session, &key)).await
-            {
-                if card.name.is_empty() {
-                    card.name = meta.name
-                }
-                if let Some(b) = meta.biographies.first() {
-                    card.bio = plain_text(&b.text)
-                }
-            }
+        if valid(&card.id)
+            && let Ok(v) = self.get(&format!("/artists/{}", card.id), &[]).await
+        {
+            card.name = string(&v["name"]);
+            card.photo = art(&v["images"]);
         }
         card
     }
-    async fn lyrics(&self, uri: &str) -> Option<Words> {
-        let id = SpotifyId::from_base62(track_id(uri)?).ok()?;
-        let data = timeout(
-            Duration::from_secs(10),
-            Lyrics::get(self.session.as_ref()?, &id),
-        )
-        .await
-        .ok()?
-        .ok()?
-        .lyrics;
-        let lines: Vec<_> = data
-            .lines
-            .into_iter()
-            .map(|l| (l.start_time_ms.parse().unwrap_or_default(), l.words))
-            .collect();
-        let synced = data.sync_type == librespot_metadata::lyrics::SyncType::LineSynced
-            && lines.windows(2).all(|p| p[0].0 <= p[1].0);
-        (!lines.is_empty()).then_some(Words {
-            lines,
-            synced,
-            provider: data.provider_display_name,
-        })
+    async fn lyrics(&mut self, uri: &str) -> Option<Words> {
+        match self.metadata().await?.lyrics(uri).await {
+            Ok(data) => data,
+            Err(_) => {
+                self.session = None;
+                None
+            }
+        }
     }
     async fn process(&mut self, job: Request) -> Result<Option<Request>> {
         use Request::*;
         if Instant::now() >= self.expires {
-            self.authenticate(Some(self.refresh.clone().context("login")?))
-                .await?
+            let login = self.login.clone().context("login")?;
+            ensure!(login.refresh.is_some(), "missing refresh token");
+            self.authenticate(login, false)
+                .await
+                .map_err(anyhow::Error::msg)?
         }
         let mut next = None;
         let reply = match job {
@@ -475,26 +369,6 @@ impl Account {
         Ok(next)
     }
 }
-fn plain_text(source: &str) -> String {
-    let mut tag = false;
-    source
-        .chars()
-        .filter(|c| match c {
-            '<' => {
-                tag = true;
-                false
-            }
-            '>' => {
-                tag = false;
-                false
-            }
-            _ => !tag,
-        })
-        .collect::<String>()
-        .replace("&amp;", "&")
-        .replace("&#39;", "'")
-        .replace("&quot;", "\"")
-}
 pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
     let (tx, rx) = flume::unbounded();
     let (events, replies) = flume::unbounded();
@@ -514,7 +388,8 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                 http,
                 session: None,
                 access: String::new(),
-                refresh: None,
+                login: None,
+                retry_after: Instant::now(),
                 expires: Instant::now(),
                 events,
             };
@@ -534,18 +409,20 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                     pages.retain(|pending| !matches!(pending,Request::Load(c,_) if c==list))
                 }
                 match job {
-                    Request::Login(token) => {
-                        if a.authenticate(token).await.is_err() || a.profile().await.is_err() {
-                            let _ = a.events.send(Reply::LoginFailed);
+                    Request::Login(settings, cancel) => {
+                        a.clear();
+                        pages.clear();
+                        let result = tokio::select! {
+                            _=cancel=>Err("Вхід скасовано."),
+                            res=a.authenticate(settings,true)=>res,
+                        };
+                        if let Err(message) = result {
+                            a.clear();
+                            let _ = a.events.send(Reply::LoginFailed(message));
                         }
                     }
                     Request::Logout => {
-                        if let Some(s) = a.session.take() {
-                            s.shutdown()
-                        }
-                        a.access.clear();
-                        a.refresh = None;
-                        a.expires = Instant::now();
+                        a.clear();
                         pages.clear();
                         let _ = a.events.send(Reply::LoggedOut);
                     }
@@ -574,13 +451,20 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
 mod tests {
     use super::*;
     #[test]
-    fn state_and_path() {
+    fn profile_uses_web_api_identity_without_subscription_fields() {
         assert_eq!(
-            callback("GET /login?state=ok&code=a%2Bb HTTP/1.1", "ok").as_deref(),
-            Some("a+b")
+            profile_name(&json!({"display_name":"Ivan"})).as_deref(),
+            Some("Ivan")
         );
-        assert!(callback("GET /login?state=wrong&code=a HTTP/1.1", "ok").is_none());
-        assert!(callback("GET /?state=ok&code=a HTTP/1.1", "ok").is_none());
+        assert_eq!(
+            profile_name(&json!({"display_name":null,"id":"user"})).as_deref(),
+            Some("user")
+        );
+        assert_eq!(
+            profile_name(&json!({"display_name":"","account_id":"user"})).as_deref(),
+            Some("user")
+        );
+        assert_eq!(profile_name(&json!({})), None);
     }
     #[test]
     fn handles_both_playlist_formats() {

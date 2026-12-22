@@ -25,6 +25,7 @@ actions!(
 );
 
 pub struct TextInput {
+    masked: bool,
     focus_handle: FocusHandle,
     pub content: SharedString,
     placeholder: SharedString,
@@ -37,6 +38,20 @@ pub struct TextInput {
 }
 
 impl TextInput {
+    pub fn secret(cx: &mut Context<Self>) -> Self {
+        Self {
+            masked: true,
+            ..Self::new("Client Secret", cx)
+        }
+    }
+    fn display_content(&self) -> SharedString {
+        // Client secrets contain ASCII only. Preserve byte offsets for GPUI selection.
+        if self.masked {
+            "*".repeat(self.content.len()).into()
+        } else {
+            self.content.clone()
+        }
+    }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
@@ -130,6 +145,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -137,6 +155,9 @@ impl TextInput {
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -263,7 +284,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(self.display_content()[range].to_string())
     }
 
     fn selected_text_range(
@@ -299,6 +320,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.masked && !new_text.is_ascii() {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -321,6 +345,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.masked && !new_text.is_ascii() {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -374,7 +401,7 @@ impl EntityInputHandler for TextInput {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
 
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_content() {
             return None;
         }
         let utf8_index = last_layout.index_for_x(line_point.x)?;
@@ -435,7 +462,7 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
+        let content = input.display_content();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
@@ -600,6 +627,7 @@ impl Focusable for TextInput {
 impl TextInput {
     pub fn new(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
         Self {
+            masked: false,
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder: placeholder.into(),
