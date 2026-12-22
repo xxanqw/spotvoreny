@@ -1,0 +1,327 @@
+{
+  "tracks": [
+    {
+      "title": "Nightcall",
+      "artist": "Kavinsky",
+      "album": "Nightcall",
+      "art": 0,
+      "seconds": 258,
+      "date": "19 груд. 2026"
+    },
+    {
+      "title": "Midnight City",
+      "artist": "M83",
+      "album": "Hurry Up, We’re Dreaming",
+      "art": 1,
+      "seconds": 243,
+      "date": "18 груд. 2026"
+    },
+    {
+      "title": "After Dark",
+      "artist": "Mr.Kitty",
+      "album": "Time",
+      "art": 2,
+      "seconds": 257,
+      "date": "16 груд. 2026"
+    },
+    {
+      "title": "A Real Hero",
+      "artist": "College, Electric Youth",
+      "album": "A Real Hero",
+      "art": 3,
+      "seconds": 267,
+      "date": "14 груд. 2026"
+    },
+    {
+      "title": "Under Your Spell",
+      "artist": "Desire",
+      "album": "II",
+      "art": 4,
+      "seconds": 296,
+      "date": "12 груд. 2026"
+    },
+    {
+      "title": "Sunset",
+      "artist": "The Midnight",
+      "album": "Endless Summer",
+      "art": 5,
+      "seconds": 326,
+      "date": "11 груд. 2026"
+    },
+    {
+      "title": "Odd Look",
+      "artist": "Kavinsky, The Weeknd",
+      "album": "Odd Look",
+      "art": 6,
+      "seconds": 252,
+      "date": "9 груд. 2026"
+    },
+    {
+      "title": "Resonance",
+      "artist": "HOME",
+      "album": "Odyssey",
+      "art": 7,
+      "seconds": 212,
+      "date": "7 груд. 2026"
+    },
+    {
+      "title": "Running in the Night",
+      "artist": "FM-84, Ollie Wride",
+      "album": "Atlas",
+      "art": 8,
+      "seconds": 270,
+      "date": "5 груд. 2026"
+    },
+    {
+      "title": "Intro",
+      "artist": "The xx",
+      "album": "xx",
+      "art": 9,
+      "seconds": 127,
+      "date": "4 груд. 2026"
+    },
+    {
+      "title": "A Walk",
+      "artist": "Tycho",
+      "album": "Dive",
+      "art": 10,
+      "seconds": 316,
+      "date": "2 груд. 2026"
+    },
+    {
+      "title": "Innerbloom",
+      "artist": "RÜFÜS DU SOL",
+      "album": "Bloom",
+      "art": 11,
+      "seconds": 578,
+      "date": "30 лист. 2026"
+    },
+    {
+      "title": "Do I Wanna Know?",
+      "artist": "Arctic Monkeys",
+      "album": "AM",
+      "art": 12,
+      "seconds": 272,
+      "date": "28 лист. 2026"
+    },
+    {
+      "title": "Genesis",
+      "artist": "Justice",
+      "album": "Cross",
+      "art": 13,
+      "seconds": 234,
+      "date": "27 лист. 2026"
+    },
+    {
+      "title": "Show Me How",
+      "artist": "Men I Trust",
+      "album": "Oncle Jazz",
+      "art": 14,
+      "seconds": 215,
+      "date": "25 лист. 2026"
+    },
+    {
+      "title": "Wait",
+      "artist": "M83",
+      "album": "Hurry Up, We’re Dreaming",
+      "art": 1,
+      "seconds": 343,
+      "date": "23 лист. 2026"
+    },
+    {
+      "title": "Pacific Coast Highway",
+      "artist": "Kavinsky",
+      "album": "OutRun",
+      "art": 0,
+      "seconds": 345,
+      "date": "21 лист. 2026"
+    },
+    {
+      "title": "Crystalline",
+      "artist": "The Midnight",
+      "album": "Nocturnal",
+      "art": 5,
+      "seconds": 362,
+      "date": "20 лист. 2026"
+    },
+    {
+      "title": "Teardrop",
+      "artist": "Massive Attack",
+      "album": "Mezzanine",
+      "art": 2,
+      "seconds": 330,
+      "date": "18 лист. 2026"
+    },
+    {
+      "title": "On Hold",
+      "artist": "The xx",
+      "album": "I See You",
+      "art": 9,
+      "seconds": 224,
+      "date": "16 лист. 2026"
+    },
+    {
+      "title": "A Moment Apart",
+      "artist": "ODESZA",
+      "album": "A Moment Apart",
+      "art": 7,
+      "seconds": 234,
+      "date": "14 лист. 2026"
+    },
+    {
+      "title": "Eyes",
+      "artist": "RÜFÜS DU SOL",
+      "album": "Solace",
+      "art": 11,
+      "seconds": 232,
+      "date": "13 лист. 2026"
+    },
+    {
+      "title": "Awake",
+      "artist": "Tycho",
+      "album": "Awake",
+      "art": 10,
+      "seconds": 284,
+      "date": "11 лист. 2026"
+    },
+    {
+      "title": "Outro",
+      "artist": "M83",
+      "album": "Hurry Up, We’re Dreaming",
+      "art": 1,
+      "seconds": 247,
+      "date": "9 лист. 2026"
+    }
+  ],
+  "playlists": [
+    {
+      "title": "Night Drive",
+      "art": 16,
+      "tracks": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23
+      ]
+    },
+    {
+      "title": "Deep Focus",
+      "art": 9,
+      "tracks": [
+        10,
+        20,
+        7,
+        9,
+        22,
+        23,
+        11
+      ]
+    },
+    {
+      "title": "Daily Rotation",
+      "art": 6,
+      "tracks": [
+        6,
+        3,
+        7,
+        1,
+        16,
+        2,
+        13,
+        12
+      ]
+    },
+    {
+      "title": "Sunset Radio",
+      "art": 5,
+      "tracks": [
+        5,
+        14,
+        10,
+        3,
+        19
+      ]
+    },
+    {
+      "title": "Dark Ambient",
+      "art": 4,
+      "tracks": [
+        4,
+        2,
+        9,
+        18,
+        11,
+        20
+      ]
+    },
+    {
+      "title": "Indie Things",
+      "art": 14,
+      "tracks": [
+        14,
+        12,
+        19,
+        3,
+        9,
+        2
+      ]
+    },
+    {
+      "title": "Електроніка",
+      "art": 13,
+      "tracks": [
+        13,
+        0,
+        20,
+        6,
+        7,
+        4,
+        8
+      ]
+    },
+    {
+      "title": "Slow Mornings",
+      "art": 10,
+      "tracks": [
+        10,
+        22,
+        21,
+        5,
+        14,
+        15
+      ]
+    }
+  ],
+  "liked": [
+    0,
+    2,
+    5,
+    6,
+    11,
+    12,
+    13,
+    16,
+    19,
+    23
+  ]
+}
