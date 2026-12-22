@@ -1,6 +1,12 @@
+mod live;
+use scroll::{Motion, Pane};
+mod account;
 mod assets;
+mod engine;
 mod input;
 mod model;
+mod scroll;
+mod soloist;
 mod ui;
 use gpui::{prelude::*, *};
 use input::TextInput;
@@ -20,6 +26,18 @@ enum Popup {
 }
 #[derive(Clone, Copy, Debug)]
 enum Command {
+    Login,
+    Logout,
+    Dashboard,
+    PasteKey,
+    Update,
+    Restart,
+    Activate,
+    Artist,
+    Lyrics,
+    OpenArtist,
+    OpenTrack(Id),
+    SeekMs(u64),
     Go(Page),
     History(bool),
     Fold,
@@ -64,17 +82,25 @@ struct Spot {
     large: bool,
     popup: Option<Popup>,
     anchor: Point<Pixels>,
-    scroll: ScrollHandle,
+    motion: [Motion; 5],
+    drag_scroll: Option<(Pane, Pixels, f32)>,
+    rows: Vec<Id>,
+    likes: std::collections::HashSet<Id>,
+    total: u64,
+    dirty: bool,
+    live: Option<live::Live>,
+    demo_ticks: u8,
     notice: Option<(String, std::time::Instant)>,
 }
 impl Spot {
     fn new(window: &mut Window, cx: &mut Context<Self>, player: Player) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let search = cx.new(|cx| TextInput::new("Пошук у Spotify", cx));
+        let search = cx.new(|cx| TextInput::new("Що хочеш послухати?", cx));
         let filter = cx.new(|cx| TextInput::new("Знайти трек", cx));
         let editor = cx.new(|cx| TextInput::new("Назва плейліста", cx));
         cx.observe(&search, |s, field, cx| {
+            s.invalidate();
             let empty = field.read(cx).content.is_empty();
             if !empty && s.page != Page::Search {
                 s.go(Page::Search, cx)
@@ -84,7 +110,11 @@ impl Spot {
             cx.notify()
         })
         .detach();
-        cx.observe(&filter, |_, _, cx| cx.notify()).detach();
+        cx.observe(&filter, |s, _, cx| {
+            s.invalidate();
+            cx.notify()
+        })
+        .detach();
         Self {
             player,
             page: Page::List(0),
@@ -101,14 +131,21 @@ impl Spot {
             large: false,
             popup: None,
             anchor: Point::default(),
-            scroll: ScrollHandle::new(),
+            motion: Default::default(),
+            drag_scroll: None,
+            rows: vec![],
+            likes: Default::default(),
+            total: 0,
+            dirty: true,
+            live: None,
+            demo_ticks: 0,
             notice: None,
         }
     }
     fn timer(cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             loop {
-                Timer::after(Duration::from_secs(1)).await;
+                Timer::after(Duration::from_millis(250)).await;
                 if weak
                     .update(cx, |s, cx| {
                         if s.notice
@@ -119,7 +156,28 @@ impl Spot {
                             cx.notify()
                         }
                         if s.player.playing {
-                            s.player.tick();
+                            if let Some(l) = &s.live {
+                                let next = l
+                                    .status
+                                    .seconds(true)
+                                    .unwrap_or(s.player.position)
+                                    .min(s.player.track().seconds);
+                                if next == s.player.position && l.panel != Some(live::Panel::Lyrics)
+                                {
+                                    return;
+                                }
+                                s.player.position = next;
+                            } else {
+                                s.demo_ticks += 1;
+                                if s.demo_ticks < 4 {
+                                    return;
+                                }
+                                s.demo_ticks = 0;
+                                s.player.tick();
+                                if matches!(s.page, Page::Recent | Page::Home) {
+                                    s.dirty = true
+                                }
+                            }
                             cx.notify()
                         }
                     })
@@ -134,7 +192,28 @@ impl Spot {
     fn message(&mut self, txt: &str) {
         self.notice = Some((txt.into(), std::time::Instant::now()))
     }
+    fn invalidate(&mut self) {
+        self.dirty = true;
+        self.motion[0].reset()
+    }
+    fn refresh(&mut self, cx: &App) {
+        if !self.dirty {
+            return;
+        }
+        self.rows = self.visible(cx);
+        self.total = self
+            .rows
+            .iter()
+            .map(|&id| u64::from(self.player.tracks[id].seconds))
+            .sum();
+        self.likes = self.player.prefs.liked.iter().copied().collect();
+        self.dirty = false
+    }
     fn save(&mut self) {
+        self.dirty = true;
+        if self.live.is_some() {
+            return;
+        }
         if let Err(err) = self.player.prefs.save() {
             eprintln!("{err}");
             self.message("Не вдалося зберегти зміни")
@@ -148,6 +227,26 @@ impl Spot {
         } else {
             ""
         };
+        if let Some(l) = &self.live {
+            if self.page == Page::Search {
+                if let Some((q, ids)) = &l.results
+                    && q == term
+                {
+                    return self
+                        .player
+                        .filter_ids(ids.clone(), "", self.sort, self.desc);
+                }
+                return self.player.filter_ids(
+                    (1..self.player.tracks.len()).collect(),
+                    term,
+                    self.sort,
+                    self.desc,
+                );
+            }
+            if self.page == Page::Library {
+                return vec![];
+            }
+        }
         self.player.ids(self.page, term, self.sort, self.desc)
     }
     fn page_title(&self, page: Page) -> &str {
@@ -162,7 +261,14 @@ impl Spot {
     }
     fn change(&mut self, to: Page, cx: &mut Context<Self>) {
         self.page = to;
-        self.scroll = ScrollHandle::new();
+        self.invalidate();
+        if let (Some(l), Page::List(i)) = (&mut self.live, to) {
+            l.loading_list = Some(l.list_id(&self.player, i));
+            l.request(account::Request::Load(
+                account::Collection::List(l.list_id(&self.player, i)),
+                0,
+            ));
+        }
         self.filter_open = false;
         self.filter.update(cx, |f, _| f.reset());
         if to != Page::Search {
@@ -203,11 +309,15 @@ impl Spot {
                 self.large = false
             } else if self.filter_open {
                 self.filter_open = false;
+                self.invalidate();
                 self.filter.update(cx, |f, _| f.reset())
             } else if self.page == Page::Search {
                 self.travel(false, cx)
             } else {
-                self.queue = false
+                self.queue = false;
+                if let Some(l) = &mut self.live {
+                    l.panel = None
+                }
             }
             self.focus.focus(w);
             cx.notify();
@@ -227,20 +337,42 @@ impl Spot {
         }
         if !self.focus.is_focused(w) {
             if key == "enter" {
+                if self.search.focus_handle(cx).is_focused(w)
+                    && let Some(l) = &self.live
+                {
+                    let term = self.search.read(cx).content.to_string();
+                    if !term.trim().is_empty() {
+                        l.request(account::Request::Search(term));
+                        self.message("Пошук у Spotify…");
+                        cx.notify()
+                    }
+                }
                 self.focus.focus(w)
             }
             return;
         }
         match key {
+            "home" | "end" | "pageup" | "pagedown" => {
+                let m = &mut self.motion[Pane::Main as usize];
+                let step = f32::from(w.viewport_size().height) - 200.;
+                m.jump(match key {
+                    "home" => 0.,
+                    "end" => f32::MAX,
+                    "pageup" => m.y - step,
+                    _ => m.y + step,
+                });
+                cx.notify()
+            }
             "space" => self.dispatch(Command::Toggle, w, cx),
             "q" => self.dispatch(Command::Queue, w, cx),
             "right" | "left" => {
                 let p = &mut self.player;
-                p.position = if key == "right" {
+                let target = if key == "right" {
                     (p.position + 5).min(p.track().seconds - 1)
                 } else {
                     p.position.saturating_sub(5)
                 };
+                self.seek(target);
                 cx.notify()
             }
             _ => {}
@@ -251,6 +383,9 @@ impl Spot {
         let popup = self.popup.take();
         self.focus.focus(w);
         cx.notify();
+        if self.live.is_some() && self.live_command(cmd, popup, w, cx) {
+            return;
+        }
         if self.player.device == Device::Offline
             && matches!(cmd, Toggle | Start | Choose(_) | Next | Prev | QueueJump(_))
         {
@@ -258,6 +393,9 @@ impl Spot {
             return;
         }
         match cmd {
+            Login | Logout | Dashboard | PasteKey | Update | Restart | Activate | Artist
+            | Lyrics | OpenArtist | OpenTrack(_) => {}
+            SeekMs(ms) => self.seek_ms(ms),
             Go(page) => self.go(page, cx),
             History(f) => self.travel(f, cx),
             Fold => {
@@ -316,9 +454,15 @@ impl Spot {
             }
             Queue => {
                 self.large = false;
+                if let Some(l) = &mut self.live {
+                    l.panel = None
+                }
                 self.queue ^= true
             }
             Large => {
+                if let Some(l) = &mut self.live {
+                    l.panel = None
+                }
                 self.large ^= true;
                 self.queue = false
             }
@@ -355,6 +499,7 @@ impl Spot {
             }
             Filter => {
                 self.filter_open ^= true;
+                self.invalidate();
                 if self.filter_open {
                     self.filter.focus_handle(cx).focus(w)
                 } else {
@@ -363,9 +508,11 @@ impl Spot {
             }
             Sort(k) => {
                 self.desc = k == self.sort && !self.desc;
+                self.invalidate();
                 self.sort = k
             }
             Open(menu) => {
+                self.motion[Pane::Menu as usize].reset();
                 self.popup = Some(menu);
                 if let Popup::Edit(i) = menu {
                     let title = i
@@ -397,6 +544,9 @@ impl Spot {
                     } else {
                         let i = lists.len();
                         lists.push(Playlist {
+                            uri: String::new(),
+                            image: String::new(),
+                            owner: String::new(),
                             title,
                             art: 8,
                             tracks: vec![],
@@ -436,8 +586,13 @@ fn main() {
                 ])
                 .expect("packaged Inter fonts");
             input::bind(cx);
-            let mut player = Player::demo();
-            if let Some(prefs) = Preferences::read(player.tracks.len()) {
+            let demo = std::env::args().any(|arg| arg == "--demo");
+            let mut player = if demo {
+                Player::demo()
+            } else {
+                Player::empty()
+            };
+            if demo && let Some(prefs) = Preferences::read(player.tracks.len()) {
                 player.prefs = prefs;
                 player.order_from_preferences();
             }
@@ -455,7 +610,10 @@ fn main() {
                 },
                 |window, cx| {
                     cx.new(|cx| {
-                        let s = Spot::new(window, cx, player);
+                        let mut s = Spot::new(window, cx, player);
+                        if !demo {
+                            s.connect_live(cx)
+                        }
                         Spot::timer(cx);
                         s
                     })

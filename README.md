@@ -1,50 +1,64 @@
 # Spotvoreny
 
-A native desktop music player **UI prototype** for Linux, written in Rust with GPUI 0.2.2. The interface is in Ukrainian. There is no browser engine or separate web server.
+An unofficial Ukrainian-language Spotify client for Linux, written in Rust and GPUI 0.2.2. Soloist owns audio playback. The account connection uses librespot and the Spotify Web API. Live mode is the default.
 
-The app opens on **Night Drive**. A local demo catalog drives the track table, library, recent tracks, likes, search, queue, and now-playing view. Playback advances on a timer. **There is no audio output, Spotify authentication, network access or live Soloist connection.** The device menu simulates losing and restoring a connection without losing the queue or playback position.
+## Arch Linux / KDE
 
-## Run on Arch Linux
-
-Use a current stable Rust toolchain, a C/C++ toolchain, pkg-config, and a working Vulkan driver for your GPU. On a KDE system with drivers and Rust already installed, the usual build dependencies are
+Use a current stable Rust toolchain, a working Vulkan driver and a running audio session. On a Plasma desktop with Rust and drivers installed, the usual build dependencies are
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf fontconfig libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader
+sudo pacman -S --needed base-devel pkgconf fontconfig libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader xdg-utils
 cargo run --locked
 ```
 
-For a standalone executable, run `cargo build --release --locked`. The binary at `target/release/spotvoreny` embeds the fonts, illustrations, icons and catalog. It runs from any working directory.
+For a standalone executable, run `cargo build --release --locked`. The app embeds Inter, icons and demo artwork. Spotify Soloist is downloaded separately from Spotify.
+
+## First run
+
+1. Click **Увійти в Spotify** and sign in in your browser. The app uses OAuth authorization code with PKCE and a temporary loopback callback on `http://127.0.0.1:8898/login`. Leave port 8898 free. The refresh token is saved through the system Secret Service when available. Without an unlocked keyring you may have to sign in again on restart.
+2. Open **Налаштувати Soloist** or the devices button at bottom right. Generate your own [Soloist API key](https://developer.spotify.com/dashboard/soloist) with a Premium account. Copy it, click **Вставити ключ із буфера**, then clear it from your clipboard history. The app reads the clipboard only for this action and sends the key to the local Soloist setup command over stdin. Never put a key in source code or a bug report.
+3. When Soloist starts, open Spotify on the same local network and choose **Spotvoreny** in Spotify Connect. Use the same account for both connections. Spotify Connect restores pairing from the Soloist data directory on subsequent launches. Signing out of the media library clears its OAuth login independently of Soloist pairing.
+
+By default the account flow uses the client ID from librespot's Linux configuration. Spotify can restrict available scopes, tracks and playlists. To use your own developer application, register the exact redirect URI above, then run `SPOTVORENY_CLIENT_ID=your_client_id cargo run --locked`. This public client ID is separate from the Soloist key. No client secret is needed.
+
+## Playback and updates
+
+- Managed Linux installs live in `$XDG_DATA_HOME/spotvoreny/soloist`, falling back to `~/.local/share/spotvoreny/soloist`. Keep this directory private. Soloist owns the saved key, device session and audio cache.
+- Spotvoreny checks the [official archive](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates) at startup and every six hours after setup, using HTTP validators. Downloads use HTTPS. The updater extracts only the executable into a temporary file, checks its version and atomically replaces the installed file. A previous build is retained for rollback. Automatic restarts wait until playback pauses. A manually requested key replacement or restart interrupts playback.
+- The existing key survives updates. If you rotate it in the [dashboard](https://developer.spotify.com/dashboard/soloist), use the same clipboard action to save the replacement. See [Soloist authentication](https://developer.spotify.com/personal/documentation/soloist/concepts/authentication).
+- An existing standalone Soloist process can be used via `SPOTVORENY_SOLOIST_ADDR=127.0.0.1:9090 cargo run --locked` with its local WebSocket enabled. This setting disables managed startup and installation controls. Without a managed install the app also looks for Soloist's standard WebSocket files, then checks port 9090. External processes are never upgraded or stopped.
+- Only loopback addresses are accepted. [Soloist WebSocket](https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api) events supply track, queue, volume, options and timing. Selecting a playlist's play button starts its Spotify context. Clicking a single track sends its URI. Custom local sort order does not replace the Connect queue.
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
-| Ctrl+K | Focus global search |
-| Space | Play or pause the simulated transport |
-| Left / Right | Seek five seconds |
-| Q | Toggle queue |
-| Escape | Close a menu, search, artwork or queue |
-| Click a track | Start or toggle the track |
-| Right-click or … | Track actions, including adding to a playlist |
-| Click the playing cover | Toggle large artwork |
-| Click Soloist | Switch demo devices or test disconnection and recovery |
+| Ctrl+K | Search loaded tracks locally. Press Enter to search Spotify or open a Spotify track URI or URL |
+| Space / Left / Right | Play or pause / seek five seconds |
+| Q / Escape | Toggle queue / dismiss overlay |
+| Home / End / Page Up / Page Down | Navigate a long list |
+| Right-click or … | Track actions, including playlist and library changes |
+| Current track / microphone | Artist details / lyrics |
+| Click a timed line | Seek to that line |
+| Profile / devices | Account and density settings / Soloist setup |
 
-The playlist menu and settings toggle compact rows. The sidebar button collapses the navigation. The search icon inside a playlist filters just that list. Click a column heading again to reverse the sort.
+The library includes saved songs, recent plays and playlists. Changes to likes, creation and renaming of playlists, and adding or removing tracks are applied after Spotify confirms the write. Spotify may deny access to some playlists. The first page of online search shows up to ten tracks.
 
-Likes, playlist changes and layout preferences are stored in `$XDG_STATE_HOME/spotvoreny/demo-v1.json` or `~/.local/state/spotvoreny/demo-v1.json`. The player session and queue are in memory.
+The artist panel uses the [artist endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-artist) and optional metadata from librespot. Biography, contributor roles and line-synced or plain lyrics depend on what the session returns. Lyrics stay in memory. The public Web API does not expose SongDNA or lyrics. The credits panel cannot provide SongDNA's sample and cover relationships.
 
 ## Development
 
 ```sh
+cargo run --locked -- --demo
 cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked official_archive -- --ignored
 cargo build --locked
 ```
 
-- `src/main.rs` owns the GPUI window, navigation, commands, focus and demo clock.
-- `src/ui.rs` renders the player using GPUI elements and layout primitives.
-- `src/model.rs` implements demo playback, catalog queries and local preferences. A real playback backend should replace the timer and supply authoritative transport and queue events.
-- `src/input.rs` adapts GPUI's Apache-2.0 text input example. See [LICENSE-input](LICENSE-input).
-- `src/assets.rs` exposes the bundled artwork and SVG icons. Inter subsets are distributed under the [SIL Open Font License](assets/OFL.txt).
+Demo mode opens a local Night Drive catalog and uses simulated playback without account or network access. Only the demo stores playlists in `$XDG_STATE_HOME/spotvoreny/demo-v1.json` or `~/.local/state/spotvoreny/demo-v1.json`.
 
-Unofficial interface study. Demo artwork is illustrative. Spotify names and marks belong to their respective owners.
+GPUI tests exercise layout, transport commands, stale metadata and virtualization of 100,000 rows. The WebSocket test uses a local test server. The opt-in archive test downloads the official Linux build to a temporary directory and runs its version check. These tests do not require a Spotify account or play audio.
+
+The text input adapts the GPUI Apache-2.0 example. See [LICENSE-input](LICENSE-input). Inter subsets are distributed under the [SIL Open Font License](assets/OFL.txt). Spotify names and marks belong to their respective owners.

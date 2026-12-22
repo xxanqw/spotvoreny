@@ -5,8 +5,12 @@ use std::path::PathBuf;
 
 pub type Id = usize;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default, Clone)]
+#[serde(default)]
 pub struct Track {
+    pub uri: String,
+    pub image: String,
+    pub artist_id: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -16,6 +20,12 @@ pub struct Track {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Playlist {
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub owner: String,
     pub title: String,
     pub art: usize,
     pub tracks: Vec<Id>,
@@ -125,7 +135,7 @@ pub fn count(n: usize) -> String {
     format!("{n} {word}")
 }
 
-/// Local transport simulator. Catalog IDs index the immutable demo fixture.
+/// Track IDs index the current session catalog. The local queue simulator is demo-only.
 pub struct Player {
     pub tracks: Vec<Track>,
     pub prefs: Preferences,
@@ -146,6 +156,31 @@ pub struct Player {
     resume: bool,
 }
 impl Player {
+    pub fn empty() -> Self {
+        Self {
+            tracks: vec![Track {
+                title: "Нічого не грає".into(),
+                seconds: 1,
+                ..Default::default()
+            }],
+            prefs: Preferences::default(),
+            recent: vec![],
+            current: 0,
+            source: Page::Home,
+            playing: false,
+            position: 0,
+            volume: 0.,
+            last_volume: 0.68,
+            device: Device::Offline,
+            shuffle: false,
+            repeat: Repeat::Off,
+            manual: VecDeque::new(),
+            upcoming: VecDeque::new(),
+            previous: vec![],
+            order: vec![],
+            resume: false,
+        }
+    }
     pub fn demo() -> Self {
         let Library {
             tracks,
@@ -190,12 +225,15 @@ impl Player {
         }
     }
     pub fn ids(&self, page: Page, query: &str, sort: Sort, desc: bool) -> Vec<Id> {
-        let mut ids = match page {
+        let ids = match page {
             Page::List(i) => self.prefs.playlists[i].tracks.clone(),
             Page::Liked => self.prefs.liked.clone(),
             Page::Recent | Page::Home => self.recent.clone(),
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),
         };
+        self.filter_ids(ids, query, sort, desc)
+    }
+    pub fn filter_ids(&self, mut ids: Vec<Id>, query: &str, sort: Sort, desc: bool) -> Vec<Id> {
         let term = query.trim().to_lowercase();
         if !term.is_empty() {
             ids.retain(|i| {
@@ -206,11 +244,11 @@ impl Player {
             })
         }
         match sort {
-            Sort::Title => ids.sort_by_key(|i| self.tracks[*i].title.to_lowercase()),
-            Sort::Artist => ids.sort_by_key(|i| self.tracks[*i].artist.to_lowercase()),
-            Sort::Album => ids.sort_by_key(|i| self.tracks[*i].album.to_lowercase()),
-            Sort::Duration => ids.sort_by_key(|i| self.tracks[*i].seconds),
-            Sort::Date => ids.sort(), // Catalog is ordered by descending date added.
+            Sort::Title => ids.sort_by_cached_key(|i| self.tracks[*i].title.to_lowercase()),
+            Sort::Artist => ids.sort_by_cached_key(|i| self.tracks[*i].artist.to_lowercase()),
+            Sort::Album => ids.sort_by_cached_key(|i| self.tracks[*i].album.to_lowercase()),
+            Sort::Duration => ids.sort_by_cached_key(|i| self.tracks[*i].seconds),
+            Sort::Date => ids.sort_by(|a, b| self.tracks[*b].date.cmp(&self.tracks[*a].date)),
             Sort::Custom => {}
         }
         if desc {
@@ -276,9 +314,15 @@ impl Player {
         if self.shuffle {
             self.mix_queue()
         } else {
+            let order: std::collections::HashMap<_, _> = self
+                .order
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, i))
+                .collect();
             self.upcoming
                 .make_contiguous()
-                .sort_by_key(|id| self.order.iter().position(|i| i == id));
+                .sort_by_key(|id| order.get(id));
         }
     }
     pub fn advance(&mut self, automatic: bool) {
