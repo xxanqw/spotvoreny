@@ -1,3 +1,4 @@
+mod cache;
 use gpui::{AssetSource, SharedString};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -49,38 +50,6 @@ pub(crate) fn spotify_art(url: &reqwest::Url) -> bool {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        // GPUI resolves image assets on its background executor. Only allow Spotify artwork.
-        if let Some(url) = path.strip_prefix("art/") {
-            use std::{io::Read, sync::OnceLock, time::Duration};
-            anyhow::ensure!(
-                spotify_art(&reqwest::Url::parse(url)?),
-                "unknown artwork host"
-            );
-            static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-            let client = CLIENT.get_or_init(|| {
-                reqwest::blocking::Client::builder()
-                    .https_only(true)
-                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                        if attempt.previous().len() < 4 && spotify_art(attempt.url()) {
-                            attempt.follow()
-                        } else {
-                            attempt.error("invalid artwork redirect")
-                        }
-                    }))
-                    .timeout(Duration::from_secs(8))
-                    .build()
-                    .expect("artwork HTTP client")
-            });
-            let mut data = vec![];
-            client
-                .get(url)
-                .send()?
-                .error_for_status()?
-                .take(5_000_001)
-                .read_to_end(&mut data)?;
-            anyhow::ensure!(data.len() <= 5_000_000, "oversized artwork");
-            return Ok(Some(Cow::Owned(data)));
-        }
         Ok(self.0.get(path).copied().map(Cow::Borrowed))
     }
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
@@ -93,12 +62,42 @@ impl AssetSource for Assets {
     }
 }
 
-// GPUI rounds the scaled image bounds before clipping to the element. A
-// landscape photo with ObjectFit::Cover therefore produces a clipped pill.
-// Crop the decoded BGRA pixels once on the asset executor, at source resolution.
-pub struct SquareArt;
+// AssetSource::load is synchronous. Keep remote images off that path so
+// slow downloads never occupy GPUI's layout and image decoding threads.
+async fn download(url: reqwest::Url) -> anyhow::Result<Vec<u8>> {
+    use std::{sync::OnceLock, time::Duration};
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+    anyhow::ensure!(spotify_art(&url), "unknown artwork host");
+    let _slot = LIMIT.acquire().await?;
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 4 && spotify_art(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("invalid artwork redirect")
+                }
+            }))
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("artwork HTTP client")
+    });
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut data = Vec::new();
+    while let Some(bytes) = response.chunk().await? {
+        anyhow::ensure!(
+            data.len() + bytes.len() <= cache::MAX_BYTES,
+            "oversized artwork"
+        );
+        data.extend_from_slice(&bytes);
+    }
+    Ok(data)
+}
 
-impl gpui::Asset for SquareArt {
+pub struct OriginalArt;
+impl gpui::Asset for OriginalArt {
     type Source = gpui::Resource;
     type Output = Result<std::sync::Arc<gpui::RenderImage>, gpui::ImageCacheError>;
 
@@ -106,41 +105,191 @@ impl gpui::Asset for SquareArt {
         source: Self::Source,
         cx: &mut gpui::App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let photo = gpui::ImageAssetLoader::load(source, cx);
-        async move { Ok(crop_square(photo.await?)) }
+        // GPUI tests use the in-memory asset source and never contact the CDN.
+        let local = cfg!(test).then(|| gpui::ImageAssetLoader::load(source.clone(), cx));
+        async move {
+            if let Some(local) = local {
+                return local.await;
+            }
+            static NETWORK: std::sync::OnceLock<tokio::runtime::Runtime> =
+                std::sync::OnceLock::new();
+            let gpui::Resource::Embedded(path) = source else {
+                return Err(gpui::ImageCacheError::Asset("invalid artwork".into()));
+            };
+            let url = path
+                .strip_prefix("art/")
+                .and_then(|u| reqwest::Url::parse(u).ok())
+                .ok_or_else(|| gpui::ImageCacheError::Asset("invalid artwork URL".into()))?;
+            let file = cache::path(&url);
+            if let Some(photo) = file.as_deref().and_then(cache::read) {
+                return Ok(photo);
+            }
+            let network = NETWORK.get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("artwork runtime")
+            });
+            let bytes = network
+                .spawn(download(url))
+                .await
+                .map_err(anyhow::Error::from)??;
+            let photo = decode(&bytes)?;
+            if let Some(path) = file {
+                // Don't delay a frame for writes or cache maintenance.
+                network.spawn_blocking(move || {
+                    let _ = cache::save(&path, &bytes);
+                });
+            }
+            Ok(photo)
+        }
     }
 }
-fn crop_square(photo: std::sync::Arc<gpui::RenderImage>) -> std::sync::Arc<gpui::RenderImage> {
+
+fn decode(bytes: &[u8]) -> Result<std::sync::Arc<gpui::RenderImage>, gpui::ImageCacheError> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let mut pixels = reader.decode()?.into_rgba8();
+    for p in pixels.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    Ok(std::sync::Arc::new(gpui::RenderImage::new([
+        image::Frame::new(pixels),
+    ])))
+}
+
+// GPUI rounds the scaled image bounds before clipping to the element. A
+// landscape photo with ObjectFit::Cover therefore produces a clipped pill.
+// Crop the decoded BGRA pixels once on the asset executor, at source resolution.
+pub struct CroppedArt<const W: u32, const H: u32>;
+pub type SquareArt = CroppedArt<1, 1>;
+
+impl<const W: u32, const H: u32> gpui::Asset for CroppedArt<W, H> {
+    type Source = gpui::Resource;
+    type Output = Result<std::sync::Arc<gpui::RenderImage>, gpui::ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut gpui::App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let photo = cx.fetch_asset::<OriginalArt>(&source).0;
+        async move { Ok(crop::<W, H>(photo.await?)) }
+    }
+}
+fn crop<const W: u32, const H: u32>(
+    photo: std::sync::Arc<gpui::RenderImage>,
+) -> std::sync::Arc<gpui::RenderImage> {
     let size = photo.size(0);
     let (w, h) = (u32::from(size.width), u32::from(size.height));
-    if w == h {
+    let width = w.min(h * W / H).max(1);
+    let height = h.min(w * H / W).max(1);
+    if (w, h) == (width, height) {
         return photo;
     }
     let pixels = photo.as_bytes(0).expect("decoded frame");
-    let side = w.min(h);
-    let left = (w - side) / 2;
-    let top = (h - side) / 2;
-    let mut square = image::RgbaImage::new(side, side);
-    for (row, dst) in square
+    let left = (w - width) / 2;
+    let top = (h - height) / 2;
+    let mut cropped = image::RgbaImage::new(width, height);
+    for (row, dst) in cropped
         .as_flat_samples_mut()
         .samples
-        .chunks_exact_mut(side as usize * 4)
+        .chunks_exact_mut(width as usize * 4)
         .enumerate()
     {
         let offset = ((top as usize + row) * w as usize + left as usize) * 4;
-        dst.copy_from_slice(&pixels[offset..offset + side as usize * 4]);
+        dst.copy_from_slice(&pixels[offset..offset + width as usize * 4]);
     }
-    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(square)]))
+    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(cropped)]))
+}
+
+// Share the decoded cover with the image view. GPUI caches the resulting
+// swatch by resource, so scrolling never re-samples pixels or fetches a URL.
+pub struct CoverTone;
+impl gpui::Asset for CoverTone {
+    type Source = gpui::Resource;
+    type Output = Option<u32>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut gpui::App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let photo = match &source {
+            gpui::Resource::Embedded(path) if path.starts_with("art/") => {
+                cx.fetch_asset::<SquareArt>(&source).0
+            }
+            _ => cx.fetch_asset::<gpui::ImgResourceLoader>(&source).0,
+        };
+        async move { dominant(photo.await.ok()?.as_ref()) }
+    }
+}
+
+fn dominant(photo: &gpui::RenderImage) -> Option<u32> {
+    let size = photo.size(0);
+    let (w, h) = (usize::from(size.width), usize::from(size.height));
+    let bytes = photo.as_bytes(0)?;
+    // Quantize a bounded grid of BGRA samples. Give saturated areas more
+    // weight than neutral margins, white lettering and black backgrounds.
+    let mut bins = [[0u32; 5]; 512];
+    for y in (0..h).step_by(h.div_ceil(48).max(1)) {
+        for x in (0..w).step_by(w.div_ceil(48).max(1)) {
+            let i = (y * w + x) * 4;
+            if bytes[i + 3] < 128 {
+                continue;
+            }
+            let [b, g, r] = [bytes[i], bytes[i + 1], bytes[i + 2]].map(u32::from);
+            let peak = r.max(g).max(b);
+            let chroma = peak - r.min(g).min(b);
+            let bin = &mut bins[((r >> 5) * 64 + (g >> 5) * 8 + (b >> 5)) as usize];
+            bin[0] += 1 + chroma * 2 + peak.min(255 - peak) / 4;
+            bin[1] += 1;
+            bin[2] += r;
+            bin[3] += g;
+            bin[4] += b;
+        }
+    }
+    let &[_, n, r, g, b] = bins.iter().max_by_key(|v| v[0]).filter(|v| v[1] > 0)?;
+    let [r, g, b] = [r, g, b].map(|v| v as f32 / n as f32);
+    let luma = 0.213 * r + 0.715 * g + 0.072 * b;
+    let scale = (110. / luma.max(1.))
+        .min(1.35)
+        .min(196. / r.max(g).max(b).max(1.));
+    let [r, g, b] = [r, g, b].map(|v| (v * scale).max(28.) as u32);
+    Some((r << 24) | (g << 16) | (b << 8) | 255)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cover_color_uses_bgra_and_ignores_transparent_margins() {
+        let photo = image::RgbaImage::from_fn(160, 80, |x, _| {
+            image::Rgba(match x {
+                0..50 => [255, 0, 0, 0],
+                50..110 => [0, 0, 0, 255],
+                _ => [20, 30, 220, 255],
+            })
+        });
+        let swatch = super::dominant(&gpui::RenderImage::new([image::Frame::new(photo)])).unwrap();
+        let [red, green, blue, alpha] = swatch.to_be_bytes();
+        assert!(red > 150 && green < 60 && blue < 60);
+        assert_eq!(alpha, 255);
+        let empty = image::RgbaImage::new(1, 1);
+        assert_eq!(
+            super::dominant(&gpui::RenderImage::new([image::Frame::new(empty)])),
+            None
+        );
+    }
+
+    #[test]
     fn artwork_center_crop() {
         for (w, h) in [(6, 2), (2, 6), (2, 2)] {
             let frame =
                 image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
-            let cropped = super::crop_square(std::sync::Arc::new(gpui::RenderImage::new([
+            let cropped = super::crop::<1, 1>(std::sync::Arc::new(gpui::RenderImage::new([
                 image::Frame::new(frame),
             ])));
             let bytes = cropped.as_bytes(0).unwrap();

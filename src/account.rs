@@ -8,7 +8,12 @@ use oauth2::TokenResponse;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::task::{AbortHandle, JoinSet};
 pub(crate) const API: &str = "https://api.spotify.com/v1";
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
@@ -31,6 +36,7 @@ pub enum Request {
     Edit(Option<String>, String),
     Change(String, String, bool),
     Artist(String, String),
+    Canvas(String, crate::canvas_video::Stream),
     Lyrics(Track, bool),
     Play(Page, String, Value),
     PlayDj(Page, String, String),
@@ -43,11 +49,20 @@ pub struct Card {
     pub id: String,
     pub name: String,
     pub photo: String,
+    pub banner: String,
+    pub stats: String,
     pub bio: String,
     pub credits: Vec<(String, String)>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct LyricColors {
+    pub background: u32,
+    pub text: Option<u32>,
+    pub highlight: Option<u32>,
+}
 #[derive(Serialize, Deserialize)]
 pub struct Words {
+    pub colors: Option<LyricColors>,
     pub lines: Vec<(u64, String)>,
     pub synced: bool,
     pub provider: String,
@@ -86,13 +101,14 @@ pub fn profile_url(id: &str) -> Option<reqwest::Url> {
 }
 
 pub enum Reply {
+    Preview(Target, Batch),
     Discover(Target, usize, Result<Batch, LoadError>),
     SavedItem(usize, String, Option<bool>),
     Save(Login),
     Profile(Identity, bool),
     SessionReady,
     LoggedOut,
-    Failure(String, bool),
+    Failure(String, Option<Collection>),
     LoginFailed(&'static str),
     Lists(usize, Vec<Playlist>),
     Tracks(Collection, usize, Vec<Track>, bool),
@@ -102,6 +118,7 @@ pub enum Reply {
     Edited(Playlist),
     Changed(String, String, bool),
     Artist(String, Card),
+    ArtistHeader(usize, String, String, String),
     Lyrics(String, Result<Option<Words>, &'static str>),
     Playing(Page),
     DjJumped(bool),
@@ -118,6 +135,17 @@ pub fn valid(id: &str) -> bool {
 }
 pub fn track_id(uri: &str) -> Option<&str> {
     uri.strip_prefix("spotify:track:").filter(|id| valid(id))
+}
+fn library_request(http: &Client, access: &str, uri: &str, on: bool) -> reqwest::RequestBuilder {
+    http.request(
+        if on { Method::PUT } else { Method::DELETE },
+        format!("{API}/me/library"),
+    )
+    .query(&[("uris", uri)])
+    // The URI goes in the query. Without an explicit length Spotify's
+    // HTTP/1.1 endpoint rejects an empty PUT with 411 before authentication.
+    .header(reqwest::header::CONTENT_LENGTH, "0")
+    .bearer_auth(access)
 }
 pub(crate) fn art(images: &Value) -> String {
     items(images)
@@ -185,20 +213,82 @@ pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
 }
 pub(crate) type SharedWorker = std::sync::Arc<tokio::sync::Mutex<Option<crate::metadata::Worker>>>;
 struct Account {
-    cache: Cache,
+    cache: Arc<Mutex<Cache>>,
     http: Client,
     access: String,
     user: String,
     login: Option<Login>,
     expires: Instant,
-    session: Option<crate::metadata::Worker>,
+    dj_worker: SharedWorker,
+    artist_worker: SharedWorker,
+    canvas: crate::canvas_video::Cache,
     lyric_worker: SharedWorker,
-    catalog_worker: SharedWorker,
-    tasks: tokio::task::JoinSet<()>,
+    catalog_worker: crate::metadata::CatalogClient,
+    tasks: JoinSet<Option<Request>>,
+    queue: Queue,
+    artist_task: Option<AbortHandle>,
+    search_task: Option<AbortHandle>,
     lyrics_task: Option<tokio::task::JoinHandle<()>>,
-    retry_after: Instant,
     events: flume::Sender<Reply>,
 }
+// A page must follow its preceding page. Writes to that same collection
+// and player commands also have observable order. All other reads are independent.
+#[derive(PartialEq, Eq, Hash, Clone)]
+enum Lane {
+    Player,
+    Collection(Collection),
+    Save(String),
+}
+impl Request {
+    fn lane(&self) -> Option<Lane> {
+        use Request::*;
+        Some(match self {
+            Play(..) | PlayDj(..) | JumpDj(..) => Lane::Player,
+            Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
+            Like(..) => Lane::Collection(Collection::Liked),
+            Edit(..) => Lane::Collection(Collection::Library),
+            Change(id, ..) => Lane::Collection(Collection::List(id.clone())),
+            SaveItem(_, item, _) => Lane::Save(item.uri.clone()),
+            _ => return None,
+        })
+    }
+}
+#[derive(Default)]
+struct Queue {
+    active: HashMap<tokio::task::Id, Lane>,
+    waiting: VecDeque<Request>,
+}
+impl Queue {
+    fn ready(&mut self) -> Option<Request> {
+        let index = self.waiting.iter().position(|job| {
+            job.lane()
+                .is_none_or(|key| !self.active.values().any(|k| k == &key))
+        })?;
+        self.waiting.remove(index)
+    }
+    fn finish(&mut self, id: tokio::task::Id, next: Option<Request>) {
+        self.active.remove(&id);
+        if let Some(job) = next {
+            if let Request::Load(list, 0) = &job {
+                // A write invalidated a partially downloaded collection.
+                self.waiting
+                    .retain(|pending| !matches!(pending,Request::Load(c,_) if c==list));
+            }
+            self.waiting.push_back(job);
+        }
+    }
+}
+
+struct Api {
+    http: Client,
+    access: String,
+    credentials: Option<librespot_core::authentication::Credentials>,
+    worker: SharedWorker,
+    catalog: crate::metadata::CatalogClient,
+    cache: Arc<Mutex<Cache>>,
+    events: flume::Sender<Reply>,
+}
+
 fn profile_name(me: &Value) -> Option<String> {
     me["display_name"]
         .as_str()
@@ -229,23 +319,47 @@ fn soloist_id<'a>(
         .ok_or("Вибери Soloist у Spotify Connect і спробуй знову")
 }
 impl Account {
+    fn new(http: Client, events: flume::Sender<Reply>) -> Self {
+        Self {
+            cache: Default::default(),
+            http,
+            dj_worker: Default::default(),
+            artist_worker: Default::default(),
+            artist_task: None,
+            search_task: None,
+            queue: Queue::default(),
+            canvas: Default::default(),
+            lyric_worker: Default::default(),
+            catalog_worker: Default::default(),
+            tasks: Default::default(),
+            lyrics_task: None,
+            access: String::new(),
+            user: String::new(),
+            login: None,
+            expires: Instant::now(),
+            events,
+        }
+    }
     fn clear_workers(&mut self) {
-        self.tasks.abort_all();
+        self.tasks = JoinSet::new();
+        self.queue = Queue::default();
+        self.artist_task = None;
+        self.search_task = None;
         self.catalog_worker = Default::default();
-        self.session = None;
+        self.dj_worker = Default::default();
+        self.artist_worker = Default::default();
         if let Some(task) = self.lyrics_task.take() {
             task.abort()
         }
         self.lyric_worker = Default::default();
+        self.canvas = Default::default();
     }
     fn clear(&mut self) {
         self.clear_workers();
         self.login = None;
         self.access.clear();
         self.user.clear();
-        self.cache = Cache::default();
-        self.session = None;
-        self.retry_after = Instant::now();
+        self.cache = Default::default();
         self.expires = Instant::now()
     }
     async fn authenticate(
@@ -277,7 +391,7 @@ impl Account {
                 .or(me["account_id"].as_str())
                 .unwrap_or_default()
                 .into();
-            self.cache = Cache::open(&self.user);
+            self.cache = Arc::new(Mutex::new(Cache::open(&self.user)));
             if login
                 .playback
                 .as_ref()
@@ -308,18 +422,6 @@ impl Account {
         }
         Ok(())
     }
-    async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
-        Ok(self
-            .http
-            .get(format!("{API}{path}"))
-            .query(params)
-            .bearer_auth(&self.access)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
-    }
     async fn authorize_session(&mut self) -> Result<(), &'static str> {
         let token = crate::auth::authorize_session(&self.http).await?;
         let (worker, credentials) = crate::metadata::Worker::connect(
@@ -333,46 +435,14 @@ impl Account {
         let login = self.login.as_mut().ok_or("Спершу увійди в Spotify")?;
         login.playback = Some(credentials);
         let _ = self.events.send(Reply::Save(login.clone()));
-        self.catalog_worker = std::sync::Arc::new(tokio::sync::Mutex::new(Some(worker)));
+        // Keep ongoing Web API collection reads alive when adding librespot.
+        self.artist_worker = Default::default();
         self.lyric_worker = Default::default();
-        self.session = None;
-        self.retry_after = Instant::now();
+        self.dj_worker = Default::default();
+        self.canvas = Default::default();
+        self.catalog_worker = crate::metadata::CatalogClient::connected(worker);
+
         Ok(())
-    }
-    async fn metadata(&mut self) -> Option<&mut crate::metadata::Worker> {
-        if self.session.is_none() && Instant::now() >= self.retry_after {
-            let login = self.login.as_ref()?;
-            self.session = crate::metadata::Worker::start(login.playback.as_ref()?)
-                .await
-                .ok();
-            self.retry_after = Instant::now() + Duration::from_secs(60);
-        }
-        self.session.as_mut()
-    }
-    async fn artist(&mut self, uri: &str, artist: &str) -> Card {
-        let mut card = Card {
-            id: artist.to_owned(),
-            ..Default::default()
-        };
-        if let Some(worker) = self.metadata().await {
-            match worker.artist(uri, artist).await {
-                Ok(data) => card = data,
-                Err(_) => self.session = None,
-            }
-        }
-        if !valid(&card.id)
-            && let Some(id) = track_id(uri)
-            && let Ok(v) = self.get(&format!("/tracks/{id}"), &[]).await
-        {
-            card.id = string(&v["artists"][0]["id"])
-        }
-        if valid(&card.id)
-            && let Ok(v) = self.get(&format!("/artists/{}", card.id), &[]).await
-        {
-            card.name = string(&v["name"]);
-            card.photo = art(&v["images"]);
-        }
-        card
     }
     fn lyrics(&mut self, track: Track, external: bool) {
         if let Some(task) = self.lyrics_task.take() {
@@ -409,20 +479,7 @@ impl Account {
             let _ = events.send(Reply::Lyrics(track.uri, result));
         }));
     }
-    async fn send_dj(&mut self, id: &str, action: crate::dj::Action) -> bool {
-        let Some(worker) = self.metadata().await else {
-            return false;
-        };
-        match worker.dj(id.to_owned(), action).await {
-            Ok(accepted) => accepted,
-            Err(_) => {
-                self.session = None;
-                false
-            }
-        }
-    }
-    async fn process(&mut self, job: Request) -> Result<Option<Request>> {
-        use Request::*;
+    async fn refresh(&mut self) -> Result<()> {
         if Instant::now() >= self.expires {
             let login = self.login.clone().context("login")?;
             ensure!(login.refresh.is_some(), "missing refresh token");
@@ -430,6 +487,172 @@ impl Account {
                 .await
                 .map_err(anyhow::Error::msg)?
         }
+        Ok(())
+    }
+
+    async fn dispatch(&mut self, job: Request) {
+        let lane = job.lane();
+        let worker = match &job {
+            Request::PlayDj(..) | Request::JumpDj(..) => &self.dj_worker,
+            _ => &self.artist_worker,
+        }
+        .clone();
+        let auth = self.refresh().await;
+        let latest = match &job {
+            Request::Artist(..) => Some(&mut self.artist_task),
+            Request::Search(..) => Some(&mut self.search_task),
+            _ => None,
+        };
+        let api = Api {
+            http: self.http.clone(),
+            access: self.access.clone(),
+            credentials: self.login.as_ref().and_then(|l| l.playback.clone()),
+            worker,
+            catalog: self.catalog_worker.clone(),
+            cache: self.cache.clone(),
+            events: self.events.clone(),
+        };
+        let handle = self
+            .tasks
+            .spawn(async move { api.execute(job, auth).await });
+        if let Some(key) = lane {
+            self.queue.active.insert(handle.id(), key);
+        } else if let Some(slot) = latest
+            && let Some(old) = slot.replace(handle)
+        {
+            old.abort();
+        }
+    }
+}
+
+async fn take_worker(
+    slot: &mut Option<crate::metadata::Worker>,
+    credentials: &librespot_core::authentication::Credentials,
+) -> Result<crate::metadata::Worker> {
+    match slot.take() {
+        Some(worker) => Ok(worker),
+        None => crate::metadata::Worker::start(credentials).await,
+    }
+}
+
+impl Api {
+    async fn execute(&self, job: Request, auth: Result<()>) -> Option<Request> {
+        let failed = match &job {
+            Request::Discover(target, offset, _) => {
+                Some(Reply::Discover(*target, *offset, Err(LoadError::Access)))
+            }
+            Request::Resolve(uri) => Some(Reply::Resolved(uri.clone(), None)),
+            Request::SaveItem(n, item, _) => Some(Reply::SavedItem(*n, item.uri.clone(), None)),
+            Request::JumpDj(_) => Some(Reply::DjJumped(false)),
+            Request::Artist(uri, _) => Some(Reply::Artist(uri.clone(), Card::default())),
+            _ => None,
+        };
+        let playback = matches!(job, Request::Play(..) | Request::PlayDj(..));
+        let collection = match &job {
+            Request::Load(c, _) | Request::Refresh(c) => Some(c.clone()),
+            _ => None,
+        };
+        let result = match auth {
+            Ok(()) => self.process(job).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(next) => return next,
+            Err(e) => {
+                if let Some(c) = &collection {
+                    self.cache().cancel(c);
+                }
+                if let Some(reply) = failed {
+                    let _ = self.events.send(reply);
+                    return None;
+                }
+                let status = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
+                let msg = match status.map(|s| s.as_u16()) {
+                    Some(403) => "Spotify обмежив доступ до цих даних",
+                    Some(429) => "Ліміт запитів Spotify. Повтори пізніше",
+                    Some(401) => "Увійди в Spotify знову",
+                    _ => "Не вдалося виконати запит Spotify",
+                };
+                let reply = if playback {
+                    Reply::PlaybackError(if status.is_some_and(|s| s == 403) {
+                        "Немає доступу до керування. Онови доступ у налаштуваннях"
+                    } else {
+                        msg
+                    })
+                } else {
+                    Reply::Failure(msg.into(), collection)
+                };
+                let _ = self.events.send(reply);
+            }
+        }
+        None
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().expect("library cache")
+    }
+    async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        Ok(self
+            .http
+            .get(format!("{API}{path}"))
+            .query(params)
+            .bearer_auth(&self.access)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+    async fn artist(&self, uri: &str, artist: &str) -> Card {
+        let mut card = Card {
+            id: artist.to_owned(),
+            ..Default::default()
+        };
+        if let Some(credentials) = &self.credentials {
+            let mut slot = self.worker.lock().await;
+            // Taking ownership ensures cancellation also drops the unfinished pipe.
+            if let Ok(mut worker) = take_worker(&mut slot, credentials).await
+                && let Ok(data) = worker.artist(uri, artist).await
+            {
+                card = data;
+                *slot = Some(worker);
+            }
+        }
+        if !valid(&card.id)
+            && let Some(id) = track_id(uri)
+            && let Ok(v) = self.get(&format!("/tracks/{id}"), &[]).await
+        {
+            card.id = string(&v["artists"][0]["id"])
+        }
+        if valid(&card.id)
+            && (card.name.is_empty() || (card.photo.is_empty() && card.banner.is_empty()))
+            && let Ok(v) = self.get(&format!("/artists/{}", card.id), &[]).await
+        {
+            if card.name.is_empty() {
+                card.name = string(&v["name"]);
+            }
+            if card.photo.is_empty() {
+                card.photo = art(&v["images"]);
+            }
+        }
+        card
+    }
+    async fn send_dj(&self, id: &str, action: crate::dj::Action) -> bool {
+        let Some(credentials) = &self.credentials else {
+            return false;
+        };
+        let mut slot = self.worker.lock().await;
+        if let Ok(mut worker) = take_worker(&mut slot, credentials).await
+            && let Ok(accepted) = worker.dj(id.to_owned(), action).await
+        {
+            *slot = Some(worker);
+            return accepted;
+        }
+        false
+    }
+
+    async fn process(&self, job: Request) -> Result<Option<Request>> {
+        use Request::*;
         let force = matches!(job, Refresh(_));
         let job = match job {
             Refresh(c) => Load(c, 0),
@@ -438,10 +661,14 @@ impl Account {
         let mut next = None;
         let reply = match job {
             Discover(target, offset, item) => {
-                let store = self.cache.store.clone();
+                let store = self.cache().store.clone();
                 let key = Store::catalog_key(target, offset, item.as_ref());
                 if let Some((key, ttl)) = &key
-                    && let Some(data) = store.home(key, *ttl)
+                    && let Some(data) = store.page(key, *ttl, |old| {
+                        if offset == 0 && !matches!(target, Target::Releases(..)) {
+                            let _ = self.events.send(Reply::Preview(target, old));
+                        }
+                    })
                 {
                     let _ = self.events.send(Reply::Discover(target, offset, Ok(data)));
                     return Ok(None);
@@ -449,50 +676,42 @@ impl Account {
                 let client = crate::discovery::Spotify {
                     http: self.http.clone(),
                     token: self.access.clone(),
-                    credentials: self.login.as_ref().and_then(|l| l.playback.clone()),
-                    worker: self.catalog_worker.clone(),
+                    credentials: self.credentials.clone(),
+                    worker: self.catalog.clone(),
+                    store: store.clone(),
+                    events: self.events.clone(),
                 };
-                let events = self.events.clone();
-                while self.tasks.try_join_next().is_some() {}
-                self.tasks.spawn(async move {
-                    let result = client
-                        .load(target, offset, item.as_ref())
-                        .await
-                        .map_err(|e| {
-                            match e
-                                .downcast_ref::<reqwest::Error>()
-                                .and_then(|e| e.status())
-                                .map(|s| s.as_u16())
-                            {
-                                Some(401 | 403) => LoadError::Access,
-                                Some(429) => LoadError::RateLimit,
-                                _ => LoadError::Unavailable,
-                            }
-                        });
-                    if let (Some((key, _)), Ok(data)) = (key, &result) {
-                        store.save_home(&key, data);
-                    }
-                    let _ = events.send(Reply::Discover(target, offset, result));
-                });
+
+                let result = client
+                    .load(target, offset, item.as_ref())
+                    .await
+                    .map_err(|e| {
+                        match e
+                            .downcast_ref::<reqwest::Error>()
+                            .and_then(|e| e.status())
+                            .map(|s| s.as_u16())
+                        {
+                            Some(401 | 403) => LoadError::Access,
+                            Some(429) => LoadError::RateLimit,
+                            _ => LoadError::Unavailable,
+                        }
+                    });
+                if let (Some((key, _)), Ok(data)) = (key, &result) {
+                    store.save_home(&key, data);
+                }
+                let _ = self.events.send(Reply::Discover(target, offset, result));
                 return Ok(None);
             }
             SaveItem(n, item, on) => {
                 let uri = &item.uri;
                 let playlist = uri.strip_prefix("spotify:playlist:").is_some_and(valid);
                 ensure!(playlist || uri.strip_prefix("spotify:artist:").is_some_and(valid));
-                let ok = self
-                    .http
-                    .request(
-                        if on { Method::PUT } else { Method::DELETE },
-                        format!("{API}/me/library"),
-                    )
-                    .query(&[("uris", &uri)])
-                    .bearer_auth(&self.access)
+                let ok = library_request(&self.http, &self.access, uri, on)
                     .send()
                     .await
                     .is_ok_and(|r| r.status().is_success());
                 if ok && playlist {
-                    self.cache.store.saved_playlist(&item, on);
+                    self.cache().store.saved_playlist(&item, on);
                 }
                 Reply::SavedItem(n, item.uri, ok.then_some(on))
             }
@@ -507,10 +726,10 @@ impl Account {
                     }
                 };
                 if offset == 0 {
-                    match self
-                        .cache
-                        .begin(&collection, cache::now(), &self.events, force)
-                    {
+                    let plan = self
+                        .cache()
+                        .begin(&collection, cache::now(), &self.events, force);
+                    match plan {
                         cache::Plan::Ready => return Ok(None),
                         cache::Plan::CheckRevision => {
                             let meta = self
@@ -521,7 +740,7 @@ impl Account {
                                 .await?;
                             if let Some(version) = meta["snapshot_id"].as_str()
                                 && self
-                                    .cache
+                                    .cache()
                                     .check_revision(&collection, version, cache::now())
                             {
                                 return Ok(None);
@@ -537,7 +756,7 @@ impl Account {
                 }
                 let page = self.get(&path, &params).await?;
                 return Ok(self
-                    .cache
+                    .cache()
                     .page(&collection, offset, &page, cache::now(), &self.events)?
                     .map(|n| Load(collection, n)));
             }
@@ -572,18 +791,12 @@ impl Account {
             Like(track, on) => {
                 let uri = track.uri.clone();
                 ensure!(track_id(&uri).is_some());
-                self.http
-                    .request(
-                        if on { Method::PUT } else { Method::DELETE },
-                        format!("{API}/me/library"),
-                    )
-                    .query(&[("uris", &uri)])
-                    .bearer_auth(&self.access)
+                library_request(&self.http, &self.access, &uri, on)
                     .send()
                     .await?
                     .error_for_status()?;
-                self.cache.like(*track, on);
-                if self.cache.cancel(&Collection::Liked) {
+                self.cache().like(*track, on);
+                if self.cache().cancel(&Collection::Liked) {
                     next = Some(Load(Collection::Liked, 0));
                 }
                 Reply::Liked(uri, on)
@@ -597,8 +810,8 @@ impl Account {
                     .send()
                     .await?
                     .error_for_status()?;
-                self.cache.change_list(None);
-                if self.cache.cancel(&Collection::Library) {
+                self.cache().change_list(None);
+                if self.cache().cancel(&Collection::Library) {
                     next = Some(Load(Collection::Library, 0));
                 }
                 Reply::Edited(playlist(&json!({"id":id,"name":name})).context("playlist")?)
@@ -614,8 +827,8 @@ impl Account {
                     .error_for_status()?
                     .json()
                     .await?;
-                self.cache.change_list(None);
-                if self.cache.cancel(&Collection::Library) {
+                self.cache().change_list(None);
+                if self.cache().cancel(&Collection::Library) {
                     next = Some(Load(Collection::Library, 0));
                 }
                 Reply::Edited(playlist(&v).context("playlist")?)
@@ -634,14 +847,24 @@ impl Account {
                     .send()
                     .await?
                     .error_for_status()?;
-                self.cache.change_list(Some(&id));
+                self.cache().change_list(Some(&id));
                 let list = Collection::List(id.clone());
-                if self.cache.cancel(&list) {
+                if self.cache().cancel(&list) {
                     next = Some(Load(list, 0));
                 }
                 Reply::Changed(id, uri, add)
             }
-            Artist(uri, id) => Reply::Artist(uri.clone(), self.artist(&uri, &id).await),
+            Artist(uri, id) => {
+                let store = self.cache().store.clone();
+                let card = if let Some(card) = store.card(&uri) {
+                    card
+                } else {
+                    let card = self.artist(&uri, &id).await;
+                    store.save_card(&uri, &card);
+                    card
+                };
+                Reply::Artist(uri, card)
+            }
             Play(page, device, body) => {
                 let devices = self.get("/me/player/devices", &[]).await?;
                 match soloist_id(&devices, &device, false) {
@@ -698,37 +921,31 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("account HTTP");
-            let mut a = Account {
-                cache: Cache::default(),
-                http,
-                session: None,
-                lyric_worker: Default::default(),
-                catalog_worker: Default::default(),
-                tasks: Default::default(),
-                lyrics_task: None,
-                access: String::new(),
-                user: String::new(),
-                login: None,
-                retry_after: Instant::now(),
-                expires: Instant::now(),
-                events,
-            };
-            // Fetch another library page only when no interactive command is waiting.
-            let mut pages = std::collections::VecDeque::new();
+            let mut a = Account::new(http, events);
             loop {
-                let job = if let Ok(job) = rx.try_recv() {
-                    job
-                } else if let Some(job) = pages.pop_front() {
-                    job
-                } else if let Ok(job) = rx.recv_async().await {
-                    job
+                // Let new interactive requests overtake background pagination.
+                let incoming = if let Ok(job) = rx.try_recv() {
+                    Some(job)
+                } else if let Some(job) = a.queue.ready() {
+                    a.dispatch(job).await;
+                    continue;
                 } else {
-                    break;
+                    tokio::select! {
+                        job = rx.recv_async() => job.ok(),
+                        Some(done) = a.tasks.join_next_with_id(), if !a.tasks.is_empty() => {
+                            match done {
+                                Ok((id, next)) => a.queue.finish(id, next),
+                                Err(err) => a.queue.finish(err.id(), None),
+                            }
+                            continue;
+                        }
+                    }
                 };
+                let Some(job) = incoming else { break };
                 match job {
                     Request::Login(settings, cancel) => {
                         a.clear();
-                        pages.clear();
+
                         let result = tokio::select! {
                             _=cancel=>Err("Вхід скасовано."),
                             res=a.authenticate(settings,true)=>res,
@@ -736,6 +953,19 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                         if let Err(message) = result {
                             a.clear();
                             let _ = a.events.send(Reply::LoginFailed(message));
+                        }
+                    }
+                    Request::Canvas(uri, stream) => {
+                        if let Some(credentials) = a.login.as_ref().and_then(|l| l.playback.clone())
+                        {
+                            let cache = a.canvas.clone();
+                            let worker = a.lyric_worker.clone();
+                            let http = a.http.clone();
+
+                            a.tasks.spawn(async move {
+                                cache.play(uri, worker, credentials, http, stream).await;
+                                None
+                            });
                         }
                     }
                     Request::Lyrics(track, external) => a.lyrics(track, external),
@@ -759,72 +989,20 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                             if let Err(message) = result {
                                 let _ = a.events.send(Reply::LoginFailed(message));
                             } else {
-                                pages.clear();
                                 a.clear_workers();
                             }
                         }
                     }
                     Request::Logout => {
-                        a.cache.store.clear();
+                        a.cache.lock().expect("library cache").store.clear();
                         a.clear();
-                        pages.clear();
+
                         let _ = a.events.send(Reply::LoggedOut);
                     }
                     job => {
-                        let failed = match &job {
-                            Request::Discover(target, offset, _) => {
-                                Some(Reply::Discover(*target, *offset, Err(LoadError::Access)))
-                            }
-                            Request::Resolve(uri) => Some(Reply::Resolved(uri.clone(), None)),
-                            Request::SaveItem(n, item, _) => {
-                                Some(Reply::SavedItem(*n, item.uri.clone(), None))
-                            }
-                            Request::JumpDj(_) => Some(Reply::DjJumped(false)),
-                            _ => None,
-                        };
-                        let playback = matches!(job, Request::Play(..) | Request::PlayDj(..));
-                        let collection = match &job {
-                            Request::Load(c, _) | Request::Refresh(c) => Some(c.clone()),
-                            _ => None,
-                        };
-                        let liked = collection == Some(Collection::Liked);
-                        match a.process(job).await {
-                            Ok(Some(next)) => {
-                                if let Request::Load(ref list, 0) = next {
-                                    pages.retain(
-                                        |pending| !matches!(pending,Request::Load(c,_) if c==list),
-                                    )
-                                }
-                                pages.push_back(next)
-                            }
-                            Ok(None) => (),
-                            Err(e) => {
-                                if let Some(c) = collection {
-                                    a.cache.cancel(&c);
-                                }
-                                if let Some(reply) = failed {
-                                    let _ = a.events.send(reply);
-                                    continue;
-                                }
-                                let status =
-                                    e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
-                                let msg = match status.map(|s| s.as_u16()) {
-                                    Some(403) => "Spotify обмежив доступ до цих даних",
-                                    Some(429) => "Ліміт запитів Spotify. Повтори пізніше",
-                                    Some(401) => "Увійди в Spotify знову",
-                                    _ => "Не вдалося виконати запит Spotify",
-                                };
-                                let reply = if playback {
-                                    Reply::PlaybackError(if status.is_some_and(|s| s == 403) {
-                                        "Немає доступу до керування. Онови доступ у налаштуваннях"
-                                    } else {
-                                        msg
-                                    })
-                                } else {
-                                    Reply::Failure(msg.into(), liked)
-                                };
-                                let _ = a.events.send(reply);
-                            }
+                        a.queue.waiting.push_back(job);
+                        if let Some(job) = a.queue.ready() {
+                            a.dispatch(job).await;
                         }
                     }
                 }
@@ -836,6 +1014,83 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_writes_send_uri_and_explicit_empty_body() {
+        let http = Client::new();
+        for kind in ["track", "playlist", "artist"] {
+            let uri = format!("spotify:{kind}:0123456789abcdefghijkL");
+            for (on, method) in [(true, Method::PUT), (false, Method::DELETE)] {
+                let request = library_request(&http, "test", &uri, on).build().unwrap();
+                assert_eq!(request.method(), method);
+                assert_eq!(request.url().path(), "/v1/me/library");
+                assert_eq!(
+                    request.url().query_pairs().collect::<Vec<_>>(),
+                    [("uris".into(), uri.as_str().into())]
+                );
+                assert_eq!(request.headers()[reqwest::header::CONTENT_LENGTH], "0");
+                assert!(request.body().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_artist_does_not_block_independent_reads_and_is_cancelled_on_skip() {
+        let (events, rx) = flume::unbounded();
+        let mut a = Account::new(Client::new(), events);
+        a.expires = Instant::now() + Duration::from_secs(60);
+        let mut login =
+            Login::new(&"a".repeat(32), "fixture", "http://127.0.0.1:8888/callback").unwrap();
+        login.playback =
+            Some(librespot_core::authentication::Credentials::with_access_token("test"));
+        a.login = Some(login);
+        // Keep the worker busy without any network or real account.
+        let _busy = a.artist_worker.clone().lock_owned().await;
+        a.dispatch(Request::Artist("old".into(), String::new()))
+            .await;
+        tokio::task::yield_now().await;
+        let old = a.artist_task.clone().unwrap();
+        assert!(!old.is_finished());
+        a.dispatch(Request::Resolve("invalid".into())).await;
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, Reply::Resolved(_, None)));
+        assert!(!old.is_finished());
+        a.dispatch(Request::Artist("new".into(), String::new()))
+            .await;
+        tokio::task::yield_now().await;
+        assert!(old.is_finished());
+        let next = a.artist_task.clone().unwrap();
+        assert!(!next.is_finished());
+        a.clear();
+        tokio::task::yield_now().await;
+        assert!(next.is_finished());
+        assert!(rx.is_empty());
+    }
+    #[tokio::test]
+    async fn scheduler_orders_writes_and_discards_invalidated_pages() {
+        use Request::*;
+        let mut q = Queue::default();
+        let first = tokio::spawn(async {}).id();
+        q.active.insert(first, Lane::Collection(Collection::Liked));
+        q.waiting.push_back(Like(Box::default(), true));
+        q.waiting.push_back(Load(Collection::Recent, 0));
+        assert!(matches!(q.ready(), Some(Load(Collection::Recent, 0))));
+        assert!(q.ready().is_none());
+        q.finish(first, Some(Load(Collection::Liked, 50)));
+        assert!(matches!(q.ready(), Some(Like(_, true))));
+        q.finish(first, Some(Load(Collection::Liked, 0)));
+        assert!(matches!(q.ready(), Some(Load(Collection::Liked, 0))));
+        assert!(q.ready().is_none());
+        q.active.insert(first, Lane::Player);
+        q.waiting.push_back(JumpDj("device".into()));
+        q.waiting.push_back(Search("music".into()));
+        assert!(matches!(q.ready(), Some(Search(_))));
+        assert!(q.ready().is_none());
+        q.finish(first, None);
+        assert!(matches!(q.ready(), Some(JumpDj(_))));
+    }
     #[test]
     fn dj_jump_requires_active_unambiguous_soloist() {
         let mut v = json!({"devices":[{"name":"Soloist","id":"abc","is_active":false}]});

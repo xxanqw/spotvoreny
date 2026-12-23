@@ -151,9 +151,9 @@ fn cache_is_private_scoped_and_recovers_from_corruption() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir, "../me");
     db.store.save_home("pins", &Batch::default());
-    assert!(db.store.home("pins", 60).is_some());
+    assert!(db.store.page("pins", 60, |_| {}).is_some());
     let other = open(&dir, "other");
-    assert!(other.store.home("pins", 60).is_none());
+    assert!(other.store.page("pins", 60, |_| {}).is_none());
     let path = db.store.0.as_ref().unwrap();
     assert!(path.starts_with(dir.path()));
     assert_eq!(
@@ -169,11 +169,11 @@ fn cache_is_private_scoped_and_recovers_from_corruption() {
         0o600
     );
     fs::write(path.join("pins"), b"{").unwrap();
-    assert!(db.store.home("pins", 60).is_none());
+    assert!(db.store.page("pins", 60, |_| {}).is_none());
     other.store.save_home("pins", &Batch::default());
     db.store.clear();
     assert!(!path.exists());
-    assert!(other.store.home("pins", 60).is_some());
+    assert!(other.store.page("pins", 60, |_| {}).is_some());
 }
 
 #[test]
@@ -238,4 +238,45 @@ fn saved_mix_is_persisted_without_changing_other_pins_or_cache_age() {
     let (_, b): (u64, Batch) = open(&dir, "me").store.read("library-v3").unwrap();
     assert_eq!(b.items.len(), 1);
     assert_eq!(b.items[0].uri, mix.uri);
+}
+
+#[test]
+fn card_cache_is_scoped_to_account_and_recording_and_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir, "me").store;
+    let uri = format!("spotify:track:{ID}");
+    let card = Card {
+        id: ID.into(),
+        name: "Artist".into(),
+        bio: "Details".into(),
+        credits: vec![("Singer".into(), "Vocal".into())],
+        ..Default::default()
+    };
+    store.save_card(&uri, &Card::default());
+    assert!(store.card(&uri).is_none());
+    store.save_card(&uri, &card);
+    assert_eq!(store.card(&uri).unwrap().credits, card.credits);
+    assert!(store.card("spotify:track:1111111111111111111111").is_none());
+    assert!(open(&dir, "someone else").store.card(&uri).is_none());
+    store
+        .write(&format!("card-{ID}"), &(now() - 31 * MINUTE, card))
+        .unwrap();
+    assert!(store.card(&uri).is_none());
+}
+
+#[test]
+fn preview_expired_first_page_only_while_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir, "me").store;
+    let batch = Batch {
+        stats: "cached".into(),
+        ..Default::default()
+    };
+    for (age, hit, preview) in [(0, true, false), (3600, false, true), (86400, false, false)] {
+        store.write("page", &(now() - age, &batch)).unwrap();
+        let mut shown = None;
+        let result = store.page("page", 1800, |b| shown = Some(b.stats));
+        assert_eq!(result.is_some(), hit);
+        assert_eq!(shown.as_deref(), preview.then_some("cached"));
+    }
 }

@@ -1,4 +1,5 @@
 mod cache;
+mod canvas_video;
 mod catalog;
 mod discovery;
 mod dj;
@@ -13,11 +14,13 @@ mod assets;
 mod engine;
 mod input;
 mod model;
+mod release;
 mod scroll;
 mod share;
 use share::Link;
 mod soloist;
 mod ui;
+mod visualizer;
 use gpui::{prelude::*, *};
 use input::TextInput;
 use model::*;
@@ -44,6 +47,7 @@ enum Destination {
 }
 #[derive(Clone, Copy, Debug)]
 enum Command {
+    Visual(ui::Edit),
     Authorize,
     Reauthorize,
     LinkSession,
@@ -63,11 +67,14 @@ enum Command {
     OpenArtist,
     Visit(Id, Destination),
     Period(usize),
+    Discography(release::Group),
+    AlbumArtist(usize, usize),
     LoadMore(Target),
     Slide(usize, usize),
     SaveItem(usize),
     CopyLink(Link),
     OpenProfile,
+    ShowBioCard,
     About(usize),
     CyclePhoto(usize, bool),
     OpenTrack(Id),
@@ -83,6 +90,7 @@ enum Command {
     Reveal(Page, usize),
     ScrollMode,
     LyricSource,
+    ToggleCanvas,
     FollowLyrics,
     RetryLyrics,
     Next,
@@ -158,8 +166,14 @@ impl WebForm {
         })
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Slider {
+    Seek,
+    Volume,
+    Fps,
+}
 struct SliderDrag {
-    volume: bool,
+    kind: Slider,
     rect: Bounds<Pixels>,
     value: f32,
     track: Id,
@@ -185,6 +199,8 @@ struct Spot {
     sort: Sort,
     desc: bool,
     demo_now: bool,
+    canvas_view: Option<Entity<ui::CanvasView>>,
+    now_track: Option<Id>,
     pending_link: Option<(Id, Destination)>,
     queue: bool,
     large: bool,
@@ -192,13 +208,14 @@ struct Spot {
     anchor: Point<Pixels>,
     swipe: scroll::Swipe,
     play_motion: ui::PlayMotion,
-    motion: [Motion; 4],
+    motion: [Motion; 5],
     home_y: f32,
     selected: Option<usize>,
     reveal_selection: bool,
     queue_selection: Option<(usize, Id)>,
     slider: Option<SliderDrag>,
-    lyric_scroll: ScrollHandle,
+    lyric_motion: ui::LyricMotion,
+    color_input: Entity<TextInput>,
     drag_scroll: Option<(Pane, Pixels, f32)>,
     library_order: Vec<(Page, bool)>,
     profile_order: Vec<(Page, bool)>,
@@ -249,6 +266,8 @@ impl Spot {
             sort: Sort::Custom,
             desc: false,
             demo_now: false,
+            canvas_view: None,
+            now_track: None,
             pending_link: None,
             queue: false,
             large: false,
@@ -262,7 +281,8 @@ impl Spot {
             reveal_selection: false,
             queue_selection: None,
             slider: None,
-            lyric_scroll: ScrollHandle::new(),
+            lyric_motion: Default::default(),
+            color_input: cx.new(|cx| TextInput::new("#RRGGBB", cx)),
             drag_scroll: None,
             library_order: vec![],
             profile_order: vec![],
@@ -277,8 +297,10 @@ impl Spot {
     }
     fn timer(cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
+            let mut delay = 250;
             loop {
-                Timer::after(Duration::from_millis(250)).await;
+                Timer::after(Duration::from_millis(delay)).await;
+                delay = 250;
                 if weak
                     .update(cx, |s, cx| {
                         let now = std::time::Instant::now();
@@ -301,8 +323,23 @@ impl Spot {
                                     .seconds(true)
                                     .unwrap_or(s.player.position)
                                     .min(s.player.track().seconds);
-                                if next == s.player.position && l.panel != Some(live::Panel::Lyrics)
+                                let mut changed = false;
+                                if l.panel == Some(live::Panel::Lyrics)
+                                    && let Some(words) = l.words.as_ref().filter(|w| w.synced)
+                                    && let Some(ms) = l.status.millis(true)
                                 {
+                                    let upcoming =
+                                        words.lines.partition_point(|(start, _)| *start <= ms);
+                                    changed = upcoming.checked_sub(1) != l.last_line;
+                                    if let Some((start, _)) = words.lines.get(upcoming) {
+                                        let rate = l.status.clock.map_or(1., |(_, _, r)| r);
+                                        if rate > 0. {
+                                            delay = (((start - ms) as f64 / rate).ceil() as u64)
+                                                .clamp(1, 250);
+                                        }
+                                    }
+                                }
+                                if next == s.player.position && !changed {
                                     return;
                                 }
                                 s.player.position = next;
@@ -449,6 +486,12 @@ impl Spot {
             && !self.player.catalog.entries[i].data.loaded
         {
             self.load_catalog(Target::Detail(i));
+            let entry = &self.player.catalog.entries[i];
+            if entry.item.kind == Kind::Artist
+                && !entry.details.discography[release::Group::All as usize].loaded
+            {
+                self.load_catalog(Target::Releases(i, release::Group::All));
+            }
         }
         if let (Some(l), Page::List(i)) = (&mut self.live, to) {
             l.loading_list = Some(l.list_id(&self.player, i));
@@ -564,10 +607,10 @@ impl Spot {
             self.pending_link = None;
             if self.popup.is_some() {
                 self.popup = None
-            } else if self.demo_now {
-                self.demo_now = false
             } else if self.large {
                 self.large = false
+            } else if self.demo_now {
+                self.demo_now = false
             } else if let Some(l) = &mut self.live
                 && l.panel.is_some()
             {
@@ -607,6 +650,10 @@ impl Spot {
         }
         if !self.focus.is_focused(w) {
             if key == "enter" {
+                if self.page == Page::Settings && self.color_input.focus_handle(cx).is_focused(w) {
+                    self.dispatch(Command::Visual(ui::Edit::Add(true)), w, cx);
+                    return;
+                }
                 if self.search.focus_handle(cx).is_focused(w)
                     && let Some(l) = &self.live
                 {
@@ -708,7 +755,7 @@ impl Spot {
         if let Some(l) = &self.live {
             data.busy = true;
             data.error = None;
-            let item = if let Target::Detail(i) = target {
+            let item = if let Target::Detail(i) | Target::Releases(i, _) = target {
                 Some(c.entries[i].item.clone())
             } else {
                 None
@@ -804,6 +851,31 @@ impl Spot {
                 t.image.clone()
             },
         });
+        if kind == Kind::Artist
+            && let Some(card) = self
+                .live
+                .as_ref()
+                .and_then(|l| l.card.as_ref())
+                .filter(|card| {
+                    self.player.catalog.entries[n]
+                        .item
+                        .uri
+                        .strip_prefix("spotify:artist:")
+                        == Some(card.id.as_str())
+                })
+        {
+            let entry = &mut self.player.catalog.entries[n];
+            if !entry.data.loaded {
+                if !card.photo.is_empty() {
+                    entry.item.image.clone_from(&card.photo);
+                }
+                if !card.stats.is_empty() {
+                    entry.item.subtitle.clone_from(&card.stats);
+                }
+                entry.details.banner.clone_from(&card.banner);
+                entry.details.bio.clone_from(&card.bio);
+            }
+        }
         if demo && kind == Kind::Radio {
             let data = &mut self.player.catalog.entries[n].data;
             data.ids = (0..self.player.tracks.len())
@@ -843,12 +915,44 @@ impl Spot {
             SetupKey | FinishSetup | CancelLogin | Reauthorize | LinkSession | RetryLyrics
             | Authorize | WebDashboard | CopyRedirect | Logout | Dashboard | PasteKey | Update
             | Restart | Activate | Lyrics | OpenArtist | OpenTrack(_) | DjJump => {}
+            Visual(edit) => self.edit_visualizer(edit, cx),
             Artist => {
                 self.demo_now ^= true;
                 self.queue = false;
                 self.large = false
             }
             Visit(id, dest) => self.visit(id, dest, true, cx),
+            AlbumArtist(n, index) => {
+                if let Some((id, name)) = self.player.catalog.entries[n]
+                    .details
+                    .release
+                    .as_ref()
+                    .and_then(|r| r.artists.get(index))
+                    && account::valid(id)
+                {
+                    let i = self.player.catalog.add(Item {
+                        uri: format!("spotify:artist:{id}"),
+                        kind: Kind::Artist,
+                        name: name.clone(),
+                        subtitle: String::new(),
+                        image: String::new(),
+                        art: 0,
+                    });
+                    self.go(Page::Media(i), cx);
+                }
+            }
+            Discography(group) => {
+                if let Page::Media(n) = self.page {
+                    let detail = &mut self.player.catalog.entries[n].details;
+                    detail.group = group;
+                    let data = &mut detail.discography[group as usize];
+                    data.first = 0;
+                    self.play_motion = Default::default();
+                    if !data.loaded {
+                        self.load_catalog(Target::Releases(n, group));
+                    }
+                }
+            }
             Period(n) => {
                 self.player.catalog.period = n;
                 self.selected = None;
@@ -863,7 +967,10 @@ impl Spot {
             Slide(r, first) => {
                 let c = &mut self.player.catalog;
                 match self.page {
-                    Page::Media(n) if r == 6 => c.entries[n].details.albums.first = first,
+                    Page::Media(n) if r == 6 => {
+                        let d = &mut c.entries[n].details;
+                        d.discography[d.group as usize].first = first;
+                    }
                     Page::Media(n) if r == 7 => c.entries[n].details.related.first = first,
                     Page::Home => c.shelves[r].first = first,
                     _ => {}
@@ -876,8 +983,7 @@ impl Spot {
             }
             CopyLink(link) => {
                 if let Some(url) = link.url(&self.player) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(url));
-                    self.message("Посилання скопійовано");
+                    self.copy_link(url, "Посилання скопійовано", cx);
                 }
             }
             SaveItem(n) => {
@@ -901,6 +1007,11 @@ impl Spot {
                     self.message("Онови доступ Spotify в налаштуваннях")
                 }
             }
+            ShowBioCard => {
+                let motion = &mut self.motion[Pane::Main as usize];
+                motion.jump_fraction(1.);
+                motion.show();
+            }
             About(n) => self.go(Page::About(n), cx),
             CyclePhoto(n, next) => {
                 let d = &mut self.player.catalog.entries[n].details;
@@ -910,7 +1021,10 @@ impl Spot {
                 }
                 self.popup = popup;
             }
-            SeekMs(ms) => self.seek_ms(ms),
+            SeekMs(ms) => {
+                self.lyric_motion.resume();
+                self.seek_ms(ms)
+            }
             Go(page) => self.go(page, cx),
             Reveal(page, index) => {
                 self.go(page, cx);
@@ -928,6 +1042,10 @@ impl Spot {
             }
             ScrollMode => {
                 self.player.prefs.settings.instant_scroll ^= true;
+                self.save()
+            }
+            ToggleCanvas => {
+                self.player.prefs.settings.disable_canvas ^= true;
                 self.save()
             }
             LyricSource => {
@@ -1002,8 +1120,9 @@ impl Spot {
                 self.queue ^= true
             }
             Large => {
-                self.demo_now = false;
-                if let Some(l) = &mut self.live {
+                if let Some(l) = &mut self.live
+                    && l.panel == Some(live::Panel::Lyrics)
+                {
                     l.panel = None
                 }
                 self.large ^= true;
@@ -1168,16 +1287,18 @@ fn main() {
                 player.order_from_preferences();
             }
             cx.open_window(window_options(cx), |window, cx| {
-                cx.new(|cx| {
+                let mut audio = None;
+                let spot = cx.new(|cx| {
                     let mut s = Spot::new(window, cx, player);
                     if !demo {
                         s.player.prefs.settings = Settings::read().unwrap_or_default();
-                        s.connect_live(cx)
+                        audio = Some(s.connect_live(cx));
                     }
                     s.intro = Some(ui::Intro::Reveal(std::time::Instant::now()));
                     Spot::timer(cx);
                     s
-                })
+                });
+                cx.new(|_| ui::PlayerWindow::new(spot, audio))
             })
             .expect("open Spotvoreny window");
             cx.on_window_closed(|cx| {
@@ -1357,6 +1478,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn album_title_fits_with_and_without_now_playing(cx: &mut TestAppContext) {
+        use crate::{
+            Item, Kind,
+            release::{Format, Release},
+        };
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut s = Spot::new(w, cx, Player::demo());
+            let n = s.player.catalog.add(Item {
+                name: "HEARTBURN".into(),
+                kind: Kind::Album,
+                uri: "spotify:album:example".into(),
+                subtitle: String::new(),
+                image: String::new(),
+                art: 0,
+            });
+            s.player.catalog.entries[n].details.release = Some(Box::new(Release {
+                format: Format::Single,
+                date: "2026-12-18".into(),
+                total: 1,
+                artists: vec![
+                    ("".into(), "Jasiah".into()),
+                    ("".into(), "Suave Lee".into()),
+                ],
+                ..Default::default()
+            }));
+            s.page = Page::Media(n);
+            s
+        });
+        let mut heights = Vec::new();
+        for (width, height, panel, long) in [
+            (1360., 860., false, false),
+            (1360., 860., true, false),
+            (1360., 860., true, true),
+            (1150., 490., true, true),
+            (760., 490., false, false),
+        ] {
+            cx.simulate_resize(size(px(width), px(height)));
+            spot.update(cx, |s, cx| {
+                let Page::Media(n) = s.page else { panic!() };
+                s.player.catalog.entries[n].item.name = if long {
+                    "Дуже довга назва 🎧\n".repeat(12)
+                } else {
+                    "HEARTBURN".into()
+                };
+                s.demo_now = panel;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let header = cx.debug_bounds("media-header").unwrap();
+            let label = cx.debug_bounds("media-kind").unwrap();
+            let title = cx.debug_bounds("page-heading").unwrap();
+            let facts = cx.debug_bounds("album-facts").unwrap();
+            assert!(label.top() >= header.top() && label.bottom() <= title.top());
+            assert!(title.right() <= header.right() && title.bottom() < facts.top());
+            assert!(facts.bottom() <= header.bottom());
+            heights.push(title.size.height);
+        }
+        assert!(
+            heights[0] > heights[1] && heights[1] > heights[2],
+            "{heights:?}"
+        );
+        assert_eq!(heights[2], px(28.));
+    }
+
+    #[gpui::test]
     fn seek_bounds_do_not_depend_on_time_digits(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
         for width in [760., 1360.] {
@@ -1376,6 +1562,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_artist_card_opens_full_multiline_biography(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        click(cx, "now-artists");
+        let Page::Media(n) = spot.read_with(cx, |s, _| s.page) else {
+            panic!()
+        };
+        let bio = "Музика 🎧 і концерти 👩🏽‍🎤\n\nMore text.\n".repeat(50);
+        spot.update(cx, |s, cx| {
+            let artist = &mut s.player.catalog.entries[n];
+            artist.item.name = "mikeeysmind".into();
+            artist.details.banner = "demo-banner".into();
+            artist.details.bio.clone_from(&bio);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "artist-bio");
+        for width in [1360., 760.] {
+            cx.simulate_resize(size(px(width), px(860.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("end");
+            cx.run_until_parked();
+            let card = cx.debug_bounds("artist-card").unwrap();
+            let preview = cx.debug_bounds("artist-preview").unwrap();
+            assert!(cx.debug_bounds("full-bio").is_none());
+            assert_eq!(card.size.height, px(134.));
+            assert_eq!(preview.size.height, px(66.));
+            assert!(preview.top() >= card.top() && preview.bottom() <= card.bottom());
+        }
+        click(cx, "artist-preview");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::About(n));
+        assert!(cx.debug_bounds("full-bio").unwrap().size.height > px(1000.));
+        assert!(spot.read_with(cx, |s, _| s.player.catalog.entries[n].details.bio == bio));
+    }
+
+    #[gpui::test]
     fn gallery_and_mouse_navigation(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
         cx.simulate_resize(size(px(1360.), px(860.)));
@@ -1392,6 +1615,7 @@ mod tests {
         });
         cx.run_until_parked();
         click(cx, "artist-bio");
+        click(cx, "artist-card");
         click(cx, "next-photo");
         click(cx, "artist-photo");
         cx.simulate_keystrokes("right");
@@ -1478,10 +1702,25 @@ mod tests {
             Some(true)
         );
         click(cx, "artist-bio");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Media(i));
+        click(cx, "artist-card");
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::About(i));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Media(i));
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        for (tab, group) in [
+            ("releases-singles", crate::release::Group::Singles),
+            ("releases-all", crate::release::Group::All),
+            ("releases-albums", crate::release::Group::Albums),
+        ] {
+            click(cx, tab);
+            assert_eq!(
+                spot.read_with(cx, |s, _| s.player.catalog.entries[i].details.group),
+                group
+            );
+        }
         click(cx, "card-6-0");
         assert_eq!(spot.read_with(cx, |s, _| s.rows.clone()), vec![1, 15, 23]);
         assert!(spot.read_with(cx,|s,_|matches!(s.page,Page::Media(n) if s.player.catalog.entries[n].item.kind==crate::Kind::Album)));

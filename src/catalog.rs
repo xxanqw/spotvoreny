@@ -1,5 +1,6 @@
 //! Stable page handles for Spotify entities. Only the offline demo creates sample shelves.
 use crate::model::{Id, Page, Playlist, Track};
+use crate::release::{Format, Group, Release};
 use serde::{Deserialize, Serialize};
 
 pub const LIKED_URI: &str = "spotify:collection:tracks";
@@ -48,7 +49,7 @@ pub struct Item {
     pub art: usize,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PublicProfile {
     pub name: String,
     pub photo: String,
@@ -56,8 +57,10 @@ pub struct PublicProfile {
     pub following: Option<u64>,
     pub total: u64,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default)]
+    pub releases: std::collections::HashMap<String, Release>,
     #[serde(default)]
     pub profile: Option<PublicProfile>,
     #[serde(default)]
@@ -81,6 +84,7 @@ pub enum Target {
     Shelf(usize),
     Top(usize),
     Detail(usize),
+    Releases(usize, Group),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LoadError {
@@ -102,7 +106,9 @@ pub struct Details {
     pub world_rank: Option<u32>,
     pub gallery: Vec<String>,
     pub photo_index: usize,
-    pub albums: PageData,
+    pub release: Option<Box<Release>>,
+    pub group: Group,
+    pub discography: [PageData; 3],
     pub related: PageData,
     pub bio: String,
     pub banner: String,
@@ -135,10 +141,28 @@ impl Catalog {
             Target::Shelf(n) => &mut self.shelves[n],
             Target::Top(n) => &mut self.top[n],
             Target::Detail(n) => &mut self.entries[n].data,
+            Target::Releases(n, group) => &mut self.entries[n].details.discography[group as usize],
         }
     }
     pub fn add(&mut self, item: Item) -> usize {
-        if let Some(i) = self.entries.iter().position(|v| v.item.uri == item.uri) {
+        if let Some((i, entry)) = self
+            .entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, v)| v.item.uri == item.uri)
+        {
+            // A refreshed shelf can rename a playlist or replace its cover.
+            // Preserve the entry ID and any richer details from an open page.
+            if !item.name.is_empty() {
+                entry.item.name = item.name;
+            }
+            if !item.image.is_empty()
+                && (!entry.data.loaded
+                    || entry.item.image.is_empty()
+                    || item.kind == Kind::Playlist)
+            {
+                entry.item.image = item.image;
+            }
             return i;
         }
         let i = self.entries.len();
@@ -149,7 +173,7 @@ impl Catalog {
         });
         i
     }
-    pub fn apply(&mut self, target: Target, offset: usize, batch: Batch, tracks: Vec<Id>) {
+    pub fn apply(&mut self, target: Target, offset: usize, mut batch: Batch, tracks: Vec<Id>) {
         let ids: Vec<_> = batch
             .items
             .into_iter()
@@ -161,7 +185,14 @@ impl Catalog {
                 let description = (matches!(target, Target::Shelf(_))
                     && item.kind == Kind::Playlist)
                     .then(|| item.subtitle.clone());
+                let release = batch.releases.remove(&item.uri);
                 let i = self.add(item);
+                let entry = &mut self.entries[i];
+                if let Some(release) = release
+                    && !entry.data.loaded
+                {
+                    entry.details.release = Some(Box::new(release));
+                }
                 if let Some(description) = description
                     && !description.is_empty()
                 {
@@ -192,7 +223,46 @@ impl Catalog {
         if offset == 0 {
             data.ids.clear();
         }
-        if matches!(target, Target::Shelf(_) | Target::Library | Target::Profile) {
+        if let Target::Releases(n, Group::All) = target
+            && offset == 0
+        {
+            let all = PageData {
+                ids,
+                loaded: true,
+                next: batch.next,
+                ..Default::default()
+            };
+            // A complete first page can serve every tab without another request.
+            if all.next.is_none() {
+                let mut pages = [
+                    PageData::default(),
+                    PageData::default(),
+                    PageData::default(),
+                ];
+                for &id in &all.ids {
+                    let group = match self.entries[id]
+                        .details
+                        .release
+                        .as_deref()
+                        .map(|r| r.format)
+                    {
+                        Some(Format::Single | Format::Ep) => Group::Singles,
+                        Some(Format::Compilation) => continue,
+                        _ => Group::Albums,
+                    };
+                    pages[group as usize].ids.push(id);
+                }
+                pages[Group::Albums as usize].loaded = true;
+                pages[Group::Singles as usize].loaded = true;
+                self.entries[n].details.discography = pages;
+            }
+            self.entries[n].details.discography[Group::All as usize] = all;
+            return;
+        }
+        if matches!(
+            target,
+            Target::Shelf(_) | Target::Library | Target::Profile | Target::Releases(..)
+        ) {
             for id in ids {
                 if !data.ids.contains(&id) {
                     data.ids.push(id)
@@ -204,6 +274,9 @@ impl Catalog {
         if let Target::Detail(n) = target {
             let entry = &mut self.entries[n];
             if offset == 0 {
+                if let Some(release) = batch.releases.remove(&entry.item.uri) {
+                    entry.details.release = Some(Box::new(release));
+                }
                 if !batch.photo.is_empty() {
                     entry.item.image = batch.photo;
                 }
@@ -226,12 +299,6 @@ impl Catalog {
                 entry.details.banner = batch.banner;
                 entry.details.follow = batch.follow;
                 entry.details.related.ids = related;
-                entry.details.albums.ids.clear();
-            }
-            for id in ids {
-                if !entry.details.albums.ids.contains(&id) {
-                    entry.details.albums.ids.push(id)
-                }
             }
         }
     }
@@ -316,7 +383,11 @@ impl Catalog {
                 "{} • {}. 🎧 У деморежимі доступні тільки треки з локальної колекції.",
                 t.artist, t.album
             );
-            c.entries[artist].details.albums.ids.push(album);
+            for group in [Group::All, Group::Albums] {
+                c.entries[artist].details.discography[group as usize]
+                    .ids
+                    .push(album);
+            }
             c.entries[album].data.ids.push(i);
             if !c.shelves[5].ids.contains(&artist) {
                 c.shelves[5].ids.push(artist)

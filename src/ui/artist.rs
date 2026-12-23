@@ -32,8 +32,27 @@ fn bio_runs(text: &str, color: u32) -> Vec<TextRun> {
     runs
 }
 
-pub(super) fn biography(text: &str, color: u32) -> StyledText {
+fn biography(text: &str, color: u32) -> StyledText {
     StyledText::new(text.to_owned()).with_runs(bio_runs(text, color))
+}
+
+pub(super) fn bio_preview(text: &str, size: f32, line_height: f32, color: u32) -> Div {
+    // GPUI clamps each paragraph separately. Flatten breaks in the preview
+    // and cap shaping work without splitting emoji or changing the full bio.
+    let mut clusters = text.graphemes(true);
+    let prefix = clusters.by_ref().take(512).collect::<String>();
+    let mut preview = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clusters.next().is_some() {
+        preview.push('…');
+    }
+    div()
+        .text_size(px(size))
+        .line_height(px(line_height))
+        .line_clamp(3)
+        .max_h(px(3. * line_height))
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(biography(&preview, color))
 }
 
 pub(super) fn rank_badge(rank: u32) -> Div {
@@ -45,22 +64,20 @@ pub(super) fn rank_badge(rank: u32) -> Div {
         .flex_none()
 }
 fn photo(url: &str, w: f32, h: f32) -> Img {
-    img(ImageSource::Resource(Resource::Embedded(
-        format!("art/{url}").into(),
-    )))
-    .w(px(w))
-    .h(px(h))
-    .flex_none()
-    .object_fit(ObjectFit::Contain)
-    .rounded(px(9.))
-    .with_fallback(move || {
-        row()
-            .justify_center()
-            .w(px(w))
-            .h(px(h))
-            .child(label("Фото недоступне", 15., SUB))
-            .into_any_element()
-    })
+    img(original_art(url))
+        .w(px(w))
+        .h(px(h))
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
+        .rounded(px(9.))
+        .with_fallback(move || {
+            row()
+                .justify_center()
+                .w(px(w))
+                .h(px(h))
+                .child(label("Фото недоступне", 15., SUB))
+                .into_any_element()
+        })
 }
 fn controls(n: usize, d: &catalog::Details, cx: &Cx) -> Div {
     row()
@@ -175,6 +192,7 @@ impl Spot {
                         .mt(px(6.))
                         .text_size(px(16.))
                         .line_height(px(25.))
+                        .debug_selector(|| "full-bio".into())
                         .child(biography(&d.bio, 0xe5e5e5)),
                 )
             });

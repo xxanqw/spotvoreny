@@ -59,6 +59,7 @@ impl Match {
                 .collect();
         }
         (!lines.is_empty()).then(|| Words {
+            colors: None,
             lines,
             synced,
             provider: "LRCLIB".into(),

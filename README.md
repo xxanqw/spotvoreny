@@ -7,11 +7,13 @@ An unofficial Ukrainian-language Spotify client for Linux, written in Rust and G
 Use a current stable Rust toolchain, a working Vulkan driver and a running audio session. On a Plasma desktop with Rust and drivers installed, the usual build dependencies are
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf fontconfig libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader xdg-utils noto-fonts noto-fonts-emoji
+sudo pacman -S --needed base-devel pkgconf fontconfig libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader xdg-utils wl-clipboard noto-fonts noto-fonts-emoji
 cargo run --locked
 ```
 
 For a standalone executable, run `cargo build --release --locked`. Run `./install-desktop.sh` after building to install the executable, launcher and app icon for your user. The installer requires `desktop-file-utils` and `librsvg` for the PNG icon sizes. Run it once even when using `cargo run` so Wayland can match the window to its launcher. The player window title follows the selected song, including while paused. For a development build, use `./install-desktop.sh target/debug/spotvoreny`. Rerun the installer after rebuilding to update the menu copy. The app embeds Inter, icons and demo artwork. Spotify Soloist is downloaded separately from Spotify.
+
+Wayland link buttons use `wl-copy` from `wl-clipboard`. For the optional live visualizer on Arch, install `pipewire` and `pipewire-audio`.
 
 ## First run
 
@@ -43,19 +45,27 @@ Click your avatar and choose **Профіль** to see your Spotify profile. The
 
 Right-click a track, album, artist, playlist, podcast or episode and choose **Скопіювати посилання**. The share button on a detail page or in Now Playing also copies an `open.spotify.com` link to the clipboard.
 
+Click the current cover to open **Зараз грає**. With librespot connected and FFmpeg installed, Spotify Canvas loops silently in the panel and pauses with the song. Disable it under **Налаштування → Вигляд → Spotify Canvas**. The app only asks Spotify for the visible track. It keeps up to eight recent Canvas results in memory for five minutes, with a 24 MiB limit on compressed clips. Decoding stops when the panel closes. Until the first frame arrives, or if there is no video, a square cover appears above the title. The artist preview shows up to three lines of the biography.
+
 If Spotify includes DJ in Made For You, it appears first. Click DJ in Home or the library to start a Spotify DJ session on Soloist through Connect. The current page stays open. While DJ is starting or active, the queue closes and the queue button and shortcut are unavailable. DJ requires a supported Spotify account and a paired Soloist device.
 
 Shuffle is hidden during DJ playback. The blue waveform button **Змінити тему DJ** replaces Repeat. It sends a Connect `jump` signal to the active Soloist device to [change the mood](https://support.spotify.com/co-en/article/dj/). Next still skips one song. While Soloist reports a DJ announcement, Previous, Pause, Next and the DJ button are disabled. The same restriction applies to Space and Ctrl+Left/Right.
 
-Click an artist name in a track row or the player to open the artist’s page. Spotify supplies popular songs, releases, similar artists, photos, audience figures and biography when available. The worldwide rank appears only when Spotify returns `worldRank`. Open **Про виконавця** and click a gallery photo to enlarge it. Use the arrow keys to browse photos. Biography emoji use the system Noto fonts.
+Click an artist name in a track row or the player to open the artist’s page. Spotify supplies popular songs, releases, similar artists, photos, audience figures and biography when available. The worldwide rank appears only when Spotify returns `worldRank`. Click **Про виконавця** to jump to the three-line preview at the bottom of the artist page. Click the card to read the full biography, then click a gallery photo to enlarge it. Use the arrow keys to browse photos. Biography emoji use the system Noto fonts.
+
+Discography loads independently of the popular tracks. The discography tabs show all releases, albums, or singles and EPs together. Album pages include the release date at Spotify’s available precision, artist links, label and ℗/© notices when provided. The client treats a Web API single with four to six tracks as an EP unless more specific metadata is available. Album pages are cached for 24 hours.
 
 The personal API serves albums and podcast episodes. Spotify can change the private Pathfinder queries for personalized feeds and artist metadata independently of the Web API. See the protocol examples in [Spotifast](https://github.com/crmne/spotifast/tree/main/src), particularly `made_for_you.rs`, `new_releases.rs`, `session_reads.rs` and `player.rs`.
 
 ### Library cache
 
-After Spotify confirms the account, Spotvoreny reads metadata from `$XDG_CACHE_HOME/spotvoreny/library-v1` or `~/.cache/spotvoreny/library-v1`. Each account has a separate directory. Signing out clears that account’s cache. The files contain library and Home metadata. Credentials stay in Secret Service and Soloist manages audio separately.
+After Spotify confirms the account, Spotvoreny reads metadata from `$XDG_CACHE_HOME/spotvoreny/library-v1` or `~/.cache/spotvoreny/library-v1`. Each account has a separate directory. Signing out clears that account’s cache. The files contain library, Home and artist metadata. Artist profiles, recording credits and discography pages are cached for thirty minutes. Follow status is checked separately. Credentials stay in Secret Service and Soloist manages audio separately.
 
 On startup, playlists, pins and Liked Songs reuse data for ten minutes. Recent plays reuse data for two minutes. Home sections use thirty minutes, or six hours for top artists and tracks. When a playlist’s Spotify `snapshot_id` is unchanged, its tracks can be reused across launches. Confirmed edits update or invalidate the affected cache.
+
+Spotvoreny can display a cached first page up to a day old while refreshing Home, mixes, podcasts, artists and the public profile. Album tracks appear before supplementary rights and release metadata arrive. Independent catalog requests share a librespot session, with up to four requests in flight. Mixes, radio and popular tracks request metadata in batches of up to 30 unique tracks.
+
+Public Spotify artwork with a stable image ID is cached separately in `$XDG_CACHE_HOME/spotvoreny/art-v1` (default `~/.cache/spotvoreny/art-v1`). This cache is shared across sign-ins and evicts older files at 128 MiB. Signed URLs are excluded.
 
 For an older Liked Songs cache, Spotvoreny compares Spotify’s total and first page with the saved list. If the overlap matches, it reuses the rest and includes any new tracks at the start. Deletions or a mismatch can require full pagination. Changes deeper in the list that preserve both the total and the first page are reconciled on the next sync after seven days. Press **Ctrl+R** in a library playlist, Liked Songs or Recent to refresh that entire list immediately.
 
@@ -96,6 +106,14 @@ The library includes saved songs, recent plays and playlists. Changes to likes, 
 
 Opening lyrics first requests Spotify’s `color-lyrics` transcription using the track ID and album image ID. If this fails or no text is available, the optional [LRCLIB](https://lrclib.net/docs) fallback sends the title, primary artist, album and duration. It tries an exact lookup and then searches for a close recording match. Disable **Шукати тексти на LRCLIB** under **Налаштування → Тексти пісень** to use librespot alone. Synced lyrics follow playback unless you disable **Стежити за поточним рядком**. Live preferences are stored in `$XDG_STATE_HOME/spotvoreny/settings.json` or `~/.local/state/spotvoreny/settings.json`.
 
+Lyrics use the Spotify palette or a color sampled from the track artwork. Scrolling pauses automatic following. Click **До поточного рядка** to return to the singer, or click a timed line to seek.
+
+**Налаштування → Візуалізатор плеєра** controls the player bar spectrum, waveform, brightness, colors and frame rate. Set the limit from 15 to 240 FPS using the slider, preset buttons or single-frame steps. The default is 60 FPS. The display refresh rate and available rendering time limit the actual frame rate. Choose the cover palette, select a preset or enter a six-digit HEX code and click **Один колір**. Add up to seven more stops with **+ Додати**. Click a swatch to remove it or **Розвернути** to reverse the gradient.
+
+The visualizer uses `pw-dump`, `pw-cat`, `stdbuf` (GNU coreutils) and `pw-link` to connect only to local Soloist playback ports. It compensates for [Soloist’s native PipeWire volume curve](https://github.com/crmne/spotifast/blob/main/src/soloist/audio.rs#L1579-L1580) on an in-memory copy. Changing the slider from 1% to 100% keeps the same visual scale while quiet passages in the music still fade naturally. The spectrum uses 75 bands with a linear amplitude scale inspired by [Spotifast’s analyser](https://github.com/crmne/spotifast/blob/main/src/vis.rs#L637-L678). Muting Soloist silences the display. When the PipeWire utilities or matching playback stream are unavailable, the player bar stays plain. **Вимк.** stops the visualizer and releases its audio links.
+
+In both modes, strong bass hits light up the bottom edge of the player in the selected palette. The glow fades on sustained notes and follows the visualizer brightness setting.
+
 The artist panel uses the [artist endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-artist) and optional metadata from librespot. Biography and contributor roles depend on what the session returns. Lyrics stay in memory. The public Web API does not expose SongDNA or lyrics. The credits panel cannot provide SongDNA's sample and cover relationships.
 
 ## Development
@@ -107,6 +125,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked official_archive -- --ignored
 cargo test --locked lookup_public_track -- --ignored
+cargo test --locked page_timing -- --ignored --nocapture
 cargo test --locked scroll_timing -- --ignored --nocapture
 cargo build --locked
 ```

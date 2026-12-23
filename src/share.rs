@@ -65,3 +65,57 @@ fn public_links_only() {
         assert!(parts(uri).is_none());
     }
 }
+
+impl crate::Spot {
+    pub(crate) fn copy_link(
+        &mut self,
+        url: String,
+        message: &'static str,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if url.is_empty() {
+            self.message("Посилання порожнє");
+            return;
+        }
+        // GPUI 0.2.2 uses the last keyboard serial even for mouse clicks.
+        // On Wayland a compositor can silently reject that selection.
+        if !cfg!(test) && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let job = cx.background_executor().spawn(async move {
+                use std::{
+                    io::Write,
+                    process::{Command, Stdio},
+                };
+                let result = (|| -> std::io::Result<bool> {
+                    let mut child = Command::new("wl-copy")
+                        .args(["--type", "text/plain;charset=utf-8"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    let written = child.stdin.take().unwrap().write_all(url.as_bytes());
+                    let status = child.wait()?;
+                    Ok(written.is_ok() && status.success())
+                })();
+                (url, result)
+            });
+            cx.spawn(async move |weak, cx| {
+                let (url, result) = job.await;
+                let _ = weak.update(cx, |s, cx| {
+                    match result {
+                        Ok(true) => s.message(message),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                            s.message("Для надійного копіювання у Wayland встанови wl-clipboard");
+                        }
+                        _ => s.message("Не вдалося скопіювати посилання"),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+            self.message(message);
+        }
+    }
+}

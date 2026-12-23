@@ -2,17 +2,25 @@
 //! so keep its query identifiers and decoders separate from the public API.
 //! Protocol reference: github.com/crmne/spotifast, made_for_you.rs and new_releases.rs.
 use crate::{
-    account::{API, SharedWorker, art, items, string, track, valid},
+    account::{API, art, items, string, track, valid},
     catalog::{Batch, Item, Kind, PERIODS, Target},
-    metadata::{Worker, plain_text},
+    metadata::{CatalogClient, plain_text},
     model::Track,
+    release::{Format, Group, Release},
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::{Artist, Metadata, Playlist};
+use librespot_protocol::{
+    extended_metadata::{
+        BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionQuery,
+    },
+    extension_kind::ExtensionKind,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const SECTIONS: [&str; 2] = [
@@ -126,6 +134,11 @@ fn parse_shelf(data: &Value, releases: bool, offset: usize) -> Result<Batch> {
             if let Some(card) = card
                 && !batch.items.iter().any(|i| i.uri == card.uri)
             {
+                if card.kind == Kind::Album {
+                    batch
+                        .releases
+                        .insert(card.uri.clone(), Release::from_web(row));
+                }
                 batch.items.push(card)
             }
         }
@@ -205,11 +218,16 @@ pub async fn shelf(session: &Session, n: usize, offset: usize, access: &str) -> 
     Ok(batch)
 }
 async fn partner(session: &Session, body: &Value) -> Result<Value> {
-    let http = Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    static HTTP: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
+    let http = HTTP
+        .get_or_try_init(|| async {
+            Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+        })
+        .await?;
     let token = session.login5().auth_token().await?;
     let client = session.spclient().client_token().await?;
     let data = http
@@ -224,45 +242,159 @@ async fn partner(session: &Session, body: &Value) -> Result<Value> {
         .await?;
     Ok(data)
 }
-async fn tracks(session: &Session, uris: Vec<SpotifyUri>) -> Vec<Track> {
-    stream::iter(uris)
-        .map(|key| async move {
-            let t = librespot_metadata::Track::get(session, &key).await.ok()?;
-            Some(Track {
-                uri: t.id.to_uri().ok()?,
-                title: t.name,
-                artist: t
-                    .artists
-                    .iter()
-                    .map(|a| a.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                artists: t
-                    .artists
-                    .iter()
-                    .filter_map(|a| Some((a.id.to_id().ok()?, a.name.clone())))
-                    .collect(),
-                artist_id: t
-                    .artists
-                    .first()
-                    .and_then(|a| a.id.to_id().ok())
-                    .unwrap_or_default(),
-                image: t
-                    .album
-                    .covers
-                    .first()
-                    .map(|c| format!("https://i.scdn.co/image/{}", c.id))
-                    .unwrap_or_default(),
-                album_uri: t.album.id.to_uri().unwrap_or_default(),
-                album: t.album.name,
-                seconds: (t.duration / 1000).max(1) as u32,
+fn track_row(t: librespot_metadata::Track) -> Option<Track> {
+    Some(Track {
+        uri: t.id.to_uri().ok()?,
+        title: t.name,
+        artist: t
+            .artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        artists: t
+            .artists
+            .iter()
+            .filter_map(|a| Some((a.id.to_id().ok()?, a.name.clone())))
+            .collect(),
+        artist_id: t
+            .artists
+            .first()
+            .and_then(|a| a.id.to_id().ok())
+            .unwrap_or_default(),
+        image: t
+            .album
+            .covers
+            .first()
+            .map(|c| format!("https://i.scdn.co/image/{}", c.id))
+            .unwrap_or_default(),
+        thumbnail: t
+            .album
+            .covers
+            .iter()
+            .filter(|c| c.width >= 64)
+            .min_by_key(|c| c.width)
+            .map(|c| format!("https://i.scdn.co/image/{}", c.id))
+            .unwrap_or_default(),
+        album_uri: t.album.id.to_uri().unwrap_or_default(),
+        album: t.album.name,
+        seconds: (t.duration / 1000).max(1) as u32,
+        ..Default::default()
+    })
+}
+
+fn track_request(keys: &[String]) -> BatchedEntityRequest {
+    BatchedEntityRequest {
+        entity_request: keys
+            .iter()
+            .map(|uri| EntityRequest {
+                entity_uri: uri.clone(),
+                query: vec![ExtensionQuery {
+                    extension_kind: ExtensionKind::TRACK_V4.into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
             })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn unpack_tracks(response: BatchedExtensionResponse) -> HashMap<String, Track> {
+    use protobuf::Message;
+    response
+        .extended_metadata
+        .into_iter()
+        .flat_map(|group| group.extension_data)
+        .filter_map(|row| {
+            let bytes = row.extension_data.into_option()?.value;
+            let msg = librespot_protocol::metadata::Track::parse_from_bytes(&bytes).ok()?;
+            let track = track_row(librespot_metadata::Track::try_from(&msg).ok()?)?;
+            let uri = if row.entity_uri.is_empty() {
+                track.uri.clone()
+            } else {
+                row.entity_uri
+            };
+            Some((uri, track))
         })
-        .buffered(6)
-        .filter_map(std::future::ready)
         .collect()
-        .await
+}
+
+// The response may be reordered or partial. Deduplicate only the network
+// requests, keeping every occurrence in the original playlist.
+async fn load_tracks<F, Fut>(uris: Vec<SpotifyUri>, fetch: F) -> Vec<Track>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = HashMap<String, Track>>,
+{
+    let order: Vec<_> = uris
+        .into_iter()
+        .filter_map(|uri| uri.to_uri().ok())
+        .filter(|uri| crate::account::track_id(uri).is_some())
+        .collect();
+    let mut seen = HashSet::new();
+    let unique: Vec<_> = order
+        .iter()
+        .filter(|uri| seen.insert(*uri))
+        .cloned()
+        .collect();
+    let mut by_uri = HashMap::new();
+    let jobs: Vec<_> = unique.chunks(30).map(|keys| fetch(keys.to_vec())).collect();
+    let mut chunks = stream::iter(jobs).buffer_unordered(3);
+    while let Some(rows) = chunks.next().await {
+        by_uri.extend(rows);
+    }
+    order
+        .iter()
+        .filter_map(|uri| by_uri.get(uri).cloned())
+        .collect()
+}
+
+async fn tracks(session: &Session, uris: Vec<SpotifyUri>) -> Vec<Track> {
+    load_tracks(uris, |keys| async move {
+        let response = session
+            .spclient()
+            .get_extended_metadata(track_request(&keys))
+            .await;
+        let mut rows = match response {
+            Ok(data) => {
+                let limited = data.extended_metadata.iter().any(|group| {
+                    group.header.provider_error_status == 429
+                        || group
+                            .extension_data
+                            .iter()
+                            .any(|row| row.header.status_code == 429)
+                });
+                let rows = unpack_tracks(data);
+                if limited {
+                    return rows;
+                }
+                rows
+            }
+            Err(err) if err.kind == librespot_core::error::ErrorKind::InvalidArgument => {
+                HashMap::new()
+            }
+            // In particular, never turn rate limiting into a burst of retries.
+            Err(_) => return HashMap::new(),
+        };
+        let missing: Vec<_> = keys
+            .into_iter()
+            .filter(|uri| !rows.contains_key(uri))
+            .collect();
+        let fallback = stream::iter(missing)
+            .map(|uri| async move {
+                let key = SpotifyUri::from_uri(&uri).ok()?;
+                let t = librespot_metadata::Track::get(session, &key).await.ok()?;
+                Some((uri, track_row(t)?))
+            })
+            .buffer_unordered(4)
+            .filter_map(std::future::ready)
+            .collect::<Vec<_>>()
+            .await;
+        rows.extend(fallback);
+        rows
+    })
+    .await
 }
 fn artist_query(uri: &str, related: bool) -> Value {
     let (name, hash, variables) = if related {
@@ -310,6 +442,22 @@ fn gallery(visuals: &Value) -> Vec<String> {
     }
     images
 }
+pub async fn panel_artist(session: &Session, card: &mut crate::account::Card) -> Result<()> {
+    let uri = format!("spotify:artist:{}", card.id);
+    let overview = partner(session, &artist_query(&uri, false)).await?;
+    let artist = &overview["data"]["artistUnion"];
+    let profile = &artist["profile"];
+    let details = artist_info(&overview, &Value::Null);
+    if let Some(name) = profile["name"].as_str() {
+        card.name = name.to_owned();
+    }
+    card.stats = details.stats;
+    card.bio = details.bio;
+    card.banner = details.banner;
+    card.photo = details.photo;
+    Ok(())
+}
+
 fn artist_info(overview: &Value, related: &Value) -> Batch {
     let a = &overview["data"]["artistUnion"];
     let mut b = Batch {
@@ -454,7 +602,31 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
     }
     let key = SpotifyUri::from_uri(uri)?;
     let mut b = Batch::default();
-    if uri.starts_with("spotify:playlist:") {
+    if uri.starts_with("spotify:album:") {
+        use librespot_metadata::{Album, album::AlbumType, copyright::CopyrightType};
+        let album = Album::get(session, &key).await?;
+        let mut release = Release {
+            format: match album.album_type {
+                AlbumType::EP => Format::Ep,
+                AlbumType::SINGLE => Format::Single,
+                AlbumType::COMPILATION => Format::Compilation,
+                _ => Format::Album,
+            },
+            label: album.label,
+            ..Default::default()
+        };
+        for line in album.copyrights.iter() {
+            release.add_right(
+                if line.copyright_type == CopyrightType::P {
+                    "P"
+                } else {
+                    "C"
+                },
+                &line.text,
+            );
+        }
+        b.releases.insert(uri.to_owned(), release);
+    } else if uri.starts_with("spotify:playlist:") {
         let list = Playlist::get(session, &key).await?;
         let ids: Vec<_> = list.tracks().skip(offset).take(30).cloned().collect();
         let end = offset + ids.len();
@@ -464,33 +636,35 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
     } else {
         let overview_query = artist_query(uri, false);
         let related_query = artist_query(uri, true);
-        let (meta, overview, related) = tokio::join!(
-            Artist::get(session, &key),
-            partner(session, &overview_query),
-            partner(session, &related_query)
-        );
-        let overview = overview.unwrap_or_default();
-        b = artist_info(&overview, &related.unwrap_or_default());
-        let keys: Vec<_> =
-            items(&overview["data"]["artistUnion"]["discography"]["topTracks"]["items"])
+        let overview_tracks = async {
+            let overview = partner(session, &overview_query).await.unwrap_or_default();
+            let keys = items(&overview["data"]["artistUnion"]["discography"]["topTracks"]["items"])
                 .filter_map(|row| SpotifyUri::from_uri(row["track"]["uri"].as_str()?).ok())
                 .take(10)
                 .collect();
-        let country = session.country();
-        let ranking = meta.as_ref().ok().and_then(|a| {
-            a.top_tracks
+            let popular = tracks(session, keys).await;
+            (overview, popular)
+        };
+        let (meta, (overview, popular), related) = tokio::join!(
+            Artist::get(session, &key),
+            overview_tracks,
+            partner(session, &related_query)
+        );
+        b = artist_info(&overview, &related.unwrap_or_default());
+        b.tracks = popular;
+        if b.tracks.is_empty()
+            && let Ok(a) = &meta
+        {
+            let country = session.country();
+            if let Some(top) = a
+                .top_tracks
                 .iter()
                 .find(|t| t.country == country)
                 .or_else(|| a.top_tracks.iter().find(|t| t.country == "ZZ"))
-        });
-        let keys = if !keys.is_empty() {
-            keys
-        } else if let Some(top) = ranking {
-            top.tracks.iter().take(10).cloned().collect()
-        } else {
-            vec![]
-        };
-        b.tracks = tracks(session, keys).await;
+            {
+                b.tracks = tracks(session, top.tracks.iter().take(10).cloned().collect()).await;
+            }
+        }
         if let Ok(a) = meta {
             for group in a.biographies.iter().flat_map(|bio| &bio.portrait_group) {
                 if let Some(image) = group.iter().max_by_key(|image| image.width) {
@@ -533,29 +707,46 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
     Ok(b)
 }
 
+fn album_tracks(page: &Value, item: &Item, album: &Value, offset: usize) -> Result<Batch> {
+    let rows = page["items"].as_array().context("album tracks")?;
+    let photo = art(&album["images"]);
+    let mut b = Batch {
+        next: page_next(page, offset, rows.len()),
+        photo,
+        ..Default::default()
+    };
+    for row in rows {
+        if let Some(mut t) = track(row) {
+            t.album = item.name.clone();
+            t.album_uri = item.uri.clone();
+            t.image = if b.photo.is_empty() {
+                item.image.clone()
+            } else {
+                b.photo.clone()
+            };
+            b.tracks.push(t);
+        }
+    }
+    Ok(b)
+}
+
 pub struct Spotify {
     pub http: Client,
     pub credentials: Option<librespot_core::authentication::Credentials>,
     pub token: String,
-    pub worker: SharedWorker,
+    pub worker: CatalogClient,
+    pub store: crate::cache::Store,
+    pub events: flume::Sender<crate::account::Reply>,
 }
 impl Spotify {
     async fn private(&self, section: Option<usize>, uri: &str, offset: usize) -> Result<Batch> {
-        let mut slot = self.worker.lock().await;
-        let mut w = match slot.take() {
-            Some(w) => w,
-            None => {
-                Worker::start(
-                    self.credentials
-                        .as_ref()
-                        .context("missing streaming grant")?,
-                )
-                .await?
-            }
-        };
-        let b = w.catalog(section, uri, offset, &self.token).await?;
-        *slot = Some(w);
-        b.context("Spotify metadata unavailable")
+        let credentials = self
+            .credentials
+            .as_ref()
+            .context("missing streaming grant")?;
+        self.worker
+            .load(credentials, section, uri, offset, &self.token)
+            .await
     }
     async fn get(&self, path: &str) -> Result<Value> {
         Ok(self
@@ -568,33 +759,62 @@ impl Spotify {
             .json()
             .await?)
     }
-    async fn artist(&self, id: &str, offset: usize) -> Result<Batch> {
-        let uri = format!("spotify:artist:{id}");
-        // Personal applications accept at most ten releases per artist page.
-        let albums = format!(
-            "artists/{id}/albums?include_groups=album,single,compilation&limit=10&offset={offset}"
+    async fn discography(&self, id: &str, group: Group, offset: usize) -> Result<Batch> {
+        let path = format!(
+            "artists/{id}/albums?include_groups={}&limit=10&offset={offset}",
+            group.query()
         );
-        let mut b = Batch::default();
-        let albums = if offset == 0 {
-            let profile = format!("artists/{id}");
-            let saved = format!("me/library/contains?uris={uri}");
-            let (meta, info, follow, albums) = tokio::join!(
-                self.private(None, &uri, 0),
-                self.get(&profile),
-                self.get(&saved),
-                self.get(&albums)
-            );
-            if let Ok(meta) = meta {
-                b = meta
+        let page = self.get(&path).await?;
+        let rows = page["items"].as_array().context("albums")?;
+        let mut b = Batch {
+            next: page_next(&page, offset, rows.len()),
+            ..Default::default()
+        };
+        for row in rows {
+            let release = Release::from_web(row);
+            if let Some(card) = item(row, Kind::Album, release.caption(), art(&row["images"])) {
+                b.releases.insert(card.uri.clone(), release);
+                b.items.push(card);
             }
-            if let Ok(info) = info {
+        }
+        Ok(b)
+    }
+    async fn artist(&self, n: usize, id: &str) -> Result<Batch> {
+        let uri = format!("spotify:artist:{id}");
+        let saved = format!("me/library/contains?uris={uri}");
+        // Follow state is account data and must always be checked separately.
+        let key = format!("artist-{id}");
+        let details = async {
+            if let Some(data) = self.store.page(&key, 30 * 60, |old| {
+                let _ = self
+                    .events
+                    .send(crate::account::Reply::Preview(Target::Detail(n), old));
+            }) {
+                return Ok(data);
+            }
+            let profile = async {
+                let info = self.get(&format!("artists/{id}")).await?;
+                let photo = art(&info["images"]);
+                let stats = info["followers"]["total"]
+                    .as_u64()
+                    .map(|n| format!("Підписники • {}", audience(n)))
+                    .unwrap_or_default();
+                let _ = self.events.send(crate::account::Reply::ArtistHeader(
+                    n,
+                    uri.clone(),
+                    photo.clone(),
+                    stats.clone(),
+                ));
+                Ok::<_, anyhow::Error>((photo, stats))
+            };
+            let (meta, info) = tokio::join!(self.private(None, &uri, 0), profile);
+            let mut b = meta.unwrap_or_default();
+            if let Ok((photo, stats)) = info {
                 if b.photo.is_empty() {
-                    b.photo = art(&info["images"]);
+                    b.photo = photo;
                 }
-                if b.stats.is_empty()
-                    && let Some(n) = info["followers"]["total"].as_u64()
-                {
-                    b.stats = format!("Підписники • {}", audience(n))
+                if b.stats.is_empty() {
+                    b.stats = stats;
                 }
             }
             if b.tracks.is_empty()
@@ -605,72 +825,111 @@ impl Spotify {
                     .take(10)
                     .collect();
             }
-            b.follow = follow.ok().and_then(|v| v[0].as_bool());
-            albums
-        } else {
-            self.get(&albums).await
+            if !b.tracks.is_empty() && (!b.bio.is_empty() || !b.banner.is_empty()) {
+                self.store.save_home(&key, &b);
+            }
+            ensure!(
+                !b.tracks.is_empty()
+                    || !b.bio.is_empty()
+                    || !b.photo.is_empty()
+                    || !b.stats.is_empty()
+                    || !b.banner.is_empty(),
+                "artist unavailable"
+            );
+            Ok::<_, anyhow::Error>(b)
         };
-        if let Ok(page) = albums {
-            let rows = page["items"].as_array().context("albums")?;
-            b.next = page_next(&page, offset, rows.len());
-            b.items = rows
-                .iter()
-                .filter_map(|a| {
-                    let kind = match a["album_type"].as_str() {
-                        Some("single") => "Сингл",
-                        Some("compilation") => "Збірка",
-                        _ => "Альбом",
-                    };
-                    let year = string(&a["release_date"])
-                        .chars()
-                        .take(4)
-                        .collect::<String>();
-                    item(
-                        a,
-                        Kind::Album,
-                        format!("{year} • {kind}"),
-                        art(&a["images"]),
-                    )
-                })
-                .collect();
-        } else if offset > 0 || (b.tracks.is_empty() && b.bio.is_empty()) {
-            return Err(albums.unwrap_err());
-        }
+        let follow = self.get(&saved);
+        tokio::pin!(details, follow);
+        let (mut b, follow) = tokio::select! {
+            biased;
+            status = &mut follow => (details.await?, status),
+            result = &mut details => {
+                let b = result?;
+                let _ = self.events.send(crate::account::Reply::Preview(Target::Detail(n), b.clone()));
+                (b, follow.await)
+            }
+        };
+        b.follow = follow.ok().and_then(|v| v[0].as_bool());
         Ok(b)
     }
     pub async fn load(&self, target: Target, offset: usize, media: Option<&Item>) -> Result<Batch> {
-        let path = match target {
-            Target::Profile => return self.private(None, PROFILE, offset).await,
-            Target::Library => return self.private(None, LIBRARY, 0).await,
-            Target::Shelf(n @ 0..=2) => return self.private(Some(n), "", offset).await,
-            Target::Shelf(4) => format!("me/shows?limit=50&offset={offset}"),
-            Target::Shelf(5) => {
-                format!("me/top/artists?time_range=medium_term&limit=10&offset={offset}")
-            }
-            Target::Top(n) => format!(
-                "me/top/tracks?time_range={}&limit=10&offset={offset}",
-                PERIODS[n]
-            ),
-            Target::Detail(_) => {
-                let m = media.context("missing media")?;
-                let id = m
-                    .uri
-                    .rsplit(':')
-                    .next()
-                    .filter(|s| valid(s))
-                    .context("invalid id")?;
-                match m.kind {
-                    Kind::Artist => return self.artist(id, offset).await,
-                    Kind::Dj => anyhow::bail!("DJ is playback only"),
-                    Kind::Radio | Kind::Playlist => {
-                        return self.private(None, &m.uri, offset).await;
-                    }
-                    Kind::Album => format!("albums/{id}/tracks?limit=50&offset={offset}"),
-                    Kind::Show => format!("shows/{id}/episodes?limit=50&offset={offset}"),
+        let path =
+            match target {
+                Target::Profile => return self.private(None, PROFILE, offset).await,
+                Target::Library => return self.private(None, LIBRARY, 0).await,
+                Target::Shelf(n @ 0..=2) => return self.private(Some(n), "", offset).await,
+                Target::Shelf(4) => format!("me/shows?limit=50&offset={offset}"),
+                Target::Shelf(5) => {
+                    format!("me/top/artists?time_range=medium_term&limit=10&offset={offset}")
                 }
-            }
-            _ => anyhow::bail!("unknown shelf"),
-        };
+                Target::Top(n) => format!(
+                    "me/top/tracks?time_range={}&limit=10&offset={offset}",
+                    PERIODS[n]
+                ),
+                Target::Detail(n) | Target::Releases(n, _) => {
+                    let m = media.context("missing media")?;
+                    let id = m
+                        .uri
+                        .rsplit(':')
+                        .next()
+                        .filter(|s| valid(s))
+                        .context("invalid id")?;
+                    if let Target::Releases(_, group) = target {
+                        ensure!(m.kind == Kind::Artist);
+                        return self.discography(id, group, offset).await;
+                    }
+                    match m.kind {
+                        Kind::Artist => return self.artist(n, id).await,
+                        Kind::Dj => anyhow::bail!("DJ is playback only"),
+                        Kind::Radio | Kind::Playlist => {
+                            return self.private(None, &m.uri, offset).await;
+                        }
+                        Kind::Album if offset == 0 => {
+                            let album = self.get(&format!("albums/{id}")).await?;
+                            let mut release = Release::from_web(&album);
+                            let page = if album["tracks"]["items"].is_array() {
+                                &album["tracks"]
+                            } else {
+                                &self.get(&format!("albums/{id}/tracks?limit=50")).await?
+                            };
+                            let mut b = album_tracks(page, m, &album, 0)?;
+                            if release.total == 0 {
+                                release.total =
+                                    page["total"].as_u64().map(|n| n as usize).unwrap_or_else(
+                                        || if b.next.is_none() { b.tracks.len() } else { 0 },
+                                    );
+                            }
+                            let supplement = self.credentials.is_some() && release.needs_metadata();
+                            b.releases.insert(m.uri.clone(), release);
+                            if supplement {
+                                // The list is playable while the optional rights and EP flag load.
+                                let _ = self
+                                    .events
+                                    .send(crate::account::Reply::Preview(target, b.clone()));
+                                if let Ok(Ok(mut extra)) = tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    self.private(None, &m.uri, 0),
+                                )
+                                .await
+                                    && let Some(meta) = extra.releases.remove(&m.uri)
+                                    && let Some(release) = b.releases.get_mut(&m.uri)
+                                {
+                                    release.supplement(meta);
+                                }
+                            }
+                            return Ok(b);
+                        }
+                        Kind::Album => {
+                            let page = self
+                                .get(&format!("albums/{id}/tracks?limit=50&offset={offset}"))
+                                .await?;
+                            return album_tracks(&page, m, &Value::Null, offset);
+                        }
+                        Kind::Show => format!("shows/{id}/episodes?limit=50&offset={offset}"),
+                    }
+                }
+                _ => anyhow::bail!("unknown shelf"),
+            };
         let page = self.get(&path).await?;
         let rows = page["items"].as_array().context("items")?;
         let mut b = Batch {
@@ -714,12 +973,7 @@ impl Spotify {
                                 ..Default::default()
                             });
                         }
-                    } else if let Some(mut t) = track(row) {
-                        if let Some(m) = media {
-                            t.album = m.name.clone();
-                            t.album_uri = m.uri.clone();
-                            t.image = m.image.clone();
-                        }
+                    } else if let Some(t) = track(row) {
                         b.tracks.push(t)
                     }
                 }
@@ -732,6 +986,141 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_track_metadata_and_uses_the_small_cover_for_rows() {
+        use librespot_protocol::{
+            entity_extension_data::EntityExtensionData,
+            extended_metadata::EntityExtensionDataArray, metadata,
+        };
+        use protobuf::Message;
+
+        let mut track = metadata::Track::new();
+        track.set_gid(vec![1; 16]);
+        track.set_name("First".into());
+        let album = track.album.mut_or_insert_default();
+        album.set_gid(vec![2; 16]);
+        album.date.mut_or_insert_default().set_year(2026);
+        for (size, byte) in [(640, 3), (64, 4), (300, 5)] {
+            let mut image = metadata::Image::new();
+            image.set_file_id(vec![byte; 20]);
+            image.set_width(size);
+            image.set_height(size);
+            album.cover_group.mut_or_insert_default().image.push(image);
+        }
+        let mut row = EntityExtensionData::new();
+        row.entity_uri = "request-key".into();
+        row.extension_data.mut_or_insert_default().value = track.write_to_bytes().unwrap();
+        let mut group = EntityExtensionDataArray::new();
+        group.extension_data = vec![EntityExtensionData::new(), row];
+        let mut batch = BatchedExtensionResponse::new();
+        batch.extended_metadata.push(group);
+        let rows = unpack_tracks(batch);
+        assert_eq!(rows.len(), 1);
+        let song = &rows["request-key"];
+        assert_eq!(song.title, "First");
+        assert!(song.image.ends_with(&"03".repeat(20)));
+        assert!(song.thumbnail.ends_with(&"04".repeat(20)));
+    }
+
+    #[tokio::test]
+    async fn one_batch_for_thirty_tracks_preserves_duplicates_and_order() {
+        let mut uris = (1..=30)
+            .map(|id| SpotifyUri::from_uri(&format!("spotify:track:{id:022}")).unwrap())
+            .collect::<Vec<_>>();
+        uris.push(uris[0].clone());
+        let expected = uris.iter().map(|u| u.to_uri().unwrap()).collect::<Vec<_>>();
+        let calls = std::cell::Cell::new(0);
+        let rows = load_tracks(uris, |keys| {
+            calls.set(calls.get() + 1);
+            let request = track_request(&keys);
+            assert_eq!(request.entity_request.len(), 30);
+            async move {
+                keys.into_iter()
+                    .rev()
+                    .map(|uri| {
+                        (
+                            uri.clone(),
+                            Track {
+                                uri,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect()
+            }
+        })
+        .await;
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            rows.into_iter().map(|r| r.uri).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn album_tracks_retain_parent_and_art_across_pages() {
+        let album = json!({"name":"A","uri":"spotify:album:1111111111111111111111",
+            "images":[{"url":"cover"}]});
+        let mut card = item(&album, Kind::Album, String::new(), String::new()).unwrap();
+        let mut page = json!({"items":[{"name":"Song","uri":"spotify:track:2222222222222222222222"}],"next":"next-page"});
+        let first = album_tracks(&page, &card, &album, 0).unwrap();
+        assert_eq!(first.next, Some(1));
+        assert_eq!(first.tracks[0].image, "cover");
+        card.image = first.photo;
+        page["next"] = Value::Null;
+        let last = album_tracks(&page, &card, &Value::Null, 1).unwrap();
+        assert_eq!(last.next, None);
+        assert_eq!(last.tracks[0].image, "cover");
+        assert_eq!(last.tracks[0].album, "A");
+        assert_eq!(last.tracks[0].album_uri, card.uri);
+    }
+
+    #[test]
+    fn discography_combines_singles_and_eps_without_changing_popular_tracks() {
+        let mut c = crate::catalog::Catalog::default();
+        let artist = c.add(
+            item(
+                &json!({"name":"Artist","uri":"spotify:artist:1111111111111111111111"}),
+                Kind::Artist,
+                String::new(),
+                String::new(),
+            )
+            .unwrap(),
+        );
+        let mut b = Batch::default();
+        for (i, kind) in ["single", "album", "EP", "compilation"]
+            .into_iter()
+            .enumerate()
+        {
+            let row = json!({"album_type":kind,"name":kind,"uri":format!("spotify:album:{i:022}")});
+            let release = Release::from_web(&row);
+            let card = item(&row, Kind::Album, release.caption(), String::new()).unwrap();
+            b.releases.insert(card.uri.clone(), release);
+            b.items.push(card);
+        }
+        let album = b.items[1].clone();
+        let all = Target::Releases(artist, Group::All);
+        c.apply(all, 0, b, vec![]);
+        c.apply(Target::Detail(artist), 0, Batch::default(), vec![42]);
+        let albums = Target::Releases(artist, Group::Albums);
+        let singles = Target::Releases(artist, Group::Singles);
+        assert!(c.data(singles).loaded);
+        assert_eq!(c.data(singles).ids, [1, 3]);
+        assert_eq!(c.data(albums).ids, [2]);
+        assert_eq!(c.data(all).ids, [1, 2, 3, 4]);
+        let next = Batch {
+            items: vec![album],
+            next: Some(5),
+            ..Default::default()
+        };
+        c.apply(all, 4, next, vec![]);
+        assert_eq!(c.data(all).ids, [1, 2, 3, 4]);
+        assert_eq!(c.data(all).next, Some(5));
+        assert_eq!(c.data(singles).next, None);
+        assert_eq!(c.entries[artist].data.ids, [42]);
+    }
+
     #[test]
     fn profile_only_includes_published_playlists_and_visible_counts() {
         let mut d = json!({

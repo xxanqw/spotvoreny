@@ -1,7 +1,7 @@
 //! Per-account metadata cache. Only complete collections are committed.
 //! Track IDs and page handles belong to one UI process and are never reused.
 use crate::{
-    account::{Collection, Reply, playlist, track, valid},
+    account::{Card, Collection, Reply, playlist, track, track_id, valid},
     catalog::{Batch, Item, Kind, Target},
     model::{Playlist, Track},
 };
@@ -31,15 +31,18 @@ fn fresh(at: u64, time: u64, ttl: u64) -> bool {
     at > 0 && time.checked_sub(at).is_some_and(|age| age < ttl)
 }
 
+pub(crate) fn root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+}
+
 #[derive(Clone, Default)]
 pub struct Store(Option<PathBuf>);
 impl Store {
     pub fn account(user: &str) -> Self {
-        let root = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-        Self::at(root, user)
+        Self::at(root(), user)
     }
     fn at(root: Option<PathBuf>, user: &str) -> Self {
         if user.is_empty() || user.len() > 120 {
@@ -87,8 +90,32 @@ impl Store {
         offset: usize,
         item: Option<&Item>,
     ) -> Option<(String, u64)> {
+        if let Target::Releases(_, group) = target {
+            let id = item?
+                .uri
+                .strip_prefix("spotify:artist:")
+                .filter(|id| valid(id))?;
+            return Some((
+                format!("releases-{id}-{}-{offset}", group as usize),
+                30 * MINUTE,
+            ));
+        }
         if let Target::Detail(_) = target {
             let item = item?;
+            if item.kind == Kind::Show {
+                let id = item
+                    .uri
+                    .strip_prefix("spotify:show:")
+                    .filter(|id| valid(id))?;
+                return Some((format!("show-{id}-{offset}"), 30 * MINUTE));
+            }
+            if item.kind == Kind::Album {
+                let id = item
+                    .uri
+                    .strip_prefix("spotify:album:")
+                    .filter(|id| valid(id))?;
+                return Some((format!("album-{id}-{offset}"), 24 * 3600));
+            }
             let id = item
                 .uri
                 .strip_prefix("spotify:playlist:")
@@ -107,12 +134,32 @@ impl Store {
                 format!("shelf-{n}"),
                 if n == 5 { 6 * 3600 } else { 30 * MINUTE },
             ),
-            Target::Detail(_) => return None,
+            Target::Detail(_) | Target::Releases(..) => return None,
         })
     }
-    pub fn home(&self, key: &str, ttl: u64) -> Option<Batch> {
+    pub fn card(&self, uri: &str) -> Option<Card> {
+        let (at, card): (u64, Card) = self.read(&format!("card-{}", track_id(uri)?))?;
+        fresh(at, now(), 30 * MINUTE).then_some(card)
+    }
+    pub fn save_card(&self, uri: &str, card: &Card) {
+        if let Some(id) = track_id(uri)
+            && valid(&card.id)
+            && !card.name.is_empty()
+            && (!card.bio.is_empty() || !card.stats.is_empty())
+        {
+            let _ = self.write(&format!("card-{id}"), &(now(), card));
+        }
+    }
+    pub fn page(&self, key: &str, ttl: u64, preview: impl FnOnce(Batch)) -> Option<Batch> {
         let (at, batch): (u64, Batch) = self.read(key)?;
-        fresh(at, now(), ttl).then_some(batch)
+        let time = now();
+        if fresh(at, time, ttl) {
+            return Some(batch);
+        }
+        if fresh(at, time, 24 * 3600) {
+            preview(batch);
+        }
+        None
     }
     pub fn saved_playlist(&self, item: &Item, on: bool) {
         let key = "library-v3";

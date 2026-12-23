@@ -49,8 +49,10 @@ pub struct Preferences {
 #[derive(Default, Serialize, Deserialize, Clone, Copy)]
 #[serde(default)]
 pub struct Settings {
+    pub visualizer: crate::visualizer::Style,
     pub instant_scroll: bool,
     pub disable_lrclib: bool,
+    pub disable_canvas: bool,
     pub manual_lyrics: bool,
     pub dense: bool,
     pub folded: bool,

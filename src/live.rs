@@ -341,8 +341,11 @@ impl Live {
     }
 }
 impl Spot {
-    pub fn connect_live(&mut self, cx: &mut Context<Self>) {
-        let (link, events) = soloist::start();
+    pub fn connect_live(&mut self, cx: &mut Context<Self>) -> visualizer::Audio {
+        let (link, events, audio) = soloist::start();
+        let _ = link.engine.send(Control::Visualize(
+            self.player.prefs.settings.visualizer.mode != visualizer::Mode::Off,
+        ));
         let (api, replies) = account::start();
         self.page = Page::Home;
         self.back.clear();
@@ -452,35 +455,68 @@ impl Spot {
                 }
             }
         })
-        .detach()
+        .detach();
+        audio
+    }
+    fn catalog_reply(
+        &mut self,
+        target: Target,
+        offset: usize,
+        result: Result<catalog::Batch, catalog::LoadError>,
+        preview: bool,
+    ) {
+        let l = self.live.as_mut().unwrap();
+        let p = &mut self.player;
+        // A reply queued during reauthorization can outlive its page.
+        if let Target::Detail(n) | Target::Releases(n, _) = target
+            && n >= p.catalog.entries.len()
+        {
+            return;
+        }
+        let data = p.catalog.data(target);
+        if !data.busy || data.next.unwrap_or_default() != offset {
+            return;
+        }
+        data.busy = false;
+        match result {
+            Ok(mut batch) => {
+                let tracks = std::mem::take(&mut batch.tracks)
+                    .into_iter()
+                    .map(|t| l.intern(p, t))
+                    .collect();
+                p.catalog.apply(target, offset, batch, tracks);
+                if preview {
+                    // Reserve the first page until the authoritative response.
+                    // Don't allow pagination against the previous snapshot.
+                    let data = p.catalog.data(target);
+                    data.busy = true;
+                    data.next = None;
+                }
+                self.dirty = true;
+            }
+            Err(message) => data.error = Some(message),
+        }
     }
     fn reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
         match reply {
-            Reply::Discover(target, offset, result) => {
-                // A reply queued during reauthorization can outlive its page.
-                if let Target::Detail(n) = target
-                    && n >= p.catalog.entries.len()
+            Reply::ArtistHeader(n, uri, photo, stats) => {
+                if let Some(entry) = p.catalog.entries.get_mut(n)
+                    && entry.data.busy
+                    && entry.item.uri == uri
                 {
-                    return;
-                }
-                let data = p.catalog.data(target);
-                if !data.busy || data.next.unwrap_or_default() != offset {
-                    return;
-                }
-                data.busy = false;
-                match result {
-                    Ok(mut batch) => {
-                        let tracks = std::mem::take(&mut batch.tracks)
-                            .into_iter()
-                            .map(|t| l.intern(p, t))
-                            .collect();
-                        p.catalog.apply(target, offset, batch, tracks);
-                        self.dirty = true;
+                    if entry.item.image.is_empty() {
+                        entry.item.image = photo;
                     }
-                    Err(message) => data.error = Some(message),
+                    if entry.item.subtitle.is_empty() {
+                        entry.item.subtitle = stats;
+                    }
                 }
+            }
+            Reply::Preview(target, batch) => self.catalog_reply(target, 0, Ok(batch), true),
+            Reply::Discover(target, offset, result) => {
+                self.catalog_reply(target, offset, result, false)
             }
             Reply::SavedItem(i, uri, state) => {
                 let Some(entry) = p.catalog.entries.get_mut(i) else {
@@ -653,15 +689,16 @@ impl Spot {
                 })
                 .detach()
             }
-            Reply::Failure(msg, liked) => {
-                if liked {
+            Reply::Failure(msg, collection) => {
+                if collection == Some(Collection::Liked) {
                     l.loading_liked = false;
                     l.pending_liked = None;
                 }
-                if l.panel != Some(Panel::Lyrics) {
-                    l.loading = false;
+                if let Some(Collection::List(id)) = collection
+                    && l.loading_list.as_deref() == Some(&id)
+                {
+                    l.loading_list = None;
                 }
-                l.loading_list = None;
                 self.message(&msg)
             }
             Reply::Lists(offset, lists) => {
@@ -876,7 +913,7 @@ impl Spot {
                 {
                     l.lyric_error = words.as_ref().err().copied();
                     l.words = words.ok().flatten();
-                    self.lyric_scroll = ScrollHandle::new();
+                    self.lyric_motion.reset_lines();
                     if l.panel == Some(Panel::Lyrics) {
                         l.loading = false
                     }
@@ -1019,10 +1056,8 @@ impl Spot {
             RetryLyrics => l.details(p),
             WebDashboard => cx.open_url("https://developer.spotify.com/dashboard"),
             CopyRedirect => {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    self.web.redirect.read(cx).content.trim().into(),
-                ));
-                self.message("Redirect URI скопійовано");
+                let uri = self.web.redirect.read(cx).content.trim().to_owned();
+                self.copy_link(uri, "Redirect URI скопійовано", cx);
             }
             Authorize if self.web.stage == Setup::Account => {
                 if l.busy {
@@ -1100,7 +1135,7 @@ impl Spot {
                 self.large = false;
                 self.queue = false;
                 l.panel = Some(panel);
-                self.lyric_scroll = ScrollHandle::new();
+                self.lyric_motion.reset_lines();
                 l.last_line = None;
                 if (panel == Panel::Artist && l.card.is_none())
                     || (panel == Panel::Lyrics && l.words.is_none())
@@ -1374,6 +1409,266 @@ mod tests {
         assert_eq!(p.current, 0);
         assert!(p.upcoming.is_empty());
     }
+    #[gpui::test]
+    fn artist_displays_releases_and_photo_while_tracks_are_pending(cx: &mut TestAppContext) {
+        use crate::{Item, Kind, Target, catalog::Batch, release::Group};
+        let (mut live, _, jobs) = mock();
+        live.profile = "test".into();
+        let uri = "spotify:artist:0TnOYISbd1XYRBk9myaseg";
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.page = Page::Home;
+            live.frame(snapshot(), &mut s.player);
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        spot.update(cx, |s, cx| {
+            s.visit(s.player.current, crate::Destination::Artist(0), false, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let releases = Target::Releases(0, Group::All);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Request::Discover(Target::Detail(0), 0, _))
+        ));
+        assert!(matches!(jobs.try_recv(), Ok(Request::Discover(t, 0, _)) if t == releases));
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::ArtistHeader(0, uri.into(), "preview".into(), "stats".into()),
+                cx,
+            );
+            let mut batch = Batch::default();
+            batch.items.push(Item {
+                kind: Kind::Album,
+                uri: "spotify:album:1111111111111111111111".into(),
+                name: "Album".into(),
+                subtitle: String::new(),
+                image: String::new(),
+                art: 0,
+            });
+            s.reply(Reply::Discover(releases, 0, Ok(batch)), cx);
+            let artist = &s.player.catalog.entries[0];
+            assert_eq!(artist.item.image, "preview");
+            assert!(artist.data.busy);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("releases-all").is_some());
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::Preview(
+                    Target::Detail(0),
+                    Batch {
+                        tracks: vec![crate::model::Track {
+                            uri: URI.into(),
+                            title: "early".into(),
+                            ..Default::default()
+                        }],
+                        next: Some(10),
+                        ..Default::default()
+                    },
+                ),
+                cx,
+            );
+            let preview = &s.player.catalog.entries[0].data;
+            assert_eq!(preview.ids.len(), 1);
+            assert!(preview.loaded && preview.busy && preview.next.is_none());
+            s.reply(
+                Reply::Discover(
+                    Target::Detail(0),
+                    0,
+                    Ok(Batch {
+                        photo: "final".into(),
+                        ..Default::default()
+                    }),
+                ),
+                cx,
+            );
+            s.reply(
+                Reply::ArtistHeader(0, uri.into(), "stale".into(), String::new()),
+                cx,
+            );
+            let data = &s.player.catalog.entries[0].data;
+            assert!(data.ids.is_empty() && !data.busy);
+            assert_eq!(s.player.catalog.entries[0].item.image, "final");
+            assert_eq!(s.player.catalog.data(releases).ids, [1]);
+        });
+    }
+
+    #[gpui::test]
+    fn canvas_follows_the_visible_playing_track(cx: &mut TestAppContext) {
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.page = Page::Home;
+            live.frame(snapshot(), &mut s.player);
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            s.live.as_mut().unwrap().panel = Some(super::Panel::Artist);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let Request::Canvas(uri, stream) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(uri, URI);
+        assert!(*stream.playing.borrow());
+        let cover = cx.debug_bounds("panel-cover").unwrap();
+        let static_title = cx.debug_bounds("side-album").unwrap();
+        assert!(static_title.top() >= cover.bottom() + px(16.));
+        let frame = || {
+            let frame = image::Frame::new(image::RgbaImage::new(9, 16));
+            std::sync::Arc::new(gpui::RenderImage::new([frame]))
+        };
+        let first = frame();
+        let first_texture = std::sync::Arc::downgrade(&first);
+        stream.frames.try_send(first).unwrap();
+        cx.run_until_parked();
+        let second = frame();
+        let second_texture = std::sync::Arc::downgrade(&second);
+        stream.frames.try_send(second).unwrap();
+        cx.run_until_parked();
+        // The GPUI test window draws but doesn't present. Previously shown
+        // images must stay alive until a replacement has been presented.
+        assert!(first_texture.upgrade().is_some());
+        let video = cx.debug_bounds("canvas-video").unwrap();
+        assert_eq!(video, cx.debug_bounds("now-hero").unwrap());
+        assert!(video.contains(&cx.debug_bounds("side-album").unwrap().center()));
+        let expand = cx.debug_bounds("expand-now").unwrap().center();
+        cx.simulate_click(expand, Modifiers::default());
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| s.large));
+        assert!(!stream.frames.is_closed());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| !s.large && s.now_track.is_some()));
+        assert!(!stream.frames.is_closed() && jobs.is_empty());
+        for playing in [false, true] {
+            spot.update(cx, |s, cx| {
+                s.player.playing = playing;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(*stream.playing.borrow(), playing);
+            assert!(jobs.is_empty());
+        }
+        spot.update(cx, |s, cx| {
+            s.player.tracks[s.player.current].uri = "spotify:track:3n3Ppam7vgaVa1iaRUc9Lp".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(stream.frames.is_closed());
+        assert!(second_texture.upgrade().is_some());
+        let Request::Canvas(_, next) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(cx.debug_bounds("side-album").unwrap(), static_title);
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.disable_canvas = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(next.frames.is_closed());
+        assert!(jobs.is_empty());
+    }
+
+    #[gpui::test]
+    fn now_playing_panel_controls_and_scroll(cx: &mut TestAppContext) {
+        let (mut live, _, jobs) = mock();
+        live.profile = "test".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.page = Page::Home;
+            live.frame(snapshot(), &mut s.player);
+            live.panel = Some(super::Panel::Artist);
+            live.card = Some(account::Card {
+                name: "Someone".into(),
+                bio: "Artist biography. 🎧\nMore text. ".repeat(120),
+                photo: "https://i.scdn.co/image/avatar".into(),
+                credits: vec![("Someone".into(), "Composer".into()); 4],
+                ..Default::default()
+            });
+            s.player.prefs.settings.instant_scroll = true;
+            s.live = Some(live);
+            s
+        });
+        for width in [1440., 820.] {
+            cx.simulate_resize(size(px(width), px(860.)));
+            cx.run_until_parked();
+            let hero = cx.debug_bounds("now-hero").unwrap();
+            let title = cx.debug_bounds("side-album").unwrap();
+            let share = cx.debug_bounds("share-current").unwrap();
+            let save = cx.debug_bounds("save-current").unwrap();
+            let card = cx.debug_bounds("now-artist-card").unwrap();
+            let cover = cx.debug_bounds("panel-cover").unwrap();
+            assert_eq!(cover.size.width, cover.size.height);
+            assert_eq!(cover.left(), hero.left() + px(16.));
+            assert_eq!(cover.right(), hero.right() - px(16.));
+            assert_eq!(cover.top(), hero.top() + px(64.));
+            assert_eq!(title.top(), cover.bottom() + px(16.));
+            assert_eq!(
+                cx.debug_bounds("now-avatar").unwrap().size,
+                size(px(80.), px(80.))
+            );
+            assert_eq!(cx.debug_bounds("now-bio").unwrap().size.height, px(63.));
+            assert!(hero.contains(&title.center()) && title.right() <= share.left());
+            assert!(share.right() <= save.left() && save.right() < hero.right());
+            assert_eq!(card.top(), hero.bottom());
+            assert_eq!(card.left(), hero.left() + px(16.));
+        }
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let center = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(center, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "save-current");
+        assert!(matches!(jobs.try_recv(), Ok(Request::Like(t,true)) if t.uri == URI));
+        for saved in [true, false] {
+            spot.update(cx, |s, cx| {
+                s.reply(Reply::Liked(URI.into(), saved), cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                spot.read_with(cx, |s, _| s.likes.contains(&s.player.current)),
+                saved
+            );
+            assert_eq!(
+                spot.read_with(cx, |s, _| s.player.prefs.liked.contains(&s.player.current)),
+                saved
+            );
+            if saved {
+                click(cx, "save-current");
+                assert!(matches!(jobs.try_recv(), Ok(Request::Like(t,false)) if t.uri == URI));
+            }
+        }
+        click(cx, "now-options");
+        assert!(spot.read_with(cx, |s, _| matches!(s.popup, Some(super::Popup::Track(_)))));
+        cx.simulate_keystrokes("escape");
+        let hide = cx.debug_bounds("hide-now").unwrap();
+        let top = cx.debug_bounds("now-artist-card").unwrap().top();
+        let position = cx.debug_bounds("now-hero").unwrap().center();
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("now-artist-card").unwrap().top() < top);
+        assert_eq!(cx.debug_bounds("hide-now").unwrap(), hide);
+        click(cx, "hide-now");
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_none()
+            && s.live.as_ref().unwrap().panel.is_none()));
+    }
+
     #[gpui::test]
     fn window_title_follows_soloist(cx: &mut TestAppContext) {
         let (mut live, _, _) = mock();
@@ -1919,6 +2214,7 @@ mod tests {
                 Reply::Lyrics(
                     URI.into(),
                     Ok(Some(account::Words {
+                        colors: None,
                         lines: vec![(0, "Intro".into()), (10525, "Verse".into())],
                         synced: true,
                         provider: "test".into(),
@@ -1929,6 +2225,16 @@ mod tests {
             cx.notify()
         });
         cx.run_until_parked();
+        let line = cx.debug_bounds("lyric-1").unwrap();
+        cx.simulate_event(ScrollWheelEvent {
+            position: line.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| s.lyric_motion.paused));
+        click(cx, "resume-lyrics");
+        assert!(spot.read_with(cx, |s, _| !s.lyric_motion.paused));
         click(cx, "lyric-1");
         assert_eq!(commands.try_recv().unwrap()["position_ms"], 10525);
         spot.update(cx,|s,cx|{
@@ -2165,6 +2471,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn column_headers_scroll_and_sort_across_the_whole_cell(cx: &mut TestAppContext) {
+        use crate::model::Sort;
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        for (column, sort) in [
+            ("column-Title", Sort::Title),
+            ("column-Album", Sort::Album),
+            ("column-Date", Sort::Date),
+            ("column-Duration", Sort::Duration),
+        ] {
+            let bounds = cx.debug_bounds(column).unwrap();
+            assert!(bounds.size.height >= px(43.));
+            let pos = point(bounds.right() - px(4.), bounds.top() + px(4.));
+            cx.simulate_event(ScrollWheelEvent {
+                delta: ScrollDelta::Pixels(point(px(0.), px(-460.))),
+                position: pos,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let pinned = cx.debug_bounds(column).unwrap();
+            assert!(pinned.top() < bounds.top());
+            let corner = point(pinned.right() - px(4.), pinned.bottom() - px(4.));
+            cx.simulate_event(ScrollWheelEvent {
+                delta: ScrollDelta::Pixels(point(px(0.), px(-65.))),
+                position: corner,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            spot.read_with(cx, |s, _| assert_eq!(s.motion[0].y, 525.));
+            cx.simulate_click(corner, Modifiers::default());
+            cx.run_until_parked();
+            spot.read_with(cx, |s, _| {
+                assert_eq!(s.sort, sort);
+                assert!(s.selected.is_none());
+            });
+        }
+    }
+
+    #[gpui::test]
     fn large_scroll_jump_only_mounts_the_visible_tracks(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| {
             let mut p = Player::demo();
@@ -2190,6 +2536,37 @@ mod tests {
         cx.simulate_click(pos, Modifiers::default());
         cx.run_until_parked();
         spot.read_with(cx, |s, _| assert_eq!(s.player.current, s.rows[first]));
+    }
+
+    #[gpui::test]
+    #[ignore = "local page timing, run with --ignored --nocapture"]
+    fn page_timing(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.playlists[0].tracks = (0..500).map(|i| i % p.tracks.len()).collect();
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        let mut times = Vec::new();
+        for page in [Page::Home, Page::List(0), Page::Liked, Page::Settings]
+            .into_iter()
+            .cycle()
+            .take(80)
+        {
+            let start = std::time::Instant::now();
+            spot.update(cx, |s, cx| {
+                s.go(page, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "GPUI page change median {:?}, p95 {:?}",
+            times[40], times[76]
+        );
     }
 
     #[gpui::test]

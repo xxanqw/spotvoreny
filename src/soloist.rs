@@ -15,6 +15,8 @@ pub enum Control {
     Key(String),
     Restart,
     Playing(bool),
+    Visualize(bool),
+    SourceVolume(u8),
 }
 pub enum Event {
     KeyResult(Result<(), &'static str>),
@@ -145,6 +147,10 @@ async fn connected(
                 match frame{
                     Message::Text(data)=>{
                         let v:Value=serde_json::from_str(&data)?;
+                        // Use the level Soloist has applied, including changes from Connect.
+                        if let Some(percent) = v["volume"].as_f64() {
+                            let _ = engine.send(Control::SourceVolume(percent.round().clamp(0., 100.) as u8));
+                        }
                         match v["type"].as_str(){
                             Some("auth_state")=>{
                                 authenticated=v["logged_in"].as_bool().unwrap_or(false);
@@ -166,7 +172,8 @@ async fn connected(
     }
     Ok(())
 }
-pub fn start() -> (Link, flume::Receiver<Event>) {
+pub fn start() -> (Link, flume::Receiver<Event>, crate::visualizer::Audio) {
+    let (frames, audio) = tokio::sync::watch::channel(None);
     let (engine, control) = flume::unbounded();
     let (socket, commands) = flume::bounded(256);
     let (events, rx) = flume::unbounded();
@@ -178,11 +185,13 @@ pub fn start() -> (Link, flume::Receiver<Event>) {
             .build()
             .expect("Soloist runtime");
         rt.block_on(async move {
-            tokio::spawn(engine::run(control, events.clone()));
+            tokio::spawn(engine::run(control, events.clone(), frames));
             while !commands.is_disconnected() {
                 if let Some(addr) = endpoint() {
                     let _ = connected(addr, &commands, &events, &tx).await;
                 }
+                let _ = tx.send(Control::Playing(false));
+                let _ = tx.send(Control::SourceVolume(100));
                 if events.send(Event::Offline).is_err() {
                     break;
                 }
@@ -190,7 +199,7 @@ pub fn start() -> (Link, flume::Receiver<Event>) {
             }
         });
     });
-    (Link { engine, socket }, rx)
+    (Link { engine, socket }, rx, audio)
 }
 #[cfg(test)]
 mod tests {
@@ -220,7 +229,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let (commands, rx) = flume::bounded(10);
         let (tx, events) = flume::unbounded();
-        let (engine, _) = flume::unbounded();
+        let (engine, controls) = flume::unbounded();
         commands.send(command("skip_prev")).unwrap();
         let client = tokio::spawn(async move { connected(addr, &rx, &tx, &engine).await });
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -240,6 +249,15 @@ mod tests {
                     serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap(),
                     expected
                 );
+            }
+            for (kind, percent) in [("playback_state", 42), ("volume_changed", 1), ("volume_changed", 0)] {
+                let event = json!({"type":kind, "volume":percent});
+                socket.send(Message::text(event.to_string())).await.unwrap();
+                assert!(matches!(controls.recv_async().await, Ok(Control::SourceVolume(v)) if v == percent));
+                if kind == "playback_state" {
+                    assert!(matches!(controls.recv_async().await, Ok(Control::Playing(false))));
+                }
+                assert!(matches!(events.recv_async().await,Ok(Event::Frame(v)) if v==event));
             }
             socket.close(None).await.unwrap();
             client.await.unwrap().unwrap()

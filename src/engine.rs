@@ -187,7 +187,14 @@ fn launch(dir: &Path) -> Result<Child> {
         .kill_on_drop(true)
         .spawn()?)
 }
-pub async fn run(rx: flume::Receiver<Control>, events: flume::Sender<Event>) {
+pub async fn run(
+    rx: flume::Receiver<Control>,
+    events: flume::Sender<Event>,
+    frames: crate::visualizer::Publisher,
+) {
+    let mut visualize = false;
+    let (gain, _) = tokio::sync::watch::channel(1.0);
+    let mut monitor: Option<tokio::task::JoinHandle<()>> = None;
     let dir = directory();
     let marker = dir.join("enabled");
     let mut child: Option<Child> = None;
@@ -224,11 +231,28 @@ pub async fn run(rx: flume::Receiver<Control>, events: flume::Sender<Event>) {
                 Err(_) => note("Не вдалося запустити Soloist"),
             }
         }
+        if visualize && playing && (child.is_some() || !managed) {
+            if monitor.is_none() {
+                let pid = child.as_ref().and_then(Child::id);
+                monitor = Some(tokio::spawn(crate::visualizer::monitor(
+                    pid,
+                    frames.clone(),
+                    gain.subscribe(),
+                )));
+            }
+        } else if let Some(task) = monitor.take() {
+            task.abort();
+            frames.send_replace(None);
+        }
         let mut check = false;
         tokio::select! {
             msg=rx.recv_async()=>match msg{
                 Ok(Control::Stop(ack))=>{if let Some(mut c)=child.take(){let _=c.kill().await;}let _=ack.send(());break},
                 Ok(Control::Playing(value))=>playing=value,
+                Ok(Control::Visualize(on))=>visualize=on,
+                Ok(Control::SourceVolume(percent))=>{
+                    gain.send_replace(crate::visualizer::meter_gain(percent));
+                }
                 Ok(Control::Update)=>{user_check=true;check=true;}
                 Ok(Control::Key(key))=>{
                     if !valid_key(key.trim()) {key_result(Err("Перевір API-ключ Soloist"));continue}

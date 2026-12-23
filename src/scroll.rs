@@ -10,6 +10,7 @@ pub enum Pane {
     Library,
     Queue,
     Menu,
+    Now,
 }
 
 #[derive(Default)]
