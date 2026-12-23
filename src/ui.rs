@@ -1,5 +1,10 @@
+mod artist;
+mod discover;
+mod intro;
+mod setup;
 use super::*;
 use Command as Cmd;
+pub(crate) use intro::Intro;
 use std::cell::Cell;
 use std::rc::Rc;
 type Cx<'a> = Context<'a, Spot>;
@@ -41,11 +46,13 @@ fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 fn cover(n: usize, size: f32) -> Img {
-    img(format!("c{n}.webp"))
-        .size(px(size))
-        .object_fit(ObjectFit::Cover)
-        .rounded(px(4.))
-        .flex_none()
+    img(ImageSource::Resource(Resource::Embedded(
+        format!("c{n}.webp").into(),
+    )))
+    .size(px(size))
+    .object_fit(ObjectFit::Cover)
+    .rounded(px(4.))
+    .flex_none()
 }
 fn clickable(id: impl Into<ElementId>, cmd: Cmd, cx: &Cx) -> Stateful<Div> {
     row()
@@ -77,6 +84,55 @@ fn button(
         .justify_center()
         .child(icon(name, size, color))
 }
+struct Tip(&'static str);
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        bold(self.0, 13., INK)
+            .bg(rgb(0x282828))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(5.))
+            .shadow_md()
+    }
+}
+fn dj_jump(l: &live::Live, cx: &Cx) -> Stateful<Div> {
+    let hint = if l.dj_speaking() {
+        "DJ говорить"
+    } else if l.dj_jumping {
+        "Змінюємо тему…"
+    } else {
+        "Змінити тему DJ"
+    };
+    let el = if l.dj_speaking() || l.dj_jumping {
+        row().id("dj-jump").opacity(0.42)
+    } else {
+        clickable("dj-jump", Cmd::DjJump, cx)
+            .hover(|s| s.bg(rgb(0x5ca7ff)))
+            .active(|s| s.bg(rgb(0x2471d6)))
+    };
+    el.debug_selector(|| "dj-jump".into())
+        .size(px(32.))
+        .flex_none()
+        .rounded_full()
+        .justify_center()
+        .bg(rgb(0x358aff))
+        .border_1()
+        .border_color(rgb(0x71b8ff))
+        .child(icon(
+            if l.dj_jumping { "more" } else { "dj-jump" },
+            20.,
+            INK,
+        ))
+        .tooltip(move |_, cx| cx.new(|_| Tip(hint)).into())
+}
+fn active_dot() -> Div {
+    div()
+        .absolute()
+        .bottom(px(-2.))
+        .size(px(4.))
+        .rounded_full()
+        .bg(rgb(GREEN))
+}
 fn play(id: &'static str, active: bool, hero: bool, cx: &Cx) -> Stateful<Div> {
     let d = if hero { 56. } else { 34. };
     clickable(id, if hero { Cmd::Start } else { Cmd::Toggle }, cx)
@@ -103,13 +159,87 @@ fn heart(id: Id, liked: bool, cx: &Cx) -> Stateful<Div> {
         cx,
     )
 }
-fn song(t: &Track, size: f32, active: bool, dense: bool) -> Div {
+fn share_button(id: &'static str, link: Link, cx: &Cx) -> Stateful<Div> {
+    button(id, "share", 21., SUB, Cmd::CopyLink(link), cx)
+        .debug_selector(move || id.into())
+        .tooltip(|_, cx| cx.new(|_| Tip("Скопіювати посилання")).into())
+}
+fn playlist_button(n: usize, saved: bool, saving: bool, cx: &Cx) -> Stateful<Div> {
+    let (name, text, color) = if saving {
+        ("more", "Збереження…", SUB)
+    } else if saved {
+        ("saved", "Вилучити з медіатеки", GREEN)
+    } else {
+        ("save", "Додати до медіатеки", INK)
+    };
+    button("save-playlist", name, 30., color, Cmd::SaveItem(n), cx)
+        .rounded_full()
+        .tooltip(move |_, cx| cx.new(|_| Tip(text)).into())
+        .debug_selector(|| "save-playlist".into())
+}
+fn track_menu(el: Stateful<Div>, id: Id, cx: &Cx) -> Stateful<Div> {
+    context_menu(el, Popup::Track(id), cx)
+}
+fn page_menu(el: Stateful<Div>, p: &Player, page: Page, cx: &Cx) -> Stateful<Div> {
+    if Link::Page(page).available(p) {
+        context_menu(el, Popup::Media(page), cx)
+    } else {
+        el
+    }
+}
+fn context_menu(el: Stateful<Div>, menu: Popup, cx: &Cx) -> Stateful<Div> {
+    el.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+            cx.stop_propagation();
+            s.anchor = e.position;
+            s.dispatch(Cmd::Open(menu), w, cx)
+        }),
+    )
+}
+fn artist_links(t: &Track, link: Option<(Id, &Cx)>) -> Div {
+    if let Some((id, cx)) = link
+        && !t.artist.is_empty()
+        && !t.uri.starts_with("spotify:episode:")
+    {
+        let mut line = row().min_w_0().overflow_hidden();
+        let link = |i: usize, name: String| {
+            clickable(
+                ("artist-link", i),
+                Cmd::Visit(id, Destination::Artist(i)),
+                cx,
+            )
+            .debug_selector(|| {
+                if i == 0 {
+                    format!("artist-{id}")
+                } else {
+                    format!("artist-{id}-{i}")
+                }
+            })
+            .min_w_0()
+            .child(label(name, 13., SUB).hover(|e| e.underline().text_color(rgb(INK))))
+        };
+        if t.artists.is_empty() {
+            line = line.child(link(0, t.artist.clone()));
+        }
+        for (i, (_, name)) in t.artists.iter().enumerate() {
+            if i > 0 {
+                line = line.child(label(", ", 13., SUB).flex_none());
+            }
+            line = line.child(link(i, name.clone()))
+        }
+        line
+    } else {
+        label(t.artist.clone(), 13., SUB)
+    }
+}
+fn song(t: &Track, size: f32, active: bool, dense: bool, link: Option<(Id, &Cx)>) -> Div {
     let name = label(
         t.title.clone(),
         if dense { 14. } else { 15. },
         if active { GREEN } else { INK },
     );
-    let artist = label(t.artist.clone(), 13., SUB);
+    let artist = artist_links(t, link);
     row()
         .gap(px(12.))
         .flex_1()
@@ -134,23 +264,9 @@ fn gradient(deg: f32, c1: u32, c2: u32) -> Div {
         linear_color_stop(rgba(c2), 1.),
     ))
 }
-fn slider(volume: bool, percent: f32, cx: &Cx) -> Stateful<Div> {
+fn slider(volume: bool, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> {
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let track = bounds.clone();
-    let update = move |s: &mut Spot, x: Pixels, cx: &mut Cx| {
-        let rect = bounds.get();
-        let value = ((x - rect.left()) / rect.size.width.max(px(1.))).clamp(0., 1.);
-        if volume {
-            s.volume(value)
-        } else {
-            s.seek(
-                ((s.player.track().seconds as f32 * value) as u32)
-                    .min(s.player.track().seconds - 1),
-            )
-        }
-        cx.notify();
-    };
-    let drag = update.clone();
     let id = if volume { "volume" } else { "seek" };
     row()
         .on_children_prepainted(move |children, _, _| {
@@ -159,6 +275,7 @@ fn slider(volume: bool, percent: f32, cx: &Cx) -> Stateful<Div> {
             }
         })
         .id(id)
+        .group(id)
         .debug_selector(|| id.into())
         .h(px(20.))
         .flex_1()
@@ -166,13 +283,19 @@ fn slider(volume: bool, percent: f32, cx: &Cx) -> Stateful<Div> {
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |s, e: &MouseDownEvent, _, cx| update(s, e.position.x, cx)),
+            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                let mut drag = SliderDrag {
+                    volume,
+                    rect: bounds.get(),
+                    value: percent,
+                    track: s.player.current,
+                };
+                drag.update(e.position.x);
+                s.slider = Some(drag);
+                cx.stop_propagation();
+                cx.notify()
+            }),
         )
-        .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-            if e.dragging() {
-                drag(s, e.position.x, cx)
-            }
-        }))
         .child(
             div()
                 .w_full()
@@ -181,43 +304,127 @@ fn slider(volume: bool, percent: f32, cx: &Cx) -> Stateful<Div> {
                 .bg(rgb(0x47474c))
                 .child(
                     div()
+                        .relative()
                         .h_full()
                         .rounded_full()
-                        .w(relative(percent))
-                        .bg(rgb(INK)),
+                        .w(relative(percent.clamp(0., 1.)))
+                        .bg(rgb(if dragging { GREEN } else { INK }))
+                        .group_hover(id, |s| s.bg(rgb(GREEN)))
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(-6.))
+                                .top(px(-4.))
+                                .size(px(12.))
+                                .rounded_full()
+                                .bg(rgb(INK))
+                                .opacity(if dragging { 1. } else { 0. })
+                                .group_hover(id, |s| s.opacity(1.)),
+                        ),
                 ),
         )
 }
 
 fn artwork(image: &str, art: usize, d: f32, remote: bool) -> Div {
+    art_shape(image, art, d, remote, false)
+}
+fn art_resource(image: &str) -> Resource {
+    Resource::Embedded(format!("art/{image}").into())
+}
+fn square_art(image: &str) -> ImageSource {
+    let resource = art_resource(image);
+    ImageSource::from(move |window: &mut Window, cx: &mut App| {
+        window.use_asset::<assets::SquareArt>(&resource, cx)
+    })
+}
+fn avatar(name: &str, image: &str, d: f32) -> Div {
+    row()
+        .relative()
+        .flex_none()
+        .size(px(d))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(0xc3b4ff))
+        .justify_center()
+        .child(bold(
+            name.trim()
+                .chars()
+                .take(1)
+                .collect::<String>()
+                .to_uppercase(),
+            d * 0.48,
+            0x171717,
+        ))
+        .when(!image.is_empty(), |s| {
+            s.child(
+                img(square_art(image))
+                    .absolute()
+                    .inset_0()
+                    .size(px(d))
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(d / 2.))
+                    .with_fallback(|| div().into_any_element()),
+            )
+        })
+}
+fn art_shape(image: &str, art: usize, d: f32, remote: bool, circle: bool) -> Div {
     row()
         .justify_center()
         .size(px(d))
         .flex_none()
-        .rounded(px(5.))
+        .rounded(px(if circle { d / 2. } else { 5. }))
         .overflow_hidden()
         .bg(rgb(0x282828))
         .when(!image.is_empty(), |el| {
             el.child(
-                img(ImageSource::Resource(Resource::Embedded(
-                    format!("art/{image}").into(),
-                )))
-                .size(px(d))
-                .object_fit(ObjectFit::Contain),
+                img(square_art(image))
+                    .size(px(d))
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(if circle { d / 2. } else { 5. }))
+                    .with_fallback(move || {
+                        row()
+                            .size(px(d))
+                            .justify_center()
+                            .child(icon("note", d * 0.42, SUB))
+                            .into_any_element()
+                    }),
             )
         })
-        .when(image.is_empty() && !remote, |el| el.child(cover(art, d)))
+        .when(image.is_empty() && !remote, |el| {
+            el.child(cover(art, d).when(circle, |v| v.rounded_full()))
+        })
         .when(image.is_empty() && remote, |el| {
             el.child(icon("note", d * 0.42, SUB))
         })
 }
+fn track_image(t: &Track, size: f32) -> &str {
+    if size <= 56. && !t.thumbnail.is_empty() {
+        &t.thumbnail
+    } else {
+        &t.image
+    }
+}
 fn track_art(t: &Track, size: f32) -> Div {
     artwork(
-        &t.image,
+        track_image(t, size),
         t.art,
         size,
         !t.uri.is_empty() || t.title == "Нічого не грає",
     )
+}
+fn library_art(p: &Player, page: Page, size: f32, remote: bool) -> (&str, Div) {
+    match page {
+        Page::Liked => ("Вподобані треки", liked_cover(size)),
+        Page::List(i) => {
+            let pl = &p.prefs.playlists[i];
+            (&pl.title, artwork(&pl.image, pl.art, size, remote))
+        }
+        Page::Media(n) => {
+            let item = &p.catalog.entries[n].item;
+            (&item.name, artwork(&item.image, item.art, size, remote))
+        }
+        _ => unreachable!(),
+    }
 }
 fn liked_cover(d: f32) -> Div {
     row()
@@ -227,7 +434,7 @@ fn liked_cover(d: f32) -> Div {
         .justify_center()
         .rounded(px(5.))
         .overflow_hidden()
-        .child(gradient(135., 0x450af5ff, 0xb9f9e3ff))
+        .child(gradient(135., 0x450af5ff, 0xb9f9e3ff).rounded(px(5.)))
         .child(icon("liked", d * 0.42, INK))
 }
 fn panel(width: f32) -> Div {
@@ -248,31 +455,100 @@ fn viewport(pane: Pane, h: f32, cx: &Cx) -> Div {
         .flex_none()
         .overflow_hidden()
         .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
-            s.motion[pane as usize].wheel(e.delta);
+            let m = &mut s.motion[pane as usize];
+            m.wheel(e.delta);
+            if s.player.prefs.settings.instant_scroll {
+                m.finish()
+            }
             cx.stop_propagation();
             cx.notify()
         }))
 }
 fn thumb(m: &Motion, h: f32, pane: Pane, cx: &Cx) -> Div {
+    let Some((y, len)) = m.thumb(h) else {
+        return div().absolute();
+    };
+    let progress = m.reveal();
+    let hot = m.highlighted();
+    let color = if m.dragging {
+        0xffffffff
+    } else if hot {
+        0xffffffe0
+    } else {
+        0xffffff66
+    };
     div()
         .absolute()
-        .right_0()
-        .top_0()
-        .when_some(m.thumb(h), |s, (y, len)| {
-            s.top(px(y))
-                .w(px(9.))
+        .top(px(y))
+        .right(px(-14. * (1. - progress)))
+        .child(
+            div()
+                .id(("thumb", pane as usize))
+                .debug_selector(|| format!("thumb-{}", pane as usize))
+                .occlude()
+                .w(px(14.))
                 .h(px(len))
-                .bg(rgba(0xffffff44))
-                .rounded(px(3.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
+                .on_hover(cx.listener(move |s, on: &bool, _, cx| {
+                    s.motion[pane as usize].hover(*on);
+                    cx.notify()
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                         s.drag_scroll = Some((pane, e.position.y - px(y), (h - len).max(1.)));
-                        cx.stop_propagation()
+                        cx.stop_propagation();
+                        cx.notify();
                     }),
                 )
-        })
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(if hot { 10. } else { 6. }))
+                        .rounded_full()
+                        .bg(rgba(color))
+                        .opacity(progress)
+                        .when(hot, |el| {
+                            el.shadow_sm().border_1().border_color(rgba(0x00000055))
+                        }),
+                ),
+        )
+}
+
+// Capture gestures before a scrolling child consumes them, including inside
+// the queue, text inputs and overlays that occlude the rest of the window.
+fn history_input(cx: &Cx) -> impl IntoElement + use<> {
+    let button = cx.listener(|s, e: &MouseDownEvent, w, cx| {
+        if let MouseButton::Navigate(direction) = e.button {
+            cx.stop_propagation();
+            s.navigate(direction == NavigationDirection::Forward, w, cx);
+        }
+    });
+    let wheel = cx.listener(|s, e: &ScrollWheelEvent, w, cx| {
+        if let Some(forward) = s.swipe.update(e, std::time::Instant::now()) {
+            cx.stop_propagation();
+            s.navigate(forward, w, cx)
+        }
+    });
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |e, phase, w, cx| {
+                if phase == DispatchPhase::Capture {
+                    button(e, w, cx)
+                }
+            });
+            window.on_mouse_event(move |e, phase, w, cx| {
+                if phase == DispatchPhase::Capture {
+                    wheel(e, w, cx)
+                }
+            });
+        },
+    )
+    .absolute()
 }
 fn at(y: f32, h: f32) -> Div {
     div().absolute().top(px(y)).left_0().w_full().h(px(h))
@@ -286,14 +562,328 @@ fn pill(id: &'static str, name: &str, on: bool, cmd: Cmd, cx: &Cx) -> Stateful<D
         .hover(move |e| e.bg(rgb(if on { 0xeeeeee } else { 0x373737 })))
         .child(label(name.to_owned(), 13., if on { 0 } else { INK }))
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Shortcut(usize),
+    Shelf(usize, usize),
+    Tile(usize),
+}
+
+struct Reveal {
+    slot: Slot,
+    progress: f32,
+}
+#[derive(Default)]
+pub(super) struct PlayMotion {
+    target: Rc<Cell<Option<Slot>>>,
+    buttons: Vec<Reveal>,
+    last: Option<std::time::Instant>,
+}
+impl PlayMotion {
+    fn step(&mut self, now: std::time::Instant) -> bool {
+        let target = self.target.get();
+        if let Some(slot) = target
+            && !self.buttons.iter().any(|b| b.slot == slot)
+        {
+            self.buttons.push(Reveal { slot, progress: 0. });
+        }
+        let dt = self
+            .last
+            .map_or(0., |last| now.saturating_duration_since(last).as_secs_f32());
+        let mut moving = false;
+        self.buttons.retain_mut(|button| {
+            let inside = target == Some(button.slot);
+            let delta = if inside { dt / 0.19 } else { -dt / 0.14 };
+            button.progress = (button.progress + delta).clamp(0., 1.);
+            moving |= if inside {
+                button.progress < 1.
+            } else {
+                button.progress > 0.
+            };
+            inside || button.progress > 0.
+        });
+        self.last = Some(now);
+        moving
+    }
+    fn amount(&self, slot: Slot) -> f32 {
+        let Some(item) = self.buttons.iter().find(|v| v.slot == slot) else {
+            return 0.;
+        };
+        let t = item.progress;
+        t * (2. - t)
+    }
+    fn watch(&self, el: Stateful<Div>, slot: Slot) -> Stateful<Div> {
+        // Hit-test after layout so scrolling and async loads work even when
+        // the cursor stays put. Normal hitboxes don't intercept card clicks.
+        let target = self.target.clone();
+        el.child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |_, hit, window, _| {
+                    let inside = hit.is_hovered(window);
+                    if inside != (target.get() == Some(slot)) {
+                        target.set(inside.then_some(slot));
+                        window.request_animation_frame();
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+}
+fn card_play(
+    slot: Slot,
+    amount: f32,
+    page: Page,
+    index: Option<usize>,
+    p: &Player,
+    cx: &Cx,
+) -> Stateful<Div> {
+    let current = match (page, index) {
+        (Page::Recent, Some(i)) => p.recent.get(i) == Some(&p.current),
+        (Page::Liked, Some(i)) => p.prefs.liked.get(i) == Some(&p.current),
+        _ => true,
+    } && p.source == page;
+    let small = matches!(slot, Slot::Shortcut(_));
+    let (d, bottom, travel) = if small { (38., 9., 6.) } else { (46., 8., 10.) };
+    clickable(
+        "card-play",
+        if current {
+            Cmd::Toggle
+        } else {
+            Cmd::PlayFrom(page, index)
+        },
+        cx,
+    )
+    .absolute()
+    .size(px(d))
+    .justify_center()
+    .rounded_full()
+    .shadow_md()
+    .bg(rgb(GREEN))
+    .hover(|s| s.bg(rgb(0x3cea77)))
+    .right(px(8.))
+    .bottom(px(bottom - (1. - amount) * travel))
+    .opacity(amount)
+    .debug_selector(move || match slot {
+        Slot::Shelf(r, i) => format!("play-shelf-{r}-{i}"),
+        Slot::Tile(i) => format!("play-tile-{i}"),
+        Slot::Shortcut(i) => format!("play-quick-{i}"),
+    })
+    .child(icon(
+        if current && p.playing {
+            "pause"
+        } else {
+            "play"
+        },
+        d * 0.46,
+        SIDE,
+    ))
+}
+
 impl Spot {
+    fn settings(&self, width: f32, cx: &Cx) -> Div {
+        let prefs = self.player.prefs.settings;
+        let heading = |name| bold(name, 19., INK).mt(px(24.)).mb(px(8.)).flex_none();
+        let toggle = |id: &'static str, name: &'static str, on: bool, cmd| {
+            clickable(id, cmd, cx)
+                .debug_selector(|| id.into())
+                .h(px(46.))
+                .flex_none()
+                .justify_between()
+                .child(label(name, 15., SUB))
+                .child(
+                    row()
+                        .w(px(42.))
+                        .h(px(24.))
+                        .p(px(3.))
+                        .rounded_full()
+                        .bg(rgb(if on { GREEN } else { 0x727272 }))
+                        .when(on, |s| s.justify_end())
+                        .child(div().size(px(18.)).rounded_full().bg(rgb(SIDE))),
+                )
+        };
+        let mut body = col()
+            .id("settings-page")
+            .debug_selector(|| "settings-page".into())
+            .overflow_y_scroll()
+            .size_full()
+            .px(px(((width - 760.) * 0.5).max(28.)))
+            .py(px(30.))
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(12.))
+                    .child(
+                        img(ImageSource::Resource(Resource::Embedded(
+                            "Spotvoreny.svg".into(),
+                        )))
+                        .size(px(40.)),
+                    )
+                    .child(bold("Налаштування", 30., INK)),
+            )
+            .child(heading("Обліковий запис"));
+        if let Some(l) = &self.live {
+            body = body.child(
+                row()
+                    .gap(px(10.))
+                    .flex_none()
+                    .child(
+                        label(
+                            if l.profile.is_empty() {
+                                "Spotify".to_owned()
+                            } else {
+                                l.profile.clone()
+                            },
+                            15.,
+                            INK,
+                        )
+                        .min_w_0()
+                        .flex_1(),
+                    )
+                    .when(!l.profile.is_empty(), |el| {
+                        el.child(pill(
+                            "renew",
+                            if l.busy {
+                                "Скасувати"
+                            } else {
+                                "Оновити доступ"
+                            },
+                            false,
+                            Cmd::Reauthorize,
+                            cx,
+                        ))
+                    })
+                    .when(!l.busy, |el| {
+                        el.child(pill("logout-page", "Вийти", false, Cmd::Logout, cx))
+                    }),
+            );
+            if !l.profile.is_empty() {
+                body = body.child(
+                    label(
+                        "Онови доступ для рейтингів, підписок і керування чергою Spotify Connect.",
+                        13.,
+                        SUB,
+                    )
+                    .whitespace_normal()
+                    .mt(px(12.))
+                    .flex_none(),
+                );
+            }
+            if !l.profile.is_empty() {
+                body=body.child(row().mt(px(18.)).gap(px(12.)).flex_none()
+                    .child(label(if l.metadata_ready{"Librespot підключено"}else{"Librespot"},15.,INK).flex_1())
+                    .child(pill("link-session",if l.busy{"Скасувати"}else if l.metadata_ready{"Перепідключити"}else{"Підключити librespot"},!l.metadata_ready,Cmd::LinkSession,cx)))
+                    .child(label("Увійди в той самий акаунт Spotify для персональних міксів, нових релізів, сторінок виконавців і текстів пісень.",13.,SUB).whitespace_normal().mt(px(10.)).flex_none());
+            }
+        } else {
+            body = body.child(label("Деморежим", 15., SUB).flex_none())
+        }
+        body = body
+            .child(heading("Відтворення"))
+            .child(
+                row()
+                    .flex_none()
+                    .justify_between()
+                    .child(label(
+                        self.live
+                            .as_ref()
+                            .map(|l| {
+                                format!(
+                                    "Soloist · {}",
+                                    if l.status.logged_in {
+                                        l.status.name.as_str()
+                                    } else {
+                                        "Не підключено"
+                                    }
+                                )
+                            })
+                            .unwrap_or_else(|| "Soloist".into()),
+                        15.,
+                        SUB,
+                    ))
+                    .child(pill(
+                        "settings-device",
+                        "Пристрої",
+                        false,
+                        Cmd::Open(Popup::Device),
+                        cx,
+                    )),
+            )
+            .child(heading("Вигляд"))
+            .child(toggle(
+                "dense-setting",
+                "Компактний список треків",
+                prefs.dense,
+                Cmd::Dense,
+            ))
+            .child(toggle(
+                "fold-setting",
+                "Згорнути медіатеку",
+                prefs.folded,
+                Cmd::Fold,
+            ))
+            .child(toggle(
+                "scroll-setting",
+                "Плавне прокручування коліщатком",
+                !prefs.instant_scroll,
+                Cmd::ScrollMode,
+            ));
+        if self.live.is_some() {
+            body = body
+                .child(heading("Тексти пісень"))
+                .child(toggle(
+                    "sync-setting",
+                    "Стежити за поточним рядком",
+                    !prefs.manual_lyrics,
+                    Cmd::FollowLyrics,
+                ))
+                .child(toggle(
+                    "source-setting",
+                    "Шукати тексти на LRCLIB",
+                    !prefs.disable_lrclib,
+                    Cmd::LyricSource,
+                ))
+                .child(
+                    label(
+                        "Якщо Spotify не надав текст, LRCLIB отримає назву, виконавця, альбом і тривалість.",
+                        13.,
+                        SUB,
+                    )
+                    .flex_none()
+                    .whitespace_normal(),
+                );
+        }
+        panel(width).child(
+            body.child(heading("Клавіатура"))
+                .child(
+                    label(
+                        "Пробіл — пауза    ·    Ctrl + K — пошук    ·    Q — черга",
+                        14.,
+                        SUB,
+                    )
+                    .whitespace_normal()
+                    .flex_none(),
+                )
+                .child(
+                    label(
+                        "Ctrl + ← / → — змінити трек    ·    Ctrl + ↑ / ↓ — гучність",
+                        14.,
+                        SUB,
+                    )
+                    .whitespace_normal()
+                    .mt(px(8.))
+                    .flex_none(),
+                ),
+        )
+    }
     fn header(&self, width: f32, cx: &Cx) -> Div {
         let user = self
             .live
             .as_ref()
             .map(|l| l.profile.as_str())
             .unwrap_or("Демо");
-        let busy = self.live.as_ref().is_some_and(|l| l.busy);
         let search = row()
             .id("search")
             .debug_selector(|| "search".into())
@@ -331,8 +921,8 @@ impl Spot {
                         clickable("brand", Cmd::Go(Page::Home), cx)
                             .mr(px(10.))
                             .child(
-                                img(ImageSource::Resource(Resource::Embedded("spotify".into())))
-                                    .size(px(33.)),
+                                icon("Spotvoreny-Mark-White.svg", intro::ICON, INK)
+                                    .when(self.intro.is_some(), |i| i.invisible()),
                             ),
                     )
                     .child(button(
@@ -358,6 +948,7 @@ impl Spot {
             )
             .child(
                 clickable("home", Cmd::Go(Page::Home), cx)
+                    .debug_selector(|| "home".into())
                     .rounded_full()
                     .size(px(46.))
                     .justify_center()
@@ -383,102 +974,89 @@ impl Spot {
                         Cmd::Go(Page::Recent),
                         cx,
                     ))
-                    .when(user.is_empty(), |s| {
-                        s.child(pill(
-                            "login",
-                            if busy { "Вхід…" } else { "Увійти" },
-                            true,
-                            Cmd::Login,
-                            cx,
-                        ))
-                    })
                     .child(
-                        clickable("settings", Cmd::Open(Popup::Settings), cx)
+                        clickable("settings", Cmd::Open(Popup::Profile), cx)
+                            .debug_selector(|| "profile".into())
                             .size(px(42.))
                             .justify_center()
                             .rounded_full()
                             .bg(rgb(0x222222))
                             .when(user.is_empty(), |s| s.child(icon("settings", 20., SUB)))
                             .when(!user.is_empty(), |s| {
-                                s.child(
-                                    row()
-                                        .size(px(30.))
-                                        .rounded_full()
-                                        .bg(rgb(0xc3b4ff))
-                                        .justify_center()
-                                        .child(bold(
-                                            user.chars().take(1).collect::<String>().to_uppercase(),
-                                            15.,
-                                            0x171717,
-                                        )),
-                                )
+                                let image = self.live.as_ref().map_or("", |l| l.avatar.as_str());
+                                s.child(avatar(user, image, 30.))
                             }),
                     ),
             )
     }
     fn sidebar(&mut self, width: f32, height: f32, cx: &Cx) -> Div {
-        let folded = self.player.prefs.folded;
-        let lists = &self.player.prefs.playlists;
+        let folded = self.player.prefs.settings.folded;
+        let order = &self.library_order;
         let h = height - if folded { 60. } else { 108. };
         let m = &mut self.motion[Pane::Library as usize];
         let stride = 64.;
-        m.constrain((lists.len() + 1) as f32 * stride, h);
+        m.constrain(order.len() as f32 * stride, h);
         let mut content = viewport(Pane::Library, h, cx).debug_selector(|| "playlists".into());
-        for i in scroll::visible(-m.y, h, stride, lists.len() + 1) {
-            let (page, name, description, cover) = if i == 0 {
-                (
-                    Page::Liked,
-                    "Вподобані треки",
-                    format!("Плейліст • {}", count(self.player.prefs.liked.len())),
-                    liked_cover(48.),
-                )
-            } else {
-                let pl = &lists[i - 1];
-                (
-                    Page::List(i - 1),
-                    pl.title.as_str(),
+        for i in scroll::visible(-m.y, h, stride, order.len()) {
+            let (page, pinned) = order[i];
+            let (name, cover) = library_art(&self.player, page, 48., self.live.is_some());
+            let description = match page {
+                Page::Liked => format!("Плейліст • {}", count(self.player.prefs.liked.len())),
+                Page::List(n) => {
+                    let pl = &self.player.prefs.playlists[n];
                     if pl.owner.is_empty() {
                         format!("Плейліст • {}", count(pl.tracks.len()))
                     } else {
                         format!("Плейліст • {}", pl.owner)
-                    },
-                    artwork(&pl.image, pl.art, 48., self.live.is_some()),
-                )
+                    }
+                }
+                Page::Media(n) => {
+                    let item = &self.player.catalog.entries[n].item;
+                    if let Some(owner) = self.player.catalog.owners.get(&n) {
+                        format!("Плейліст • {owner}")
+                    } else {
+                        item.kind.title().to_string()
+                    }
+                }
+                _ => unreachable!(),
             };
             let active = self.player.source == page && self.player.playing;
-            let item = action(("side", i), Cmd::Go(page), cx)
-                .size_full()
-                .gap(px(12.))
-                .px(px(8.))
-                .debug_selector(|| {
-                    if i == 0 {
-                        "liked".into()
-                    } else {
-                        format!("side-{}", i - 1)
-                    }
-                })
-                .when(self.page == page, |s| s.bg(rgb(0x292929)))
-                .child(cover)
-                .when(!folded, |s| {
-                    s.child(
-                        col()
-                            .min_w_0()
-                            .flex_1()
-                            .gap(px(3.))
-                            .child(label(
-                                name.to_owned(),
-                                15.,
-                                if active { GREEN } else { INK },
-                            ))
-                            .child(
-                                row()
-                                    .gap(px(5.))
-                                    .when(i == 0, |s| s.child(icon("pin", 13., GREEN)))
-                                    .child(label(description, 13., SUB).flex_1()),
-                            ),
-                    )
-                    .when(active, |s| s.child(icon("eq", 16., GREEN)))
-                });
+            let item = page_menu(
+                action(("side", i), Cmd::Go(page), cx),
+                &self.player,
+                page,
+                cx,
+            )
+            .size_full()
+            .gap(px(12.))
+            .px(px(8.))
+            .debug_selector(|| match page {
+                Page::List(i) => format!("side-{i}"),
+                Page::Media(i) => format!("pin-{i}"),
+                _ => "liked".into(),
+            })
+            .when(self.page == page, |s| s.bg(rgb(0x292929)))
+            .child(cover)
+            .when(!folded, |s| {
+                s.child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(px(3.))
+                        .child(label(
+                            name.to_owned(),
+                            15.,
+                            if active { GREEN } else { INK },
+                        ))
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .when(pinned, |s| s.child(icon("pin", 13., GREEN)))
+                                .child(label(description, 13., SUB).flex_1()),
+                        ),
+                )
+                .when(active, |s| s.child(icon("eq", 16., GREEN)))
+            });
             content = content.child(
                 at(i as f32 * stride - m.y, stride)
                     .px(px(if folded { 4. } else { 8. }))
@@ -617,14 +1195,26 @@ impl Spot {
             .gap(px(if width > 650. { 15. } else { 7. }))
             .w_full()
             .child(play("start", active, true, cx))
-            .child(button(
-                "mix",
-                "shuffle",
-                24.,
-                if self.player.shuffle { GREEN } else { SUB },
-                Cmd::Shuffle,
-                cx,
-            ))
+            .when(
+                !self.live.as_ref().is_some_and(live::Live::dj_active),
+                |s| {
+                    s.child(
+                        button(
+                            "mix",
+                            "shuffle",
+                            24.,
+                            if self.player.shuffle { GREEN } else { SUB },
+                            Cmd::Shuffle,
+                            cx,
+                        )
+                        .relative()
+                        .when(self.player.shuffle, |s| s.child(active_dot())),
+                    )
+                },
+            )
+            .when(Link::Page(self.page).available(&self.player), |s| {
+                s.child(share_button("share-list", Link::Page(self.page), cx))
+            })
             .child(button(
                 "list-options",
                 "more",
@@ -655,111 +1245,201 @@ impl Spot {
                     .child(icon("list", 19., SUB)),
             )
     }
+    fn profile_header(&self, width: f32, height: f32, cx: &Cx) -> Div {
+        let l = self.live.as_ref().expect("signed-in profile");
+        let catalog = &self.player.catalog;
+        let info = catalog.profile_info.as_ref();
+        let name = info
+            .map(|p| &p.name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&l.profile);
+        let photo = info
+            .map(|p| &p.photo)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&l.avatar);
+        let size = (width * 0.21).clamp(88., 168.);
+        let mut stats = Vec::new();
+        if let Some(n) = info.and_then(|p| p.followers) {
+            stats.push(format!("Підписники {n}"));
+        }
+        if let Some(n) = info.and_then(|p| p.following) {
+            stats.push(format!("Підписки {n}"));
+        }
+        row()
+            .relative()
+            .w_full()
+            .h(px(height))
+            .gap(px(22.))
+            .px(px(PAD))
+            .child(gradient(180., 0x594e80ff, 0x211e2dff))
+            .child(avatar(name, photo, size).shadow_lg())
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(bold("Профіль", 13., INK))
+                    .child(bold(name.clone(), (width * 0.076).clamp(26., 68.), INK))
+                    .when(!stats.is_empty(), |el| {
+                        el.child(label(stats.join("   •   "), 14., INK))
+                    })
+                    .when(catalog.profile_url.is_some(), |el| {
+                        el.child(
+                            row()
+                                .mt(px(8.))
+                                .gap(px(10.))
+                                .child(pill(
+                                    "open-profile",
+                                    "Відкрити в Spotify",
+                                    true,
+                                    Cmd::OpenProfile,
+                                    cx,
+                                ))
+                                .child(share_button(
+                                    "share-profile",
+                                    Link::Page(Page::Profile),
+                                    cx,
+                                )),
+                        )
+                    }),
+            )
+    }
     fn library(&mut self, width: f32, h: f32, cx: &Cx) -> Div {
-        let lists = &self.player.prefs.playlists;
+        let profile = self.page == Page::Profile;
+        let data = &self.player.catalog.profile;
+        let mut heading = "Плейлісти".to_string();
+        let order = if profile {
+            heading = "Публічні плейлісти".into();
+            if let Some(info) = &self.player.catalog.profile_info {
+                heading.push_str(&format!(" · {}", info.total));
+            }
+            &self.profile_order
+        } else {
+            &self.library_order
+        };
+        let header = if profile {
+            (width * 0.32).clamp(194., 252.)
+        } else {
+            0.
+        };
+        let hero = profile.then(|| self.profile_header(width, header, cx));
+        let top = header + 76.;
         let cols = (((width - 32.) / 177.) as usize).max(2);
         let stride = (width - 32.) / cols as f32;
         let size = stride - 24.;
         let step = stride + 49.;
         let m = &mut self.motion[0];
-        m.constrain(80. + step * (lists.len() + 1).div_ceil(cols) as f32, h);
+        let end = top + step * order.len().div_ceil(cols) as f32;
+        let more = profile && (data.busy || data.error.is_some() || data.next.is_some());
+        m.constrain(end + if more || order.is_empty() { 68. } else { 4. }, h);
         let mut v = viewport(Pane::Main, h, cx).child(
-            at(-m.y, 76.)
+            at(header - m.y, 76.)
                 .px(px(26.))
                 .pt(px(22.))
-                .child(bold("Плейлісти", 26., INK)),
+                .child(bold(heading, 26., INK)),
         );
-        for r in scroll::visible(76. - m.y, h, step, (lists.len() + 1).div_ceil(cols)) {
+        if let Some(hero) = hero {
+            v = v.child(at(-m.y, header).child(hero));
+            if !self.live.as_ref().is_some_and(|l| l.metadata_ready) {
+                v = v.child(
+                    at(top - m.y, 68.).child(
+                        row()
+                            .px(px(PAD))
+                            .gap(px(12.))
+                            .child(
+                                label("Підключи librespot для перегляду плейлістів", 14., SUB)
+                                    .min_w_0(),
+                            )
+                            .child(pill(
+                                "profile-settings",
+                                "Налаштування",
+                                false,
+                                Cmd::Go(Page::Settings),
+                                cx,
+                            )),
+                    ),
+                );
+            } else if more {
+                v = v.child(discover::more(data, Target::Profile, end - m.y, cx));
+            } else if order.is_empty() {
+                v = v.child(at(top - m.y, 68.).px(px(PAD)).child(label(
+                    "Ще немає публічних плейлістів",
+                    15.,
+                    SUB,
+                )));
+            }
+        }
+        for r in scroll::visible(top - m.y, h, step, order.len().div_ceil(cols)) {
             for c in 0..cols {
                 let i = r * cols + c;
-                if i > lists.len() {
+                let Some(&(page, pinned)) = order.get(i) else {
                     break;
-                }
-                let (page, title, cover) = if i == 0 {
-                    (Page::Liked, "Вподобані треки".to_owned(), liked_cover(size))
-                } else {
-                    let pl = &lists[i - 1];
-                    (
-                        Page::List(i - 1),
-                        pl.title.clone(),
-                        artwork(&pl.image, pl.art, size, self.live.is_some()),
-                    )
                 };
+                let (title, cover) = library_art(&self.player, page, size, self.live.is_some());
+                let slot = Slot::Tile(i);
+                let amount = self.play_motion.amount(slot);
                 v = v.child(
-                    action(("tile", i), Cmd::Go(page), cx)
-                        .absolute()
-                        .top(px(76. + step * r as f32 - m.y))
-                        .left(px(16. + stride * c as f32))
-                        .debug_selector(|| {
-                            if i > 0 {
-                                format!("playlist-{}", i - 1)
-                            } else {
-                                "liked-tile".into()
-                            }
-                        })
-                        .w(px(stride))
-                        .h(px(step))
-                        .flex_col()
-                        .items_start()
-                        .p(px(12.))
-                        .gap(px(5.))
-                        .child(cover)
-                        .child(bold(title, 15., INK).w_full())
-                        .child(label("Плейліст", 13., SUB)),
+                    page_menu(
+                        self.play_motion
+                            .watch(action(("tile", i), Cmd::Go(page), cx), slot),
+                        &self.player,
+                        page,
+                        cx,
+                    )
+                    .absolute()
+                    .top(px(top + step * r as f32 - m.y))
+                    .left(px(16. + stride * c as f32))
+                    .debug_selector(|| match page {
+                        Page::List(i) => format!("playlist-{i}"),
+                        Page::Media(i) => format!("tile-pin-{i}"),
+                        _ => "liked-tile".into(),
+                    })
+                    .w(px(stride))
+                    .h(px(step))
+                    .flex_col()
+                    .items_start()
+                    .p(px(12.))
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(px(size))
+                            .child(cover)
+                            .when(amount > 0., |s| {
+                                s.child(card_play(slot, amount, page, None, &self.player, cx))
+                            }),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(5.))
+                            .when(pinned, |s| s.child(icon("pin", 13., GREEN)))
+                            .child(bold(title.to_owned(), 15., INK).flex_1()),
+                    )
+                    .child(label("Плейліст", 13., SUB)),
                 );
             }
         }
         v.child(thumb(m, h, Pane::Main, cx))
     }
-    fn content(&mut self, width: f32, h: f32, cx: &Cx) -> Div {
-        if self.page == Page::Library {
+    fn content(&mut self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
+        if matches!(self.page, Page::Library | Page::Profile) {
             return panel(width).child(self.library(width, h, cx));
         }
-        if self.page == Page::Home
-            && let Some(l) = &self.live
-            && l.profile.is_empty()
-        {
-            return panel(width)
-                .justify_center()
-                .items_center()
-                .gap(px(16.))
-                .child(gradient(180., 0x20362eff, 0x121212ff))
-                .child(bold("Spotvoreny", 36., INK))
-                .child(label(
-                    "Підключи власний застосунок Spotify Web API",
-                    15.,
-                    SUB,
-                ))
-                .child(
-                    clickable("signin", Cmd::Login, cx)
-                        .debug_selector(|| "signin".into())
-                        .rounded_full()
-                        .h(px(46.))
-                        .px(px(24.))
-                        .bg(rgb(GREEN))
-                        .child(bold(
-                            if l.busy {
-                                "Вхід…"
-                            } else {
-                                "Увійти в Spotify"
-                            },
-                            15.,
-                            0,
-                        )),
-                )
-                .child(pill(
-                    "setup",
-                    if l.status.logged_in {
-                        "Soloist підключено"
-                    } else {
-                        "Налаштувати Soloist"
-                    },
-                    false,
-                    Cmd::Open(Popup::Device),
-                    cx,
-                ));
+        if self.page == Page::Home {
+            return self.home(width, h, window, cx);
         }
-        let compact = matches!(self.page, Page::Home | Page::Search);
+        if let Page::Media(i) = self.page {
+            return self.media(i, width, h, window, cx);
+        }
+        if let Page::About(i) = self.page {
+            return self.about(i, width, cx);
+        }
+        if self.page == Page::Settings {
+            return self.settings(width, cx);
+        }
+        let compact = self.page == Page::Search;
         let hero = if compact {
             0.
         } else if h < 465. {
@@ -769,65 +1449,26 @@ impl Spot {
         } else {
             264.
         };
-        let cols = if width >= 890. {
-            4
-        } else if width >= 680. {
-            3
+        let header = if compact { 77. } else { hero + 82. };
+        let stride = if self.player.prefs.settings.dense {
+            40.
         } else {
-            2
+            56.
         };
-        let quick = (self.player.prefs.playlists.len() + 1).min(cols * 2);
-        let shortcuts = if self.page == Page::Home {
-            quick.div_ceil(cols) as f32 * 64. + 30.
-        } else {
-            0.
-        };
-        let header = if compact { 77. + shortcuts } else { hero + 82. };
-        let stride = if self.player.prefs.dense { 40. } else { 56. };
         let m = &mut self.motion[0];
         m.constrain(header + 51. + self.rows.len() as f32 * stride + 26., h);
+        if std::mem::take(&mut self.reveal_selection)
+            && let Some(index) = self.selected
+        {
+            m.show();
+            m.jump(header + 51. + (index as f32 + 0.5) * stride - h * 0.55)
+        }
         let y = m.y;
         let mut v = viewport(Pane::Main, h, cx);
         if y < header {
             if compact {
-                if shortcuts > 0. && y < shortcuts {
-                    v = v.child(
-                        at(-y, shortcuts + 76.).child(gradient(180., 0x263e58ff, 0x121212ff)),
-                    );
-                    let w = (width - 48. + 8.) / cols as f32;
-                    for i in 0..quick {
-                        let (page, cover, title) = if i == 0 {
-                            (Page::Liked, liked_cover(56.), "Вподобані треки".to_string())
-                        } else {
-                            let list = &self.player.prefs.playlists[i - 1];
-                            (
-                                Page::List(i - 1),
-                                artwork(&list.image, list.art, 56., self.live.is_some()),
-                                list.title.clone(),
-                            )
-                        };
-                        v = v.child(
-                            clickable(("quick", i), Cmd::Go(page), cx)
-                                .absolute()
-                                .left(px(24. + (i % cols) as f32 * w))
-                                .top(px(24. - y + (i / cols) as f32 * 64.))
-                                .bg(rgba(0xffffff18))
-                                .hover(|e| e.bg(rgba(0xffffff32)))
-                                .h(px(56.))
-                                .w(px(w - 8.))
-                                .gap(px(10.))
-                                .pr(px(6.))
-                                .child(cover)
-                                .child(bold(title, 13., INK).flex_1()),
-                        );
-                    }
-                }
-                v = v.child(at(shortcuts - y, 77.).px(px(25.)).pt(px(21.)).child(bold(
-                    if self.page == Page::Home {
-                        "Нещодавно прослухане"
-                    } else {
-                        "Результати пошуку"
-                    },
+                v = v.child(at(-y, 77.).px(px(25.)).pt(px(21.)).child(bold(
+                    "Результати пошуку",
                     25.,
                     INK,
                 )));
@@ -838,22 +1479,40 @@ impl Spot {
             }
         }
         panel(width).child(
-            v.child(self.table(width, h, header - y, stride, cx))
+            v.child(self.table(width, h, header - y, stride, window, cx))
                 .child(thumb(&self.motion[0], h, Pane::Main, cx)),
         )
     }
 
-    fn table(&self, width: f32, h: f32, start: f32, stride: f32, cx: &Cx) -> Div {
+    fn table(
+        &self,
+        width: f32,
+        h: f32,
+        start: f32,
+        stride: f32,
+        window: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
         let p = &self.player;
-        let dense = p.prefs.dense;
+        let dense = p.prefs.settings.dense;
+        let episodes =
+            matches!(self.page,Page::Media(n) if p.catalog.entries[n].item.kind==Kind::Show);
         let album = width > 720.;
-        let dates = width > 940.;
+        let dates = width > 940. && !matches!(self.page, Page::Home | Page::Media(_));
         let album_width = width * 0.24;
         let base = || row().w_full().px(px(10.)).gap(px(14.)).flex_none();
         let heading = |sort: Sort| {
             action(sort.name(), Cmd::Sort(sort), cx)
                 .gap(px(5.))
-                .child(label(sort.name(), 13., SUB))
+                .child(label(
+                    if episodes && sort == Sort::Album {
+                        "Дата виходу"
+                    } else {
+                        sort.name()
+                    },
+                    13.,
+                    SUB,
+                ))
                 .when(self.sort == sort, |s| {
                     s.child(label(if self.desc { "↓" } else { "↑" }, 13., GREEN))
                 })
@@ -883,11 +1542,27 @@ impl Spot {
             };
             table = table.child(at(start + 72., 34.).child(label(status, 15., SUB).text_center()))
         }
-        for index in scroll::visible(start + 51., h, stride, self.rows.len()) {
+        // The sticky column header occludes the first 45 pixels once pinned.
+        let top = if start < 0. { 45. } else { 0. };
+        let rows = scroll::visible(start + 51. - top, h - top, stride, self.rows.len());
+        let cover_size = if dense { 29. } else { 41. };
+        for i in scroll::adjacent(rows.clone(), self.rows.len()) {
+            let url = track_image(&p.tracks[self.rows[i]], cover_size);
+            if !url.is_empty() {
+                window.use_asset::<assets::SquareArt>(&art_resource(url), cx);
+            }
+        }
+        for index in rows {
             let id = self.rows[index];
             let t = &p.tracks[id];
             let active = p.current == id;
+            let cmd = if active && p.source == self.page {
+                Cmd::Toggle
+            } else {
+                Cmd::Choose(index)
+            };
             let number = row()
+                .group_hover("track-row", |s| s.opacity(0.))
                 .justify_center()
                 .w(px(26.))
                 .flex_none()
@@ -903,29 +1578,48 @@ impl Spot {
                 .id(("track", index))
                 .h(px(stride))
                 .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff0f)))
+                .group("track-row")
+                .when(self.selected == Some(index), |s| s.bg(rgba(0xffffff31)))
+                .hover(|s| s.bg(rgba(0xffffff1a)))
                 .debug_selector(|| format!("track-{id}"))
-                .on_click(cx.listener(move |s, _e, w, cx| {
-                    s.dispatch(
-                        if active && s.player.source == s.page {
-                            Cmd::Toggle
-                        } else {
-                            Cmd::Choose(id)
-                        },
-                        w,
-                        cx,
-                    )
+                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                    s.queue_selection = None;
+                    s.selected = Some(index);
+                    s.focus.focus(w);
+                    if e.click_count() == 2 {
+                        s.dispatch(cmd, w, cx)
+                    }
+                    cx.notify()
                 }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                        s.anchor = e.position;
-                        s.dispatch(Cmd::Open(Popup::Track(id)), w, cx)
-                    }),
+                .map(|el| track_menu(el, id, cx))
+                .child(
+                    row()
+                        .relative()
+                        .w(px(26.))
+                        .h_full()
+                        .flex_none()
+                        .justify_center()
+                        .child(number)
+                        .child(
+                            clickable(("row-play", index), cmd, cx)
+                                .absolute()
+                                .inset_0()
+                                .justify_center()
+                                .debug_selector(|| format!("row-play-{index}"))
+                                .opacity(0.)
+                                .group_hover("track-row", |s| s.opacity(1.))
+                                .child(icon(
+                                    if active && p.source == self.page && p.playing {
+                                        "pause"
+                                    } else {
+                                        "play"
+                                    },
+                                    17.,
+                                    INK,
+                                )),
+                        ),
                 )
-                .child(number)
-                .child(song(t, if dense { 29. } else { 41. }, active, dense))
+                .child(song(t, cover_size, active, dense, Some((id, cx))))
                 .when(album, |s| {
                     s.child(
                         label(t.album.clone(), 14., SUB)
@@ -936,7 +1630,12 @@ impl Spot {
                 .when(dates, |s| {
                     s.child(label(t.date.clone(), 13., SUB).w(px(154.)).flex_none())
                 })
-                .child(heart(id, self.likes.contains(&id), cx))
+                .when(!t.uri.starts_with("spotify:episode:"), |s| {
+                    s.child(heart(id, self.likes.contains(&id), cx))
+                })
+                .when(t.uri.starts_with("spotify:episode:"), |s| {
+                    s.child(div().w(px(32.)))
+                })
                 .child(
                     label(duration(t.seconds), 14., SUB)
                         .w(px(45.))
@@ -957,8 +1656,9 @@ impl Spot {
                     .child(tr),
             );
         }
+        let bottom = start + 51. + stride * self.rows.len() as f32;
         table.child(
-            at(start.max(0.), 45.)
+            at(start.max(0.).min(bottom - 45.), 45.)
                 .px(px(PAD - 10.))
                 .bg(rgb(if start < 0. { 0x1f1f1f } else { BG }))
                 .occlude()
@@ -969,21 +1669,62 @@ impl Spot {
         let p = &self.player;
         let t = p.track();
         let wide = width >= 1090.;
+        let dj = self
+            .live
+            .as_ref()
+            .filter(|l| crate::dj::is_dj(&l.status.context));
+        let speaking = dj.is_some_and(live::Live::dj_speaking);
+        let transport = |id: &'static str, cmd| {
+            if speaking {
+                row()
+                    .id(id)
+                    .size(px(32.))
+                    .flex_none()
+                    .justify_center()
+                    .child(icon(id, 18., 0x535353))
+            } else {
+                button(id, id, 18., INK, cmd, cx)
+            }
+            .debug_selector(move || id.into())
+        };
         let controls = row()
             .gap(px(if wide { 13. } else { 5. }))
             .justify_center()
-            .child(button(
-                "shuffle",
-                "shuffle",
-                18.,
-                if p.shuffle { GREEN } else { SUB },
-                Cmd::Shuffle,
-                cx,
-            ))
-            .child(button("prev", "prev", 18., INK, Cmd::Prev, cx))
-            .child(play("play", p.playing, false, cx))
-            .child(button("next", "next", 18., INK, Cmd::Next, cx).debug_selector(|| "next".into()))
-            .child(
+            .child(if self.live.as_ref().is_some_and(live::Live::dj_active) {
+                // Balance the DJ button so Play stays centered over the seek bar.
+                div().size(px(32.)).flex_none().into_any_element()
+            } else {
+                button(
+                    "shuffle",
+                    "shuffle",
+                    18.,
+                    if p.shuffle { GREEN } else { SUB },
+                    Cmd::Shuffle,
+                    cx,
+                )
+                .debug_selector(|| "shuffle".into())
+                .relative()
+                .when(p.shuffle, |s| s.child(active_dot()))
+                .into_any_element()
+            })
+            .child(transport("prev", Cmd::Prev))
+            .child(if speaking {
+                row()
+                    .id("play")
+                    .debug_selector(|| "play".into())
+                    .size(px(34.))
+                    .flex_none()
+                    .rounded_full()
+                    .justify_center()
+                    .bg(rgb(0x535353))
+                    .child(icon("pause", 19., SIDE))
+            } else {
+                play("play", p.playing, false, cx)
+            })
+            .child(transport("next", Cmd::Next))
+            .child(if let Some(l) = dj {
+                dj_jump(l, cx)
+            } else {
                 button(
                     "repeat",
                     "repeat",
@@ -992,14 +1733,42 @@ impl Spot {
                     Cmd::Repeat,
                     cx,
                 )
-                .when(p.repeat == Repeat::One, |s| s.child(label("1", 10., GREEN))),
-            );
+                .relative()
+                .when(p.repeat != Repeat::Off, |s| s.child(active_dot()))
+                .when(p.repeat == Repeat::One, |s| {
+                    s.child(
+                        bold("1", 10., GREEN)
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .bg(rgb(SIDE)),
+                    )
+                })
+            });
+        let drag = self.slider.as_ref();
+        let seek = drag
+            .filter(|d| !d.volume)
+            .map(|d| d.value)
+            .unwrap_or(p.position as f32 / t.seconds as f32);
+        let volume = drag
+            .filter(|d| d.volume)
+            .map(|d| d.value)
+            .unwrap_or(p.volume);
+        let mut clock_font = font("Inter");
+        clock_font.features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+        // Reserve both clock slots even for short tracks and during scrubbing.
+        let clock = |s: u32| {
+            label(duration(s), 12., SUB)
+                .font(clock_font.clone())
+                .w(px(46.))
+                .flex_none()
+        };
         let meter = row()
             .w_full()
             .gap(px(10.))
-            .child(label(duration(p.position), 12., SUB))
-            .child(slider(false, p.position as f32 / t.seconds as f32, cx))
-            .child(label(duration(t.seconds), 12., SUB));
+            .child(clock((seek * t.seconds as f32).round() as u32).text_right())
+            .child(slider(false, seek, drag.is_some_and(|d| !d.volume), cx))
+            .child(clock(t.seconds));
         let (device, color) = match p.device {
             Device::Soloist => ("Soloist", GREEN),
             Device::Phone => ("iPhone", GREEN),
@@ -1038,19 +1807,30 @@ impl Spot {
                         Cmd::Lyrics,
                         cx,
                     )
+                    .relative()
+                    .when(l.panel == Some(live::Panel::Lyrics), |s| {
+                        s.child(active_dot())
+                    })
                     .debug_selector(|| "lyrics".into()),
                 )
             })
-            .child(
-                button(
-                    "queue",
-                    "queue",
-                    19.,
-                    if self.queue { GREEN } else { SUB },
-                    Cmd::Queue,
-                    cx,
-                )
-                .debug_selector(|| "queue".into()),
+            .when(
+                !self.live.as_ref().is_some_and(live::Live::dj_active),
+                |el| {
+                    el.child(
+                        button(
+                            "queue",
+                            "queue",
+                            19.,
+                            if self.queue { GREEN } else { SUB },
+                            Cmd::Queue,
+                            cx,
+                        )
+                        .relative()
+                        .when(self.queue, |s| s.child(active_dot()))
+                        .debug_selector(|| "queue".into()),
+                    )
+                },
             )
             .child(
                 action("device", Cmd::Open(Popup::Device), cx)
@@ -1081,7 +1861,7 @@ impl Spot {
                         Cmd::Mute,
                         cx,
                     ))
-                    .child(slider(true, p.volume, cx)),
+                    .child(slider(true, volume, drag.is_some_and(|d| d.volume), cx)),
             )
             .child(button(
                 "large",
@@ -1104,26 +1884,53 @@ impl Spot {
                     .min_w_0()
                     .gap(px(9.))
                     .child(
-                        action(
-                            "now",
-                            if self.live.is_some() {
-                                Cmd::Artist
-                            } else {
-                                Cmd::Large
-                            },
-                            cx,
-                        )
-                        .debug_selector(|| "now".into())
-                        .max_w(px(width * 0.24 - 42.))
-                        .min_w_0()
-                        .child(song(
-                            t,
-                            if wide { 56. } else { 46. },
-                            false,
-                            false,
-                        )),
+                        row()
+                            .id("now")
+                            .debug_selector(|| "now".into())
+                            .when(self.live.is_none() || !t.uri.is_empty(), |el| {
+                                track_menu(el, p.current, cx)
+                            })
+                            .max_w(px(width * 0.24 - 42.))
+                            .min_w_0()
+                            .gap(px(12.))
+                            .child(
+                                clickable("now-cover", Cmd::Artist, cx)
+                                    .debug_selector(|| "now-cover".into())
+                                    .flex_none()
+                                    .child(track_art(t, if wide { 56. } else { 46. })),
+                            )
+                            .child(
+                                col()
+                                    .min_w_0()
+                                    .items_start()
+                                    .child(
+                                        clickable(
+                                            "now-album",
+                                            if t.uri.starts_with("spotify:episode:") {
+                                                Cmd::OpenTrack(p.current)
+                                            } else {
+                                                Cmd::Visit(p.current, Destination::Album)
+                                            },
+                                            cx,
+                                        )
+                                        .debug_selector(|| "now-album".into())
+                                        .max_w_full()
+                                        .child(
+                                            label(t.title.clone(), 15., INK)
+                                                .hover(|s| s.underline()),
+                                        ),
+                                    )
+                                    .child(
+                                        artist_links(t, Some((p.current, cx)))
+                                            .id("now-artists")
+                                            .debug_selector(|| "now-artists".into())
+                                            .max_w_full(),
+                                    ),
+                            ),
                     )
-                    .child(heart(p.current, self.likes.contains(&p.current), cx)),
+                    .when(!t.uri.starts_with("spotify:episode:"), |s| {
+                        s.child(heart(p.current, self.likes.contains(&p.current), cx))
+                    }),
             )
             .child(
                 col()
@@ -1151,11 +1958,41 @@ impl Spot {
             };
             v = v.child(
                 at(56. * i as f32 - m.y, 56.).px(px(8.)).child(
-                    action(("queued", i), Cmd::QueueJump(i), cx)
+                    row()
+                        .id(("queued", i))
+                        .map(|el| track_menu(el, id, cx))
+                        .relative()
+                        .group("queued")
+                        .rounded(px(6.))
+                        .when(self.queue_selection == Some((i, id)), |s| {
+                            s.bg(rgba(0xffffff31))
+                        })
+                        .hover(|s| s.bg(rgba(0xffffff1a)))
+                        .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                            s.queue_selection = Some((i, id));
+                            s.selected = None;
+                            s.focus.focus(w);
+                            if e.click_count() == 2 {
+                                s.dispatch(Cmd::QueueJump(i), w, cx)
+                            }
+                            cx.notify()
+                        }))
                         .debug_selector(|| format!("queued-{i}"))
                         .size_full()
                         .px(px(8.))
-                        .child(song(&p.tracks[id], 41., false, false))
+                        .child(song(&p.tracks[id], 41., false, false, None))
+                        .child(
+                            clickable(("queue-play", i), Cmd::QueueJump(i), cx)
+                                .absolute()
+                                .left(px(8.))
+                                .top(px(7.5))
+                                .size(px(41.))
+                                .bg(rgba(0x00000099))
+                                .justify_center()
+                                .opacity(0.)
+                                .group_hover("queued", |s| s.opacity(1.))
+                                .child(icon("play", 17., INK)),
+                        )
                         .when(self.live.is_none(), |s| {
                             s.child(button("remove", "close", 15., SUB, Cmd::QueueRemove(i), cx))
                         }),
@@ -1175,10 +2012,10 @@ impl Spot {
             )
             .child(bold("Зараз грає", 15., INK).pl(px(16.)).h(px(26.)))
             .child(
-                action("current", Cmd::Toggle, cx)
+                row()
                     .h(px(60.))
                     .px(px(16.))
-                    .child(song(p.track(), 44., true, false)),
+                    .child(song(p.track(), 44., true, false, None)),
             )
             .child(
                 bold("Далі в черзі", 15., INK)
@@ -1189,16 +2026,18 @@ impl Spot {
             .child(v.child(thumb(m, h, Pane::Queue, cx)))
     }
     fn details(&mut self, width: f32, h: f32, cx: &Cx) -> Div {
-        let l = self.live.as_mut().unwrap();
         let t = self.player.track();
-        let lyrics = l.panel == Some(live::Panel::Lyrics);
+        let lyrics = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.panel == Some(live::Panel::Lyrics));
         let mut view = panel(width).occlude().child(
             row()
                 .h(px(58.))
                 .flex_none()
                 .w_full()
                 .px(px(16.))
-                .justify_between()
+                .gap(px(4.))
                 .child(bold(
                     if lyrics {
                         "Текст пісні"
@@ -1208,6 +2047,17 @@ impl Spot {
                     17.,
                     INK,
                 ))
+                .child(space())
+                .when(
+                    Link::Track(self.player.current).available(&self.player),
+                    |s| {
+                        s.child(share_button(
+                            "share-current",
+                            Link::Track(self.player.current),
+                            cx,
+                        ))
+                    },
+                )
                 .child(button(
                     "hide",
                     "close",
@@ -1217,15 +2067,90 @@ impl Spot {
                     cx,
                 )),
         );
+        if !lyrics {
+            let d = width - 32.;
+            let id = self.player.current;
+            let mut body = col()
+                .id("artist-info")
+                .overflow_y_scroll()
+                .min_h_0()
+                .flex_1()
+                .gap(px(12.))
+                .px(px(16.))
+                .pb(px(18.))
+                .child(track_art(t, d))
+                .child(
+                    clickable(
+                        "side-album",
+                        if t.uri.starts_with("spotify:episode:") {
+                            Cmd::OpenTrack(id)
+                        } else {
+                            Cmd::Visit(id, Destination::Album)
+                        },
+                        cx,
+                    )
+                    .flex_none()
+                    .child(bold(t.title.clone(), 21., INK).hover(|s| s.underline())),
+                )
+                .child(artist_links(t, Some((id, cx))).flex_none());
+            let Some(card) = self.live.as_ref().and_then(|l| l.card.as_ref()) else {
+                return view.child(body);
+            };
+            body = body
+                .child(bold("Про виконавця", 16., INK).flex_none())
+                .when(!card.photo.is_empty(), |el| {
+                    el.child(art_shape(&card.photo, 0, d, true, true))
+                })
+                .child(
+                    action("artist", Cmd::OpenArtist, cx)
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(icon("note", 19., INK))
+                        .child(
+                            bold(
+                                if card.name.is_empty() {
+                                    t.artist.clone()
+                                } else {
+                                    card.name.clone()
+                                },
+                                16.,
+                                INK,
+                            )
+                            .flex_1(),
+                        )
+                        .child(icon("right", 16., SUB)),
+                )
+                .when(!card.bio.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(14.))
+                            .line_height(px(21.))
+                            .text_color(rgb(SUB))
+                            .child(artist::biography(&card.bio, SUB)),
+                    )
+                });
+            if !card.credits.is_empty() {
+                body = body.child(bold("Учасники запису", 16., INK).flex_none());
+                for (name, role) in &card.credits {
+                    body = body.child(
+                        col()
+                            .flex_none()
+                            .child(label(name.clone(), 15., INK))
+                            .child(label(role.clone(), 13., SUB)),
+                    )
+                }
+            }
+            return view.child(body);
+        }
+        let l = self.live.as_mut().unwrap();
         let head = action("open-track", Cmd::OpenTrack(self.player.current), cx)
             .px(px(16.))
             .h(px(60.))
             .flex_none()
-            .child(song(t, 46., false, false));
+            .child(song(t, 46., false, false, None));
         let hint = if t.uri.is_empty() {
             Some("Спершу увімкни трек")
-        } else if l.profile.is_empty() {
-            Some("Увійди в Spotify")
         } else if l.loading {
             Some("Завантаження…")
         } else {
@@ -1234,128 +2159,97 @@ impl Spot {
         if let Some(hint) = hint {
             return view.child(head).child(label(hint, 15., SUB).m(px(18.)));
         }
-        if lyrics {
-            view = view.child(head);
-            let Some(words) = &l.words else {
-                return view.child(label("Текст пісні недоступний", 15., SUB).m(px(18.)));
-            };
-            let time = l.status.millis(self.player.playing).unwrap_or_default();
-            let index = if words.synced {
-                words
-                    .lines
-                    .partition_point(|(start, _)| *start <= time)
-                    .checked_sub(1)
-            } else {
-                None
-            };
-            let m = &mut self.motion[Pane::Lyrics as usize];
-            let h = h - 164.;
-            let step = 74.;
-            m.constrain(words.lines.len() as f32 * step, h);
-            if l.last_line != index {
-                l.last_line = index;
-                if let Some(i) = index {
-                    m.jump(i as f32 * step - (h - step) * 0.4)
-                }
-            }
-            let mut list = viewport(Pane::Lyrics, h, cx);
-            for i in scroll::visible(-m.y, h, step, words.lines.len()) {
-                let (ms, line) = &words.lines[i];
-                let text = div()
-                    .text_size(px(17.))
-                    .line_height(px(22.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(if !words.synced || Some(i) == index {
-                        INK
-                    } else {
-                        SUB
-                    }))
-                    .child(if line.is_empty() {
-                        "♫".to_owned()
-                    } else {
-                        line.clone()
-                    });
-                let line = at(i as f32 * step - m.y, step)
-                    .overflow_hidden()
-                    .px(px(16.));
-                list = list.child(if words.synced {
-                    line.child(
-                        action(("line", i), Cmd::SeekMs(*ms), cx)
-                            .debug_selector(|| format!("lyric-{i}"))
-                            .size_full()
-                            .child(text),
-                    )
-                } else {
-                    line.child(text)
-                });
-            }
-            return view
-                .child(list.child(thumb(m, h, Pane::Lyrics, cx)))
-                .child(label(words.provider.clone(), 12., SUB).m(px(13.)));
-        }
-        let Some(card) = &l.card else {
-            return view.child(head);
+        view = view.bg(rgb(0x3e536d));
+        let Some(words) = &l.words else {
+            return view.child(
+                col()
+                    .flex_1()
+                    .gap(px(18.))
+                    .items_center()
+                    .justify_center()
+                    .child(bold(
+                        l.lyric_error
+                            .unwrap_or("Для цього треку тексту не знайдено"),
+                        20.,
+                        INK,
+                    ))
+                    .child(pill(
+                        "retry-lyrics",
+                        if l.metadata_ready {
+                            "Спробувати ще"
+                        } else {
+                            "Налаштування"
+                        },
+                        true,
+                        if l.metadata_ready {
+                            Cmd::RetryLyrics
+                        } else {
+                            Cmd::Go(Page::Settings)
+                        },
+                        cx,
+                    )),
+            );
         };
-        let d = width - 32.;
-        let mut body = col()
-            .id("artist-info")
+        let time = l.status.millis(self.player.playing).unwrap_or_default();
+        let index = if words.synced {
+            words
+                .lines
+                .partition_point(|(start, _)| *start <= time)
+                .checked_sub(1)
+        } else {
+            None
+        };
+        if l.last_line != index {
+            l.last_line = index;
+            if !self.player.prefs.settings.manual_lyrics
+                && let Some(i) = index
+            {
+                self.lyric_scroll.scroll_to_top_of_item(i.saturating_sub(3));
+            }
+        }
+        let mut list = col()
+            .id("lyric-lines")
+            .track_scroll(&self.lyric_scroll)
             .overflow_y_scroll()
             .min_h_0()
             .flex_1()
-            .gap(px(14.))
-            .px(px(16.))
-            .pb(px(18.))
-            .child(
-                clickable("spotify-track", Cmd::OpenTrack(self.player.current), cx)
-                    .child(track_art(t, d)),
-            )
-            .child(bold(t.title.clone(), 21., INK).flex_none())
-            .child(label(t.artist.clone(), 15., SUB).flex_none())
-            .child(bold("Про виконавця", 16., INK).flex_none())
-            .when(!card.photo.is_empty(), |el| {
-                el.child(artwork(&card.photo, 0, d, true))
-            })
-            .child(
-                action("artist", Cmd::OpenArtist, cx)
-                    .flex_none()
-                    .gap(px(8.))
-                    .child(icon("spotify", 19., INK))
-                    .child(
-                        bold(
-                            if card.name.is_empty() {
-                                t.artist.clone()
-                            } else {
-                                card.name.clone()
-                            },
-                            16.,
-                            INK,
-                        )
-                        .flex_1(),
-                    )
-                    .child(icon("right", 16., SUB)),
-            )
-            .when(!card.bio.is_empty(), |el| {
-                el.child(
-                    div()
+            .px(px((width * 0.095).min(130.)))
+            .pt(px(16.))
+            .pb(px(h * 0.4));
+        for (i, (ms, line)) in words.lines.iter().enumerate() {
+            let text = div()
+                .w_full()
+                .py(px(8.))
+                .text_size(px(if width >= 750. { 31. } else { 23. }))
+                .line_height(px(if width >= 750. { 41. } else { 32. }))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if !words.synced || Some(i) == index {
+                    INK
+                } else {
+                    0xbfcfdf
+                }))
+                .child(if line.is_empty() {
+                    "♪".to_owned()
+                } else {
+                    line.clone()
+                });
+            list = if words.synced {
+                list.child(
+                    clickable(("line", i), Cmd::SeekMs(*ms), cx)
+                        .debug_selector(|| format!("lyric-{i}"))
                         .flex_none()
-                        .text_size(px(14.))
-                        .line_height(px(21.))
-                        .text_color(rgb(SUB))
-                        .child(card.bio.clone()),
+                        .w_full()
+                        .child(text.hover(|s| s.text_color(rgb(INK)))),
                 )
-            });
-        if !card.credits.is_empty() {
-            body = body.child(bold("Учасники запису", 16., INK).flex_none());
-            for (name, role) in &card.credits {
-                body = body.child(
-                    col()
-                        .flex_none()
-                        .child(label(name.clone(), 15., INK))
-                        .child(label(role.clone(), 13., SUB)),
-                )
-            }
+            } else {
+                list.child(text.flex_none())
+            };
         }
-        view.child(body)
+        view.child(list).child(
+            label(words.provider.clone(), 12., INK)
+                .m(px(14.))
+                .flex_none(),
+        )
     }
 
     fn large_view(&self, h: f32, cx: &Cx) -> Div {
@@ -1379,79 +2273,23 @@ impl Spot {
             .child(label(format!("{} · {}", t.artist, t.album), 17., SUB))
     }
 
-    fn web_api_dialog(&self, cx: &Cx) -> Div {
-        let field =
-            |name: &'static str, selector: &'static str, entry: &Entity<TextInput>, copy: bool| {
-                col()
-                    .w_full()
-                    .gap(px(5.))
-                    .flex_none()
-                    .child(bold(name, 13., INK))
-                    .child(
-                        row()
-                            .debug_selector(|| selector.into())
-                            .w_full()
-                            .h(px(38.))
-                            .rounded(px(5.))
-                            .bg(rgb(0x121212))
-                            .px(px(10.))
-                            .border_1()
-                            .border_color(rgb(0x505050))
-                            .child(div().h_full().min_w_0().flex_1().child(entry.clone()))
-                            .when(copy, |s| {
-                                s.child(
-                                    action("copy-redirect", Cmd::CopyRedirect, cx)
-                                        .px(px(6.))
-                                        .h(px(28.))
-                                        .child(bold("Копіювати", 12., GREEN)),
-                                )
-                            }),
-                    )
-            };
-        let busy = self.live.as_ref().is_some_and(|l| l.busy);
-        let card=col().id("web-api").occlude().w(px(484.)).bg(rgb(0x202020)).p(px(22.)).gap(px(12.)).rounded(px(12.)).shadow_lg()
-            .child(row().w_full().gap(px(10.)).child(icon("spotify",22.,GREEN)).child(bold("Spotify Web API",21.,INK)).child(space()).child(button("close-api","close",18.,SUB,Cmd::Close,cx)))
-            .when(busy,|s|s.child(label("Очікуємо на підтвердження Spotify…",15.,SUB)).child(pill("cancel-login","Скасувати",false,Cmd::Close,cx)))
-            .when(!busy,|s|s
-                .child(row().gap(px(6.)).child(label("Створи застосунок у",13.,SUB)).child(clickable("api-dashboard",Cmd::WebDashboard,cx).child(bold("Spotify Dashboard ↗",13.,GREEN))))
-                .child(field("Client ID","web-id",&self.web.id,false))
-                .child(field("Client Secret","web-secret",&self.web.secret,false))
-                .child(field("Redirect URI","web-redirect",&self.web.redirect,true))
-                .child(div().w_full().text_size(px(13.)).line_height(px(17.)).text_color(rgb(if self.web.error.is_some(){0xff9b93}else{SUB})).child(self.web.error.unwrap_or("Додай таку саму адресу в Redirect URIs у Dashboard. Ключ Soloist налаштовується окремо.")))
-                .child(clickable("authorize",Cmd::Authorize,cx).debug_selector(||"authorize".into()).h(px(42.)).w_full().justify_center().rounded_full().bg(rgb(GREEN)).hover(|e|e.bg(rgb(0x39e777))).child(bold("Увійти через Spotify",15.,0))));
-        row()
-            .absolute()
-            .inset_0()
-            .justify_center()
-            .child(
-                div()
-                    .id("web-mask")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(rgba(0x000000aa))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, w, cx| s.dispatch(Cmd::Close, w, cx)),
-                    ),
-            )
-            .child(card)
-    }
-
     fn overlay(&mut self, menu: Popup, width: f32, height: f32, cx: &Cx) -> Div {
         let p = &self.player;
-        let modal = matches!(menu, Popup::Edit(_) | Popup::Settings);
+        let modal = matches!(menu, Popup::Edit(_));
         let mut lines: Vec<(&'static str, String, Cmd, bool)> = vec![];
         let mut note = None;
         let mut custom_note = None;
         let title = match menu {
-            Popup::WebApi => return self.web_api_dialog(cx),
-            Popup::Settings => {
+            Popup::Photo(n) => return self.photo_view(n, width, height, cx),
+            Popup::Profile => {
+                if self.live.as_ref().is_some_and(|l| !l.profile.is_empty()) {
+                    lines.push(("artist", "Профіль".into(), Cmd::Go(Page::Profile), false));
+                }
                 lines.push((
-                    "compact",
-                    "Компактний список".into(),
-                    Cmd::Dense,
-                    p.prefs.dense,
+                    "settings",
+                    "Налаштування".into(),
+                    Cmd::Go(Page::Settings),
+                    false,
                 ));
                 lines.push((
                     "devices",
@@ -1459,28 +2297,14 @@ impl Spot {
                     Cmd::Open(Popup::Device),
                     false,
                 ));
-                if let Some(l) = &self.live {
-                    if l.profile.is_empty() {
-                        lines.push(("spotify", "Увійти в Spotify".into(), Cmd::Login, false))
-                    } else {
-                        lines.push((
-                            "close",
-                            format!("Вийти · {}", l.profile),
-                            Cmd::Logout,
-                            false,
-                        ))
-                    }
-                    note = Some(if !l.profile.is_empty() {
-                        "Spotify Web API · Вийди, щоб змінити застосунок"
-                    } else {
-                        "Вхід через браузер · Spotify Web API"
-                    });
-                } else {
-                    note = Some(
-                        "Ctrl K — пошук  ·  Q — черга  ·  Пробіл — пауза\n← / → — перемотати на 5 с\n\nДемо без аудіо. Підключення до Soloist і бібліотека змодельовані.",
-                    );
+                if self.live.is_some() {
+                    lines.push(("close", "Вийти".into(), Cmd::Logout, false))
                 }
-                "Налаштування"
+                self.live
+                    .as_ref()
+                    .map(|l| l.profile.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Профіль")
             }
             Popup::Device if self.live.is_some() => {
                 let status = &self.live.as_ref().unwrap().status;
@@ -1498,7 +2322,7 @@ impl Spot {
                 }
                 if std::env::var_os("SPOTVORENY_SOLOIST_ADDR").is_none() {
                     lines.push((
-                        "spotify",
+                        "devices",
                         "Отримати ключ Soloist ↗".into(),
                         Cmd::Dashboard,
                         false,
@@ -1566,44 +2390,110 @@ impl Spot {
                 "Пристрій відтворення"
             }
             Popup::Track(id) => {
-                if self.live.is_some() {
+                let song = !p.tracks[id].uri.starts_with("spotify:episode:");
+                if song {
                     lines.push((
-                        "spotify",
-                        "Відкрити в Spotify ↗".into(),
+                        "plus",
+                        "Додати до плейліста".into(),
+                        Cmd::Open(Popup::Add(id)),
+                        false,
+                    ));
+                    let liked = self.likes.contains(&id);
+                    lines.push((
+                        if liked { "saved" } else { "save" },
+                        if liked {
+                            "Прибрати з уподобаних"
+                        } else {
+                            "Вподобати"
+                        }
+                        .into(),
+                        Cmd::Like(id),
+                        liked,
+                    ));
+                    if let Page::List(i) = self.page
+                        && p.prefs.playlists[i].tracks.contains(&id)
+                    {
+                        lines.push((
+                            "close",
+                            "Прибрати з плейліста".into(),
+                            Cmd::Remove(id),
+                            false,
+                        ));
+                    }
+                }
+                if !self.live.as_ref().is_some_and(live::Live::dj_active) {
+                    lines.push(("add", "Додати до черги".into(), Cmd::QueueAdd(id), false));
+                }
+                if song {
+                    lines.push((
+                        "radio",
+                        "Перейти до радіо треку".into(),
+                        Cmd::Visit(id, Destination::Radio),
+                        false,
+                    ));
+                    lines.push((
+                        "artist",
+                        "Перейти до виконавця".into(),
+                        Cmd::Visit(id, Destination::Artist(0)),
+                        false,
+                    ));
+                    lines.push((
+                        "album",
+                        "Перейти до альбому".into(),
+                        Cmd::Visit(id, Destination::Album),
+                        false,
+                    ));
+                }
+                if Link::Track(id).available(p) {
+                    lines.push((
+                        "share",
+                        "Скопіювати посилання".into(),
+                        Cmd::CopyLink(Link::Track(id)),
+                        false,
+                    ));
+                    lines.push((
+                        "external",
+                        "Відкрити в Spotify".into(),
                         Cmd::OpenTrack(id),
                         false,
                     ))
                 }
-                lines.push(("add", "Додати до черги".into(), Cmd::QueueAdd(id), false));
-                lines.push((
-                    "plus",
-                    "Додати до плейліста".into(),
-                    Cmd::Open(Popup::Add(id)),
-                    false,
-                ));
-                lines.push((
-                    "heart",
-                    if self.likes.contains(&id) {
-                        "Прибрати з уподобаних"
-                    } else {
-                        "Вподобати"
-                    }
-                    .into(),
-                    Cmd::Like(id),
-                    false,
-                ));
-                if matches!(self.page, Page::List(_)) {
+                ""
+            }
+            Popup::Media(page) => {
+                if let Page::Media(n) = page
+                    && let Some(saved) = p.playlist_saved(n)
+                {
                     lines.push((
-                        "close",
-                        "Прибрати з плейліста".into(),
-                        Cmd::Remove(id),
-                        false,
-                    ))
+                        if saved { "saved" } else { "save" },
+                        if saved {
+                            "Вилучити з медіатеки"
+                        } else {
+                            "Додати до медіатеки"
+                        }
+                        .into(),
+                        Cmd::SaveItem(n),
+                        saved,
+                    ));
                 }
-                &p.tracks[id].title
+                lines.push((
+                    "share",
+                    "Скопіювати посилання".into(),
+                    Cmd::CopyLink(Link::Page(page)),
+                    false,
+                ));
+                ""
             }
             Popup::List => {
                 if let Page::List(i) = self.page {
+                    if Link::Page(self.page).available(p) {
+                        lines.push((
+                            "share",
+                            "Скопіювати посилання".into(),
+                            Cmd::CopyLink(Link::Page(self.page)),
+                            false,
+                        ));
+                    }
                     lines.push((
                         "pencil",
                         "Перейменувати".into(),
@@ -1623,7 +2513,7 @@ impl Spot {
                     "compact",
                     "Компактний список".into(),
                     Cmd::Dense,
-                    p.prefs.dense,
+                    p.prefs.settings.dense,
                 ));
                 self.page_title(self.page)
             }
@@ -1653,22 +2543,60 @@ impl Spot {
             }
         };
         let note = custom_note.or_else(|| note.map(str::to_owned));
-        let menu_h = (height - 110.).min(p.prefs.playlists.len() as f32 * 40.);
-        let mw = if modal { 390. } else { 294. };
+        let compact = matches!(menu, Popup::Track(_) | Popup::Add(_) | Popup::Media(_));
+        let divider = |cmd: Cmd| {
+            matches!(
+                cmd,
+                Cmd::Visit(_, Destination::Radio) | Cmd::CopyLink(Link::Track(_))
+            )
+        };
+        let destinations: Vec<_> = if matches!(menu, Popup::Add(_)) {
+            p.prefs
+                .playlists
+                .iter()
+                .enumerate()
+                .filter(|(_, pl)| !crate::dj::is_dj(&pl.uri))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let menu_h = 288_f32.min(destinations.len() as f32 * 32.);
+        let mw = if modal {
+            390.
+        } else if compact {
+            232.
+        } else {
+            294.
+        };
         let mh = if matches!(menu, Popup::Add(_)) {
-            menu_h + 60.
+            menu_h.max(32.) + 40.
+        } else if compact {
+            8. + lines.len() as f32 * 32.
+                + lines.iter().filter(|line| divider(line.2)).count() as f32 * 9.
         } else if modal {
             320.
         } else {
             (61. + lines.len() as f32 * 41. + if note.is_some() { 62. } else { 0. })
                 .min(height - 22.)
         };
-        let x = (f32::from(self.anchor.x) - mw / 2.).clamp(10., (width - mw - 10.).max(10.));
-        let y = f32::from(self.anchor.y);
-        let y = if y + mh + 14. > height {
-            (y - mh - 6.).max(10.)
+        let place = |pos: Pixels, extent: f32, limit: f32| {
+            let pos = f32::from(pos);
+            let start = if pos + extent + 8. <= limit {
+                pos + 2.
+            } else {
+                pos - extent - 2.
+            };
+            start.clamp(6., (limit - extent - 6.).max(6.))
+        };
+        let x = if compact {
+            place(self.anchor.x, mw, width)
         } else {
-            y + 8.
+            (f32::from(self.anchor.x) - mw / 2.).clamp(10., (width - mw - 10.).max(10.))
+        };
+        let y = if menu == Popup::Profile {
+            BAR - 4.
+        } else {
+            place(self.anchor.y, mh, height)
         };
         let mut card = col()
             .id("popup")
@@ -1676,42 +2604,58 @@ impl Spot {
             .occlude()
             .max_h(px((height - 22.).max(100.)))
             .overflow_y_scroll()
-            .bg(rgb(0x232326))
-            .border_1()
-            .border_color(rgb(0x36363b))
-            .p(px(if modal { 16. } else { 7. }))
+            .bg(rgb(if compact { 0x282828 } else { 0x232326 }))
+            .when(!compact, |s| s.border_1().border_color(rgb(0x36363b)))
+            .p(px(if modal {
+                16.
+            } else if compact {
+                4.
+            } else {
+                7.
+            }))
             .w(px(mw))
-            .rounded(px(11.))
+            .rounded(px(if compact { 5. } else { 11. }))
             .shadow_lg()
             .when(!modal, |s| s.absolute().left(px(x)).top(px(y)))
-            .child(
-                row()
-                    .h(px(42.))
-                    .flex_none()
-                    .pl(px(10.))
-                    .justify_between()
-                    .child(bold(title.to_owned(), if modal { 19. } else { 15. }, INK).flex_1())
-                    .child(button("close", "close", 17., SUB, Cmd::Close, cx)),
-            );
+            .when(!compact, |s| {
+                s.child(
+                    row()
+                        .h(px(42.))
+                        .flex_none()
+                        .pl(px(10.))
+                        .justify_between()
+                        .child(bold(title.to_owned(), if modal { 19. } else { 15. }, INK).flex_1())
+                        .child(button("close", "close", 17., SUB, Cmd::Close, cx)),
+                )
+            });
         if let Popup::Add(id) = menu {
             let m = &mut self.motion[Pane::Menu as usize];
-            let n = p.prefs.playlists.len();
-            m.constrain(n as f32 * 40., menu_h);
+            let n = destinations.len();
+            m.constrain(n as f32 * 32., menu_h);
             let mut list = viewport(Pane::Menu, menu_h, cx);
-            for i in scroll::visible(-m.y, menu_h, 40., n) {
-                let pl = &p.prefs.playlists[i];
+            for i in scroll::visible(-m.y, menu_h, 32., n) {
+                let (index, pl) = destinations[i];
                 list = list.child(
-                    at(i as f32 * 40. - m.y, 40.).child(
-                        action(("add-to", i), Cmd::AddTo(id, i), cx)
+                    at(i as f32 * 32. - m.y, 32.).child(
+                        action(("add-to", index), Cmd::AddTo(id, index), cx)
                             .size_full()
-                            .px(px(10.))
-                            .gap(px(12.))
-                            .child(icon("note", 18., SUB))
-                            .child(label(pl.title.clone(), 14., INK).flex_1()),
+                            .px(px(9.))
+                            .gap(px(10.))
+                            .child(icon("note", 15., SUB))
+                            .child(label(pl.title.clone(), 13., INK).flex_1()),
                     ),
                 );
             }
             card = card
+                .child(
+                    action("back-to-track", Cmd::Open(Popup::Track(id)), cx)
+                        .debug_selector(|| "menu-back".into())
+                        .h(px(32.))
+                        .gap(px(10.))
+                        .px(px(9.))
+                        .child(icon("left", 15., SUB))
+                        .child(bold("Додати до плейліста", 13., INK)),
+                )
                 .child(list.child(thumb(m, menu_h, Pane::Menu, cx)))
                 .when(n == 0, |s| {
                     s.child(pill(
@@ -1725,16 +2669,43 @@ impl Spot {
         }
         for (i, (name, title, cmd, on)) in lines.into_iter().enumerate() {
             let color = if on { GREEN } else { INK };
+            if compact && divider(cmd) {
+                card = card.child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgba(0xffffff21)));
+            }
             card = card.child(
-                action(("option", i), cmd, cx)
-                    .debug_selector(|| format!("option-{i}"))
-                    .px(px(10.))
-                    .gap(px(12.))
-                    .h(px(40.))
+                clickable(("option", i), cmd, cx)
+                    .when(!compact, |s| s.hover(|s| s.bg(rgba(0xffffff11))))
+                    .debug_selector(|| {
+                        if matches!(cmd, Cmd::CopyLink(_)) {
+                            "copy-link".into()
+                        } else {
+                            format!("option-{i}")
+                        }
+                    })
+                    .px(px(9.))
+                    .gap(px(10.))
+                    .h(px(if compact { 32. } else { 40. }))
                     .flex_none()
-                    .child(icon(name, 18., color))
-                    .child(label(title, 14., color).flex_1())
-                    .when(on, |s| s.child(icon("check", 16., GREEN))),
+                    .when(compact, |s| {
+                        s.rounded(px(3.)).hover(|s| s.bg(rgb(0x3e3e3e)))
+                    })
+                    .child(icon(
+                        name,
+                        if compact { 16. } else { 18. },
+                        if compact && !on { SUB } else { color },
+                    ))
+                    .child(
+                        label(
+                            title,
+                            if compact { 13. } else { 14. },
+                            if compact { INK } else { color },
+                        )
+                        .flex_1(),
+                    )
+                    .when(on && !compact, |s| s.child(icon("check", 16., GREEN)))
+                    .when(matches!(cmd, Cmd::Open(Popup::Add(_))), |s| {
+                        s.child(icon("right", 14., SUB))
+                    }),
             );
         }
         if let Some(text) = note {
@@ -1768,10 +2739,10 @@ impl Spot {
                         .child(bold("Зберегти", 15., SIDE)),
                 );
         }
-        row()
+        div()
             .absolute()
             .inset_0()
-            .justify_center()
+            .when(modal, |s| s.flex().items_center().justify_center())
             .child(
                 div()
                     .id("mask")
@@ -1780,6 +2751,10 @@ impl Spot {
                     .occlude()
                     .when(modal, |s| s.bg(rgba(0x00000088)))
                     .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|s, _, w, cx| s.dispatch(Cmd::Close, w, cx)),
+                    )
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, _, w, cx| s.dispatch(Cmd::Close, w, cx)),
                     ),
@@ -1787,26 +2762,105 @@ impl Spot {
             .child(card)
     }
 }
+impl Spot {
+    fn title(&self) -> &str {
+        match self.web.stage {
+            Setup::Account => return "Вхід · Spotvoreny",
+            Setup::Connections => return "Налаштування · Spotvoreny",
+            Setup::Restoring => return "Spotvoreny",
+            Setup::Player => {}
+        }
+        let track = self.player.track();
+        let name = track.title.trim();
+        if self.live.as_ref().is_some_and(|live| {
+            !live.status.logged_in || live.status.idle || self.player.current == 0
+        }) || name.is_empty()
+            || name == track.uri
+        {
+            return "Spotvoreny";
+        }
+        name
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window) {
+        // Setup and playback can share a view, but use different native windows.
+        let id = window.window_handle().window_id();
+        let title = self.title();
+        if self
+            .window_title
+            .as_ref()
+            .is_some_and(|(last, text)| *last == id && text == title)
+        {
+            return;
+        }
+        // Keep external metadata within Wayland's message size and string limits.
+        let caption: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect();
+        window.set_window_title(&caption);
+        self.window_title = Some((id, title.to_owned()));
+    }
+}
+
 impl Render for Spot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window_title(window);
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width).max(760.);
         let height = f32::from(viewport.height).max(490.);
         let now = std::time::Instant::now();
-        for m in &mut self.motion {
-            if m.step(now) {
+        let elapsed = Intro::frame(&mut self.intro, now);
+        let root = col()
+            .size_full()
+            .relative()
+            .bg(rgb(0))
+            .text_color(rgb(INK))
+            .font_family("Inter")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key));
+        let splash = elapsed.map(|t| {
+            window.request_animation_frame();
+            intro::overlay(t, cx)
+        });
+        if matches!(self.intro, Some(Intro::Reveal(_))) {
+            return root.children(splash);
+        }
+        if self.web.stage != Setup::Player {
+            return root
+                .child(self.setup_window(width, height, window, cx))
+                .children(splash);
+        }
+        if self.play_motion.step(now) {
+            window.request_animation_frame();
+        }
+        for (i, m) in self.motion.iter_mut().enumerate() {
+            let moving = m.step(now);
+            let dragging = self
+                .drag_scroll
+                .is_some_and(|(pane, _, _)| pane as usize == i);
+            if m.animate_thumb(now, dragging) || moving {
                 window.request_animation_frame()
             }
         }
         self.refresh(cx);
-        let side = if self.player.prefs.folded {
+        let side = if self.player.prefs.settings.folded {
             72.
         } else {
             (width * 0.225).clamp(224., 360.)
         };
         let panel = (width * 0.24).clamp(298., 395.);
         let float = width < 1150.;
-        let details = self.live.as_ref().is_some_and(|l| l.panel.is_some());
+        let details = self.demo_now
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|l| l.panel == Some(live::Panel::Artist));
+        let lyrics = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.panel == Some(live::Panel::Lyrics));
         let mid = width
             - side
             - 24.
@@ -1824,7 +2878,11 @@ impl Render for Spot {
             .px(px(8.))
             .gap(px(8.))
             .child(self.sidebar(side, h, cx))
-            .child(self.content(mid, h, cx))
+            .child(if lyrics {
+                self.details(mid, h, cx)
+            } else {
+                self.content(mid, h, window, cx)
+            })
             .when(self.queue || details, |s| {
                 s.child(
                     (if self.queue {
@@ -1836,48 +2894,99 @@ impl Render for Spot {
                 )
             })
             .when(self.large, |s| s.child(self.large_view(h, cx)));
-        col()
-            .size_full()
-            .relative()
-            .bg(rgb(0))
-            .text_color(rgb(INK))
-            .font_family("Inter")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if !e.dragging() {
-                    s.drag_scroll = None
+        root.on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            if !e.dragging() {
+                if s.drag_scroll.take().is_some() {
+                    cx.notify();
                 }
-                if let Some((pane, offset, span)) = s.drag_scroll {
-                    s.motion[pane as usize].jump_fraction(f32::from(e.position.y - offset) / span);
+                if s.slider.take().is_some() {
                     cx.notify()
                 }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| s.drag_scroll = None),
+            } else if let Some(drag) = &mut s.slider {
+                drag.update(e.position.x);
+                if drag.volume && (s.player.volume - drag.value).abs() >= 0.01 {
+                    let v = drag.value;
+                    s.volume(v)
+                }
+                cx.notify()
+            }
+            if let Some((pane, offset, span)) = s.drag_scroll {
+                s.motion[pane as usize].show();
+                s.motion[pane as usize].jump_fraction(f32::from(e.position.y - offset) / span);
+                cx.notify()
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                if let Some((pane, _, _)) = s.drag_scroll.take() {
+                    s.motion[pane as usize].show();
+                    cx.notify();
+                }
+                if let Some(mut drag) = s.slider.take() {
+                    drag.update(e.position.x);
+                    if drag.volume {
+                        s.volume(drag.value)
+                    } else if drag.track == s.player.current {
+                        s.seek_ms((drag.value * s.player.track().seconds as f32 * 1000.) as u64)
+                    }
+                    cx.notify()
+                }
+            }),
+        )
+        .when(splash.is_none(), |s| s.child(history_input(cx)))
+        .child(self.header(width, cx))
+        .child(body)
+        .child(self.footer(width, cx))
+        .when_some(self.notice.clone(), |s, (text, _)| {
+            s.child(
+                row()
+                    .absolute()
+                    .bottom(px(FOOT + 16.))
+                    .w_full()
+                    .justify_center()
+                    .child(
+                        bold(text.clone(), 14., SIDE)
+                            .bg(rgb(INK))
+                            .rounded(px(7.))
+                            .px(px(16.))
+                            .py(px(9.)),
+                    ),
             )
-            .child(self.header(width, cx))
-            .child(body)
-            .child(self.footer(width, cx))
-            .when_some(self.notice.clone(), |s, (text, _)| {
-                s.child(
-                    row()
-                        .absolute()
-                        .bottom(px(FOOT + 16.))
-                        .w_full()
-                        .justify_center()
-                        .child(
-                            bold(text.clone(), 14., SIDE)
-                                .bg(rgb(INK))
-                                .rounded(px(7.))
-                                .px(px(16.))
-                                .py(px(9.)),
-                        ),
-                )
-            })
-            .when_some(self.popup, |s, m| {
-                s.child(self.overlay(m, width, height, cx))
-            })
+        })
+        .when_some(self.popup, |s, m| {
+            s.child(self.overlay(m, width, height, cx))
+        })
+        .children(splash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlayMotion, Slot};
+    #[test]
+
+    fn play_reveal_reverses_and_stops_at_rest() {
+        let mut m = PlayMotion::default();
+        let t = std::time::Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        let slot = Slot::Tile(2);
+        m.target.set(Some(slot));
+        assert!(m.step(t));
+        assert_eq!(m.amount(slot), 0.);
+        assert!(m.step(at(80)));
+        let middle = m.amount(slot);
+        assert!((0.3..0.9).contains(&middle));
+        m.target.set(None);
+        assert!(m.step(at(110)));
+        assert!(m.amount(slot) < middle && m.amount(slot) > 0.);
+        m.target.set(Some(slot));
+        assert!(!m.step(at(320)));
+        assert_eq!(m.amount(slot), 1.);
+        assert!(!m.step(at(4000)));
+        m.target.set(None);
+        assert!(m.step(at(4016)));
+        assert!(!m.step(at(4200)));
+        assert!(m.buttons.is_empty());
     }
 }

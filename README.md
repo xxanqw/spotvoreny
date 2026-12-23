@@ -7,19 +7,23 @@ An unofficial Ukrainian-language Spotify client for Linux, written in Rust and G
 Use a current stable Rust toolchain, a working Vulkan driver and a running audio session. On a Plasma desktop with Rust and drivers installed, the usual build dependencies are
 
 ```sh
-sudo pacman -S --needed base-devel pkgconf fontconfig libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader xdg-utils
+sudo pacman -S --needed base-devel pkgconf fontconfig libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader xdg-utils noto-fonts noto-fonts-emoji
 cargo run --locked
 ```
 
-For a standalone executable, run `cargo build --release --locked`. The app embeds Inter, icons and demo artwork. Spotify Soloist is downloaded separately from Spotify.
+For a standalone executable, run `cargo build --release --locked`. Run `./install-desktop.sh` after building to install the executable, launcher and app icon for your user. The installer requires `desktop-file-utils` and `librsvg` for the PNG icon sizes. Run it once even when using `cargo run` so Wayland can match the window to its launcher. The player window title follows the selected song, including while paused. For a development build, use `./install-desktop.sh target/debug/spotvoreny`. Rerun the installer after rebuilding to update the menu copy. The app embeds Inter, icons and demo artwork. Spotify Soloist is downloaded separately from Spotify.
 
 ## First run
 
+The startup animation uses GPUI’s Vulkan renderer while the app connects in the background. Click or press Escape to skip it.
+
 1. Create a Web API application in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard). Under **Redirect URIs**, register `http://127.0.0.1:8888/callback` and save. If that port is in use, choose another port in both places. The app accepts HTTP loopback callbacks on an explicit IP and port, including IPv6. Spotify rejects `localhost`.
-2. Click **Увійти в Spotify** in Spotvoreny. Enter that application's **Client ID**, **Client Secret** and the exact **Redirect URI**. The **Копіювати** button copies the URI. You can optionally prefill the ID with `SPOTVORENY_CLIENT_ID`. There is no built-in Spotify Desktop ID or fallback account.
+2. The **Вхід у Spotify** window opens automatically when there is no saved session. Enter your **Client ID**, **Client Secret** and the exact **Redirect URI**. **Копіювати** copies the URI for the Dashboard. You can prefill the ID with `SPOTVORENY_CLIENT_ID`.
 3. Click **Увійти через Spotify**. Approve access in the browser and return to Spotvoreny. The app listens only on the configured loopback address while you sign in. Escape cancels the attempt.
-4. Open **Налаштувати Soloist** or the devices button at bottom right. Generate your own [Soloist API key](https://developer.spotify.com/dashboard/soloist) with a Premium account. Copy it, click **Вставити ключ із буфера**, then clear it from your clipboard history. The app reads the clipboard only for this action and sends the key to the local Soloist setup command over stdin. Never put a key in source code or a bug report.
-5. When Soloist starts, open Spotify on the same local network and choose **Spotvoreny** in Spotify Connect. Use the same account for both connections. Spotify Connect restores pairing from the Soloist data directory on subsequent launches. Signing out of the media library clears its OAuth login independently of Soloist pairing.
+4. On **Звук і тексти**, check Soloist. If already paired, it appears as **Підключено**. Otherwise, click **Отримати ключ** to generate your own [Soloist API key](https://developer.spotify.com/dashboard/soloist) with a Premium account. Paste it into the masked field and click **Підключити**. The app passes the key to Soloist over stdin. Clear the key from your clipboard history.
+5. When Soloist starts, open Spotify on the same local network and choose **Spotvoreny** in Spotify Connect. Use the same account for both connections. Soloist retains this pairing independently of your library login.
+6. Next to **librespot**, click **Підключити** and approve the separate streaming grant with the same account for radio, mixes, DJ, pins, new releases, artist metadata and Spotify lyrics. The browser returns to `http://127.0.0.1:8898/login` for this grant. Only the personal app callback from step 1 belongs in your Developer Dashboard.
+7. Click **Відкрити Spotvoreny** to open the player. You can finish setting up Soloist and librespot later in the player. A valid saved sign-in takes you directly to the player on subsequent launches.
 
 ### How sign-in works
 
@@ -27,7 +31,33 @@ Spotvoreny uses the [Authorization Code flow](https://developer.spotify.com/pers
 
 Keep the Client Secret private. Each person should configure their own app. Never bundle a shared secret in a distributed binary. For a general-purpose public desktop client Spotify recommends [PKCE](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow). Here, the secret and refresh token are saved together through the system Secret Service only after successful sign-in. If the keyring is unavailable, the session is memory-only. Sign out via the profile menu to remove saved credentials and switch applications. Old login entries from the previous client are ignored.
 
-The library does not wait for librespot. Artist details and lyrics can start a separate metadata process on demand. It receives only the public client ID and short-lived access token through a private pipe. Failure of this optional session leaves Web API login and Soloist independent.
+The optional metadata session uses librespot’s public client and a separate PKCE flow with the `streaming` scope. Spotvoreny checks the session username against the library account before saving the reusable librespot credential in the same Secret Service entry. Signing out clears both grants. The isolated metadata process receives the session credential through a private pipe. Home requests also use the personal access token for Spotify’s account context. The app secret and refresh token stay in the main process. Soloist continues to own playback.
+
+### Home and artists
+
+Home keeps the quick links above Spotify’s Made For You, Top Mixes and What’s New feeds, listening history, saved podcasts and top artists. The final table requests [top tracks](https://developer.spotify.com/personal/documentation/web-api/reference/get-users-top-artists-and-tracks) in pages of ten for Spotify’s short, medium and long periods. Top artists use the six-month period. Live recommendations are never assembled from local history. Only `--demo` uses sample cards.
+
+The library combines playlists from Spotify’s `libraryV3` query with the Web API library when you sign in or connect librespot. This includes saved Spotify mixes and pinned playlists. Each playlist appears once. Hover over a card to reveal the Play button. Open a mix and click **+** to [save it to your Spotify library](https://developer.spotify.com/personal/documentation/web-api/reference/save-library-items). The green check removes it from your library. The displayed state changes after Spotify confirms the request.
+
+Click your avatar and choose **Профіль** to see your Spotify profile. The avatar comes from the sign-in response. The app shows your initial if no photo is available. Public playlists and visible follower counts load through librespot when you open the profile and are cached per account for ten minutes. You can also copy the public profile link or open it in Spotify.
+
+Right-click a track, album, artist, playlist, podcast or episode and choose **Скопіювати посилання**. The share button on a detail page or in Now Playing also copies an `open.spotify.com` link to the clipboard.
+
+If Spotify includes DJ in Made For You, it appears first. Click DJ in Home or the library to start a Spotify DJ session on Soloist through Connect. The current page stays open. While DJ is starting or active, the queue closes and the queue button and shortcut are unavailable. DJ requires a supported Spotify account and a paired Soloist device.
+
+Shuffle is hidden during DJ playback. The blue waveform button **Змінити тему DJ** replaces Repeat. It sends a Connect `jump` signal to the active Soloist device to [change the mood](https://support.spotify.com/co-en/article/dj/). Next still skips one song. While Soloist reports a DJ announcement, Previous, Pause, Next and the DJ button are disabled. The same restriction applies to Space and Ctrl+Left/Right.
+
+Click an artist name in a track row or the player to open the artist’s page. Spotify supplies popular songs, releases, similar artists, photos, audience figures and biography when available. The worldwide rank appears only when Spotify returns `worldRank`. Open **Про виконавця** and click a gallery photo to enlarge it. Use the arrow keys to browse photos. Biography emoji use the system Noto fonts.
+
+The personal API serves albums and podcast episodes. Spotify can change the private Pathfinder queries for personalized feeds and artist metadata independently of the Web API. See the protocol examples in [Spotifast](https://github.com/crmne/spotifast/tree/main/src), particularly `made_for_you.rs`, `new_releases.rs`, `session_reads.rs` and `player.rs`.
+
+### Library cache
+
+After Spotify confirms the account, Spotvoreny reads metadata from `$XDG_CACHE_HOME/spotvoreny/library-v1` or `~/.cache/spotvoreny/library-v1`. Each account has a separate directory. Signing out clears that account’s cache. The files contain library and Home metadata. Credentials stay in Secret Service and Soloist manages audio separately.
+
+On startup, playlists, pins and Liked Songs reuse data for ten minutes. Recent plays reuse data for two minutes. Home sections use thirty minutes, or six hours for top artists and tracks. When a playlist’s Spotify `snapshot_id` is unchanged, its tracks can be reused across launches. Confirmed edits update or invalidate the affected cache.
+
+For an older Liked Songs cache, Spotvoreny compares Spotify’s total and first page with the saved list. If the overlap matches, it reuses the rest and includes any new tracks at the start. Deletions or a mismatch can require full pagination. Changes deeper in the list that preserve both the total and the first page are reconciled on the next sync after seven days. Press **Ctrl+R** in a library playlist, Liked Songs or Recent to refresh that entire list immediately.
 
 ## Playback and updates
 
@@ -35,24 +65,38 @@ The library does not wait for librespot. Artist details and lyrics can start a s
 - Spotvoreny checks the [official archive](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates) at startup and every six hours after setup, using HTTP validators. Downloads use HTTPS. The updater extracts only the executable into a temporary file, checks its version and atomically replaces the installed file. A previous build is retained for rollback. Automatic restarts wait until playback pauses. A manually requested key replacement or restart interrupts playback.
 - The existing key survives updates. If you rotate it in the [dashboard](https://developer.spotify.com/dashboard/soloist), use the same clipboard action to save the replacement. See [Soloist authentication](https://developer.spotify.com/personal/documentation/soloist/concepts/authentication).
 - An existing standalone Soloist process can be used via `SPOTVORENY_SOLOIST_ADDR=127.0.0.1:9090 cargo run --locked` with its local WebSocket enabled. This setting disables managed startup and installation controls. Without a managed install the app also looks for Soloist's standard WebSocket files, then checks port 9090. External processes are never upgraded or stopped.
-- Only loopback addresses are accepted. [Soloist WebSocket](https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api) events supply track, queue, volume, options and timing. Selecting a playlist's play button starts its Spotify context. Clicking a single track sends its URI. Custom local sort order does not replace the Connect queue.
+- Only loopback addresses are accepted. [Soloist WebSocket](https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api) events supply track, queue, volume, options and timing. The playlist Play button starts its Spotify context. Starting at a particular track uses the [Spotify playback endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) with the playlist URI and a track offset. Liked songs, recent history and custom orders send the ordered track URIs from the selection onward. This targets the Soloist device by its unique Connect name.
+- **Existing logins** need **Profile → Налаштування → Оновити доступ** once to grant playback control, `user-top-read`, `user-follow-read` and `user-follow-modify`. Approve the new permissions in the browser. Soloist keeps its existing API key and playback session.
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
+| Ctrl+R | Reload all tracks in the current library playlist, Liked Songs or Recent from Spotify |
 | Ctrl+K | Search loaded tracks locally. Press Enter to search Spotify or open a Spotify track URI or URL |
 | Space / Left / Right | Play or pause / seek five seconds |
+| Click a track row | Select the track |
+| Play icon over the number / double-click / Enter | Play the selected row |
+| Ctrl+Left / Ctrl+Right | Previous / next track |
+| Ctrl+Up / Ctrl+Down | Raise / lower the volume |
+| Ctrl+, | Open settings |
 | Q / Escape | Toggle queue / dismiss overlay |
+| Mouse 4 / Mouse 5 | Go back / forward |
+| Two-finger horizontal swipe on the touchpad | Go back or forward |
 | Home / End / Page Up / Page Down | Navigate a long list |
 | Right-click or … | Track actions, including playlist and library changes |
-| Current track / microphone | Artist details / lyrics |
+| Current track title / artist name | Open the album / open that artist |
+| Current cover / microphone | Toggle Now Playing / lyrics |
 | Click a timed line | Seek to that line |
-| Profile / devices | Account and density settings / Soloist setup |
+| Profile / devices | Account, appearance, scroll and lyric settings / Soloist setup |
+
+Right-click a song and choose **Перейти до радіо треку** to open its Spotify station. This requires the librespot connection. Press Play to start the displayed sequence. Opening a station leaves the current queue intact. Scrollbars slide in over the list during scrolling, brighten on hover or drag and hide when idle. Elapsed time and duration have fixed widths so the seek bar stays in place.
 
 The library includes saved songs, recent plays and playlists. Changes to likes, creation and renaming of playlists, and adding or removing tracks are applied after Spotify confirms the write. Spotify may deny access to some playlists. The first page of online search shows up to ten tracks.
 
-The artist panel uses the [artist endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-artist) and optional metadata from librespot. Biography, contributor roles and line-synced or plain lyrics depend on what the session returns. Lyrics stay in memory. The public Web API does not expose SongDNA or lyrics. The credits panel cannot provide SongDNA's sample and cover relationships.
+Opening lyrics first requests Spotify’s `color-lyrics` transcription using the track ID and album image ID. If this fails or no text is available, the optional [LRCLIB](https://lrclib.net/docs) fallback sends the title, primary artist, album and duration. It tries an exact lookup and then searches for a close recording match. Disable **Шукати тексти на LRCLIB** under **Налаштування → Тексти пісень** to use librespot alone. Synced lyrics follow playback unless you disable **Стежити за поточним рядком**. Live preferences are stored in `$XDG_STATE_HOME/spotvoreny/settings.json` or `~/.local/state/spotvoreny/settings.json`.
+
+The artist panel uses the [artist endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-artist) and optional metadata from librespot. Biography and contributor roles depend on what the session returns. Lyrics stay in memory. The public Web API does not expose SongDNA or lyrics. The credits panel cannot provide SongDNA's sample and cover relationships.
 
 ## Development
 
@@ -62,11 +106,13 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked official_archive -- --ignored
+cargo test --locked lookup_public_track -- --ignored
+cargo test --locked scroll_timing -- --ignored --nocapture
 cargo build --locked
 ```
 
 Demo mode opens a local Night Drive catalog and uses simulated playback without account or network access. Only the demo stores playlists in `$XDG_STATE_HOME/spotvoreny/demo-v1.json` or `~/.local/state/spotvoreny/demo-v1.json`.
 
-GPUI tests exercise layout, transport commands, stale metadata and virtualization of 100,000 rows. The WebSocket and callback tests use local test servers. OAuth tests check the authorization URL, code exchange and token refresh with mock credentials. The opt-in archive test downloads the official Linux build to a temporary directory and runs its version check. These tests do not require a Spotify account or play audio.
+GPUI tests exercise layout, transport commands, stale metadata and virtualization of 100,000 rows. The WebSocket and callback tests use local test servers. OAuth tests check the authorization URL, code exchange and token refresh with mock credentials. The opt-in scrolling benchmark measures GPUI update time without screen presentation. The opt-in lyrics test looks up a public track on LRCLIB. The opt-in archive test downloads the official Linux build to a temporary directory and runs its version check. These tests do not require a Spotify account or play audio.
 
 The text input adapts the GPUI Apache-2.0 example. See [LICENSE-input](LICENSE-input). Inter subsets are distributed under the [SIL Open Font License](assets/OFL.txt). Spotify names and marks belong to their respective owners.

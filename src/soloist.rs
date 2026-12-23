@@ -17,6 +17,7 @@ pub enum Control {
     Playing(bool),
 }
 pub enum Event {
+    KeyResult(Result<(), &'static str>),
     Offline,
     Frame(Value),
     Notice(String),
@@ -31,6 +32,7 @@ pub struct Status {
     pub connected: bool,
     pub logged_in: bool,
     pub active: bool,
+    pub idle: bool,
     pub name: String,
     pub quality: String,
     pub version: String,

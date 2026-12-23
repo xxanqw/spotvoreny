@@ -1,4 +1,5 @@
-//! User-supplied Spotify Web API credentials. Never use a bundled application's identity.
+//! User-supplied credentials for Web API calls. The optional librespot
+//! streaming grant uses its own public PKCE client and no app secret.
 use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
     EndpointSet, RedirectUrl, RefreshToken, Scope, TokenUrl,
@@ -19,7 +20,7 @@ use tokio::{
 pub const DEFAULT_URI: &str = "http://127.0.0.1:8888/callback";
 // Deliberately distinct from the old keyring entries for the built-in client ID.
 pub const KEYRING: &str = "https://accounts.spotify.com/spotvoreny/web-api/v1";
-const SCOPES: &str = "streaming playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played";
+const SCOPES: &str = "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played user-top-read user-follow-read user-follow-modify";
 const BAD_URI: &str = "Вкажи http://127.0.0.1:порт/шлях або http://[::1]:порт/шлях";
 const EXCHANGE: &str = "Spotify відхилив запит. Перевір Client ID, Client Secret і Redirect URI.";
 type OAuthClient =
@@ -29,6 +30,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 // No Debug: the secret and refresh token must never end up in diagnostics.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Login {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<librespot_core::authentication::Credentials>,
     pub client_id: String,
     secret: String,
     pub redirect: String,
@@ -37,6 +40,7 @@ pub struct Login {
 impl Login {
     pub fn new(id: &str, secret: &str, redirect: &str) -> Result<Self> {
         let settings = Self {
+            playback: None,
             client_id: id.trim().into(),
             secret: secret.trim().into(),
             redirect: redirect.trim().into(),
@@ -121,6 +125,58 @@ impl Login {
             .map_err(|_| EXCHANGE)
     }
 }
+const SESSION_CALLBACK: &str = "http://127.0.0.1:8898/login";
+fn session_client() -> OAuthClient {
+    BasicClient::new(ClientId::new(
+        librespot_core::config::SessionConfig::default().client_id,
+    ))
+    .set_auth_type(AuthType::RequestBody)
+    .set_auth_uri(
+        AuthUrl::new("https://accounts.spotify.com/authorize".into()).expect("static URL"),
+    )
+    .set_token_uri(
+        TokenUrl::new("https://accounts.spotify.com/api/token".into()).expect("static URL"),
+    )
+    .set_redirect_uri(RedirectUrl::new(SESSION_CALLBACK.into()).expect("static URL"))
+}
+fn session_authorization(client: &OAuthClient) -> (Url, CsrfToken, oauth2::PkceCodeVerifier) {
+    let (challenge, verifier) = oauth2::PkceCodeChallenge::new_random_sha256();
+    let (url, state) = client
+        .authorize_url(CsrfToken::new_random)
+        .add_scope(Scope::new("streaming".into()))
+        .set_pkce_challenge(challenge)
+        .add_extra_param("show_dialog", "true")
+        .url();
+    (url, state, verifier)
+}
+pub async fn authorize_session(http: &Client) -> Result<String> {
+    use oauth2::TokenResponse;
+    let listener = TcpListener::bind("127.0.0.1:8898")
+        .await
+        .map_err(|_| "Порт 8898 зайнятий")?;
+    let client = session_client();
+    let (url, state, verifier) = session_authorization(&client);
+    if !matches!(
+        tokio::task::spawn_blocking(move || open::that(url.as_str())).await,
+        Ok(Ok(()))
+    ) {
+        return Err("Не вдалося відкрити браузер.");
+    }
+    let code = timeout(
+        Duration::from_secs(180),
+        wait_for_code(listener, "/login", state.secret()),
+    )
+    .await
+    .map_err(|_| "Час входу минув.")??;
+    let token = client
+        .exchange_code(code)
+        .set_pkce_verifier(verifier)
+        .request_async(http)
+        .await
+        .map_err(|_| "Spotify відхилив запит librespot.")?;
+    Ok(token.access_token().secret().clone())
+}
+
 fn authorize(client: &OAuthClient) -> (Url, CsrfToken) {
     client
         .authorize_url(CsrfToken::new_random)
@@ -192,6 +248,16 @@ async fn wait_for_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_streaming_consent() {
+        let (url, state, _) = session_authorization(&session_client());
+        let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["scope"], "streaming");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["state"], state.secret().as_str());
+        assert_eq!(params["redirect_uri"], SESSION_CALLBACK);
+        assert!(!params.contains_key("client_secret"));
+    }
     use oauth2::{HttpRequest, HttpResponse, TokenResponse};
     use tokio::{io::AsyncReadExt, net::TcpStream};
     const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -235,6 +301,15 @@ mod tests {
             "https://accounts.spotify.com"
         );
         assert_eq!(q["response_type"], "code");
+        for scope in [
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-top-read",
+            "user-follow-read",
+            "user-follow-modify",
+        ] {
+            assert!(q["scope"].split_whitespace().any(|value| value == scope))
+        }
         assert_eq!(q["client_id"], ID);
         assert_eq!(q["redirect_uri"], LOCAL);
         assert_eq!(q["state"], *state.secret());

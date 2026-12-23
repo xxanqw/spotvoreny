@@ -5,15 +5,18 @@ use std::path::PathBuf;
 
 pub type Id = usize;
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Track {
     pub uri: String,
     pub image: String,
+    pub thumbnail: String,
     pub artist_id: String,
+    pub artists: Vec<(String, String)>,
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub album_uri: String,
     pub art: usize,
     pub seconds: u32,
     pub date: String,
@@ -40,28 +43,47 @@ pub struct Library {
 pub struct Preferences {
     pub liked: Vec<Id>,
     pub playlists: Vec<Playlist>,
+    #[serde(flatten)]
+    pub settings: Settings,
+}
+#[derive(Default, Serialize, Deserialize, Clone, Copy)]
+#[serde(default)]
+pub struct Settings {
+    pub instant_scroll: bool,
+    pub disable_lrclib: bool,
+    pub manual_lyrics: bool,
     pub dense: bool,
     pub folded: bool,
 }
-fn state_file() -> Option<PathBuf> {
+fn state_file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("spotvoreny/demo-v1.json"))
+    Some(base.join("spotvoreny").join(name))
+}
+fn save_state(name: &str, value: &impl Serialize) -> anyhow::Result<()> {
+    let path = state_file(name).ok_or_else(|| anyhow::anyhow!("missing state directory"))?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(temp, path)?;
+    Ok(())
+}
+impl Settings {
+    pub fn read() -> Option<Self> {
+        serde_json::from_slice(&fs::read(state_file("settings.json")?).ok()?).ok()
+    }
+    pub fn save(&self) -> anyhow::Result<()> {
+        save_state("settings.json", self)
+    }
 }
 impl Preferences {
     pub fn save(&self) -> anyhow::Result<()> {
-        let Some(file) = state_file() else {
-            return Ok(());
-        };
-        fs::create_dir_all(file.parent().unwrap())?;
-        let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temp, file)?;
-        Ok(())
+        save_state("demo-v1.json", self)
     }
     pub fn read(total: usize) -> Option<Self> {
-        let data: Self = serde_json::from_slice(&fs::read(state_file()?).ok()?).ok()?;
+        let data: Self =
+            serde_json::from_slice(&fs::read(state_file("demo-v1.json")?).ok()?).ok()?;
         (!data.playlists.is_empty()
             && data.liked.iter().all(|i| *i < total)
             && data
@@ -73,11 +95,15 @@ impl Preferences {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
+    Media(usize),
+    About(usize),
     List(usize),
     Recent,
     Liked,
     Home,
     Library,
+    Profile,
+    Settings,
     Search,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -137,6 +163,7 @@ pub fn count(n: usize) -> String {
 
 /// Track IDs index the current session catalog. The local queue simulator is demo-only.
 pub struct Player {
+    pub catalog: crate::catalog::Catalog,
     pub tracks: Vec<Track>,
     pub prefs: Preferences,
     pub recent: Vec<Id>,
@@ -156,8 +183,28 @@ pub struct Player {
     resume: bool,
 }
 impl Player {
+    pub fn playlist_saved(&self, n: usize) -> Option<bool> {
+        let e = self.catalog.entries.get(n)?;
+        if !matches!(e.item.kind, crate::Kind::Playlist | crate::Kind::Dj)
+            || !self.catalog.saved.loaded
+            || self.catalog.saved.busy
+            || self.prefs.playlists.iter().any(|p| p.uri == e.item.uri)
+        {
+            return None;
+        }
+        Some(self.catalog.saved.ids.contains(&n))
+    }
+    pub fn dj_uri(&self, page: Page) -> Option<&str> {
+        let uri = match page {
+            Page::Media(i) => &self.catalog.entries.get(i)?.item.uri,
+            Page::List(i) => &self.prefs.playlists.get(i)?.uri,
+            _ => return None,
+        };
+        crate::dj::is_dj(uri).then_some(uri)
+    }
     pub fn empty() -> Self {
         Self {
+            catalog: Default::default(),
             tracks: vec![Track {
                 title: "Нічого не грає".into(),
                 seconds: 1,
@@ -189,8 +236,10 @@ impl Player {
         } = serde_json::from_str(include_str!("../assets/library.json"))
             .expect("packaged demo catalog");
         let order = playlists[0].tracks.clone();
+        let catalog = crate::catalog::Catalog::demo(&tracks, &playlists);
         Self {
             tracks,
+            catalog,
             prefs: Preferences {
                 liked,
                 playlists,
@@ -228,7 +277,10 @@ impl Player {
         let ids = match page {
             Page::List(i) => self.prefs.playlists[i].tracks.clone(),
             Page::Liked => self.prefs.liked.clone(),
-            Page::Recent | Page::Home => self.recent.clone(),
+            Page::Recent => self.recent.clone(),
+            Page::Home => self.catalog.top[self.catalog.period].ids.clone(),
+            Page::Media(n) => self.catalog.entries[n].data.ids.clone(),
+            Page::Settings | Page::Profile | Page::About(_) => vec![],
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),
         };
         self.filter_ids(ids, query, sort, desc)
@@ -422,4 +474,13 @@ mod tests {
         assert_eq!(count(24), "24 треки");
         assert_eq!(count(111), "111 треків")
     }
+}
+
+#[test]
+fn older_preferences_keep_density_and_default_new_settings() {
+    let prefs: Preferences =
+        serde_json::from_str(r#"{"dense":true,"folded":false,"liked":[],"playlists":[]}"#).unwrap();
+    assert!(prefs.settings.dense && !prefs.settings.disable_lrclib);
+    let live = serde_json::to_value(prefs.settings).unwrap();
+    assert!(live.get("liked").is_none() && live.get("playlists").is_none());
 }

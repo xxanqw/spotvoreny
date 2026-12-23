@@ -38,14 +38,14 @@ pub struct TextInput {
 }
 
 impl TextInput {
-    pub fn secret(cx: &mut Context<Self>) -> Self {
+    pub fn masked(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
         Self {
             masked: true,
-            ..Self::new("Client Secret", cx)
+            ..Self::new(placeholder, cx)
         }
     }
     fn display_content(&self) -> SharedString {
-        // Client secrets contain ASCII only. Preserve byte offsets for GPUI selection.
+        // Secrets and keys contain ASCII only. Preserve byte offsets for GPUI selection.
         if self.masked {
             "*".repeat(self.content.len()).into()
         } else {
@@ -566,7 +566,9 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
+        if focus_handle.is_focused(window)
+            && let Some(selection) = prepaint.selection.take()
+        {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();

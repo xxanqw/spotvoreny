@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Spotvoreny
+GenericName=Music Player
+GenericName[uk]=Музичний програвач
+Exec=spotvoreny
+Icon=spotvoreny
+StartupWMClass=spotvoreny
+Terminal=false
+Categories=AudioVideo;Audio;Player;

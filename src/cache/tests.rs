@@ -1,0 +1,241 @@
+use super::*;
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+
+const ID: &str = "0123456789abcdefghijkL";
+const T: u64 = 10_000_000;
+fn open(dir: &tempfile::TempDir, user: &str) -> Cache {
+    Cache {
+        store: Store::at(Some(dir.path().into()), user),
+        ..Default::default()
+    }
+}
+fn song(i: usize) -> Value {
+    json!({"track":{"uri":format!("spotify:track:{i:022}"),"name":format!("Song {i}")}})
+}
+fn page(total: usize, offset: usize, added: usize) -> Value {
+    let end = total.min(offset + 50);
+    let rows = (offset..end)
+        .map(|i| song(if i < added { 10000 + i } else { i - added }))
+        .collect::<Vec<_>>();
+    json!({"items":rows,"total":total,"next":(end<total).then_some("next")})
+}
+fn load(
+    cache: &mut Cache,
+    time: u64,
+    c: Collection,
+    total: usize,
+    added: usize,
+) -> (usize, Vec<Track>) {
+    let (tx, rx) = flume::unbounded();
+    let mut calls = 0;
+    let mut tracks = vec![];
+    if cache.begin(&c, time, &tx, false) == Plan::Fetch {
+        let mut next = Some(0);
+        while let Some(offset) = next {
+            calls += 1;
+            next = cache
+                .page(&c, offset, &page(total, offset, added), time, &tx)
+                .unwrap();
+        }
+    }
+    let mut complete = false;
+    for msg in rx.try_iter() {
+        let Reply::Tracks(_, offset, rows, done) = msg else {
+            panic!()
+        };
+        if offset == 0 {
+            tracks.clear()
+        }
+        tracks.extend(rows);
+        complete = done;
+    }
+    assert!(complete);
+    (calls, tracks)
+}
+#[test]
+fn liked_restart_incremental_sync_and_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |age, added| {
+        load(
+            &mut open(&dir, "me"),
+            T + age,
+            Collection::Liked,
+            452 + added,
+            added,
+        )
+    };
+    assert_eq!(run(0, 0).0, 10);
+    let (calls, songs) = run(60, 0);
+    assert_eq!((calls, songs.len()), (0, 452));
+    assert_eq!(run(LIBRARY_TTL, 0).0, 1);
+    let (calls, songs) = run(2 * LIBRARY_TTL, 2);
+    assert_eq!((calls, songs.len()), (1, 454));
+    assert_eq!(songs[1].title, "Song 10001");
+    assert_eq!(songs[2].title, "Song 0");
+    assert_eq!(songs[453].title, "Song 451");
+    assert_eq!(run(FULL_SYNC, 2).0, 10);
+    assert_eq!(run(FULL_SYNC + LIBRARY_TTL, 0).0, 10);
+}
+
+#[test]
+fn interrupted_and_inconsistent_loads_never_replace_a_complete_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir, "me");
+    let (tx, _rx) = flume::unbounded();
+    let c = Collection::Liked;
+    assert_eq!(db.begin(&c, T, &tx, false), Plan::Fetch);
+    db.page(&c, 0, &page(100, 0, 0), T, &tx).unwrap();
+    assert_eq!(db.begin(&c, T, &tx, false), Plan::Ready);
+    assert!(db.store.read::<Saved>("liked").is_none());
+    db.cancel(&c);
+    assert_eq!(load(&mut db, T, c.clone(), 100, 0).0, 2);
+    assert_eq!(db.begin(&c, T + LIBRARY_TTL, &tx, false), Plan::Fetch);
+    let mut changed = page(100, 0, 0);
+    changed["items"][3] = song(900);
+    assert_eq!(
+        db.page(&c, 0, &changed, T + LIBRARY_TTL, &tx).unwrap(),
+        Some(50)
+    );
+    assert!(
+        db.page(&c, 50, &page(99, 50, 0), T + LIBRARY_TTL, &tx)
+            .is_err()
+    );
+    let saved = db.store.read::<Saved>("liked").unwrap();
+    assert_eq!(saved.tracks.len(), 100);
+    assert_eq!(saved.tracks[3].title, "Song 3");
+}
+#[test]
+fn playlists_reuse_snapshots_across_restarts_and_refresh_on_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = flume::unbounded();
+    let list = Collection::List(ID.into());
+    let library = |time, revision| {
+        let mut db = open(&dir, "me");
+        assert_eq!(
+            db.begin(&Collection::Library, time, &tx, false),
+            Plan::Fetch
+        );
+        db.page(
+            &Collection::Library,
+            0,
+            &json!({"items":[{"id":ID,"name":"Music","snapshot_id":revision}]}),
+            time,
+            &tx,
+        )
+        .unwrap();
+        db
+    };
+    let mut db = library(T, "a");
+    assert_eq!(load(&mut db, T, list.clone(), 75, 0).0, 2);
+    let mut db = open(&dir, "me");
+    assert_eq!(
+        db.begin(&Collection::Library, T + 1, &tx, false),
+        Plan::Ready
+    );
+    assert_eq!(load(&mut db, T + 1, list.clone(), 75, 0).0, 0);
+    let mut db = library(T + 86400, "a");
+    assert_eq!(load(&mut db, T + 86400, list.clone(), 75, 0).0, 0);
+    assert_eq!(
+        db.begin(&list, T + 86400 + LIBRARY_TTL, &tx, false),
+        Plan::CheckRevision
+    );
+    assert!(db.check_revision(&list, "a", T + 86400 + LIBRARY_TTL));
+    let mut db = library(T + 2 * 86400, "b");
+    assert_eq!(load(&mut db, T + 2 * 86400, list.clone(), 74, 0).0, 2);
+    db.change_list(Some(ID));
+    assert_eq!(db.begin(&list, T + 2 * 86400, &tx, false), Plan::Fetch);
+}
+#[test]
+fn cache_is_private_scoped_and_recovers_from_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir, "../me");
+    db.store.save_home("pins", &Batch::default());
+    assert!(db.store.home("pins", 60).is_some());
+    let other = open(&dir, "other");
+    assert!(other.store.home("pins", 60).is_none());
+    let path = db.store.0.as_ref().unwrap();
+    assert!(path.starts_with(dir.path()));
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(path.join("pins"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    fs::write(path.join("pins"), b"{").unwrap();
+    assert!(db.store.home("pins", 60).is_none());
+    other.store.save_home("pins", &Batch::default());
+    db.store.clear();
+    assert!(!path.exists());
+    assert!(other.store.home("pins", 60).is_some());
+}
+
+#[test]
+fn confirmed_likes_patch_the_saved_list_without_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir, "me");
+    let c = Collection::Liked;
+    load(&mut db, T, c.clone(), 110, 0);
+    db.like(track(&song(99)).unwrap(), false);
+    db.like(track(&song(800)).unwrap(), true);
+    let (calls, songs) = load(&mut open(&dir, "me"), T + 1, c, 110, 0);
+    assert_eq!((calls, songs.len()), (0, 110));
+    assert_eq!(songs[0].title, "Song 800");
+    assert!(!songs.iter().any(|t| t.title == "Song 99"));
+}
+
+#[test]
+fn manual_reload_keeps_the_old_list_until_all_pages_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir, "me");
+    let c = Collection::Liked;
+    load(&mut db, T, c.clone(), 100, 0);
+    let (tx, rx) = flume::unbounded();
+    assert_eq!(db.begin(&c, T + 1, &tx, true), Plan::Fetch);
+    db.page(&c, 0, &page(100, 0, 0), T + 1, &tx).unwrap();
+    assert!(rx.is_empty());
+    let mut tail = page(100, 50, 0);
+    tail["items"][40] = song(500);
+    db.page(&c, 50, &tail, T + 1, &tx).unwrap();
+    let Reply::Tracks(_, 0, items, true) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[90].title, "Song 500");
+}
+
+#[test]
+fn saved_mix_is_persisted_without_changing_other_pins_or_cache_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir, "me");
+    let mix = crate::Item {
+        uri: format!("spotify:playlist:{ID}"),
+        kind: crate::Kind::Playlist,
+        name: "Mix".into(),
+        image: String::new(),
+        subtitle: "Spotify".into(),
+        art: 0,
+    };
+    let batch = Batch {
+        pinned: vec![crate::catalog::LIKED_URI.into(), mix.uri.clone()],
+        items: vec![mix.clone()],
+        ..Default::default()
+    };
+    db.store.write("library-v3", &(T, batch)).unwrap();
+    db.store.saved_playlist(&mix, false);
+    let (at, b): (u64, Batch) = db.store.read("library-v3").unwrap();
+    assert_eq!(at, T);
+    assert_eq!(b.pinned, [crate::catalog::LIKED_URI]);
+    assert!(b.items.is_empty());
+    db.store.saved_playlist(&mix, true);
+    db.store.saved_playlist(&mix, true);
+    let (_, b): (u64, Batch) = open(&dir, "me").store.read("library-v3").unwrap();
+    assert_eq!(b.items.len(), 1);
+    assert_eq!(b.items[0].uri, mix.uri);
+}

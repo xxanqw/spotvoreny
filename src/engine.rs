@@ -138,12 +138,12 @@ pub async fn update(dir: &Path) -> Result<Option<String>> {
     }
     Ok(Some(v))
 }
+pub fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 4096 && !key.contains(char::is_whitespace)
+}
 async fn setup(dir: &Path, key: &str) -> Result<()> {
     let key = key.trim();
-    ensure!(
-        !key.is_empty() && key.len() <= 4096 && !key.contains(char::is_whitespace),
-        "invalid key"
-    );
+    ensure!(valid_key(key), "invalid key");
     let mut child = Command::new(dir.join("soloist"))
         .arg("setup-api-key")
         .arg("--data-dir")
@@ -205,6 +205,9 @@ pub async fn run(rx: flume::Receiver<Control>, events: flume::Sender<Event>) {
     let note = |s: &str| {
         let _ = events.send(Event::Notice(s.to_owned()));
     };
+    let key_result = |result| {
+        let _ = events.send(Event::KeyResult(result));
+    };
     loop {
         if restart && !playing {
             restart = false;
@@ -228,7 +231,7 @@ pub async fn run(rx: flume::Receiver<Control>, events: flume::Sender<Event>) {
                 Ok(Control::Playing(value))=>playing=value,
                 Ok(Control::Update)=>{user_check=true;check=true;}
                 Ok(Control::Key(key))=>{
-                    if key.trim().is_empty()||key.trim().contains(char::is_whitespace)||key.trim().len()>4096{note("Перевір ключ у буфері обміну");continue}
+                    if !valid_key(key.trim()) {key_result(Err("Перевір API-ключ Soloist"));continue}
                     pending_key=Some(key);user_check=true;check=true;
                 }
                 Ok(Control::Restart)=>{playing=false;restart=true;}
@@ -264,10 +267,10 @@ pub async fn run(rx: flume::Receiver<Control>, events: flume::Sender<Event>) {
                 }
                 user_check=false;
                 if let Some(key)=pending_key.take(){
-                    if !dir.join("soloist").exists(){note("Soloist не завантажено");continue}
+                    if !dir.join("soloist").exists(){key_result(Err("Не вдалося завантажити Soloist. Перевір з’єднання."));continue}
                     if let Some(mut c)=child.take(){let _=c.kill().await;}
                     playing=false;
-                    if setup(&dir,&key).await.is_err(){note("Soloist не прийняв ключ")}else{note("Ключ збережено. Обери Spotvoreny в Spotify Connect.")}
+                    key_result(setup(&dir,&key).await.map_err(|_| "Soloist не прийняв ключ. Перевір його та спробуй ще раз."));
                     restart=marker.exists();
                 }
             }

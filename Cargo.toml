@@ -6,14 +6,18 @@ publish = false
 
 [dependencies]
 gpui = "=0.2.2"
+image = { version = "0.25", default-features = false }
 anyhow = "1"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-segmentation = "1"
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
+html-escape = "0.2"
 
 librespot-core = { version = "=0.8.0", default-features = false, features = ["rustls-tls-native-roots"] }
 librespot-metadata = { version = "=0.8.0", default-features = false }
+librespot-protocol = { version = "=0.8.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros","sync","time","net","io-util","process"] }
 flume = "0.11"
 tar = "0.4"
@@ -31,3 +35,33 @@ debug = 0
 
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }
+
+# Keep layout, painting and cover decoding fast during cargo run.
+[profile.dev.package.gpui]
+opt-level = 2
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+# The binary builds the visible rows and instantiates GPUI's generic layout code.
+[profile.dev.package.spotvoreny]
+opt-level = 1
+
+# A scrolling list feeds new strings to the Linux text shaper every frame.
+[profile.dev.package.cosmic-text]
+opt-level = 2
+
+[profile.dev.package.rustybuzz]
+opt-level = 2
+
+[profile.dev.package.ttf-parser]
+opt-level = 2
+
+[profile.dev.package.fontdb]
+opt-level = 2
