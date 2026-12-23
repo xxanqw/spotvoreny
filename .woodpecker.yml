@@ -1,0 +1,28 @@
+when:
+  - event: tag
+    ref: refs/tags/v*
+
+steps:
+  - name: build
+    image: archlinux:base-devel
+    commands:
+      - pacman -Syu --noconfirm --needed rust git cmake fontconfig libxcb libxkbcommon-x11 wayland vulkan-icd-loader librsvg
+      - bash packaging/release.sh build
+
+  - name: github-release
+    image: archlinux:base-devel
+    environment:
+      GH_TOKEN:
+        from_secret: github_release_token
+    commands:
+      - pacman -Syu --noconfirm --needed github-cli
+      - bash packaging/release.sh github
+
+  - name: aur
+    image: archlinux:base-devel
+    environment:
+      AUR_SSH_KEY:
+        from_secret: aur_ssh_key
+    commands:
+      - pacman -Syu --noconfirm --needed git openssh
+      - bash packaging/release.sh aur

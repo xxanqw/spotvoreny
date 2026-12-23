@@ -116,3 +116,22 @@ Demo mode opens a local Night Drive catalog and uses simulated playback without 
 GPUI tests exercise layout, transport commands, stale metadata and virtualization of 100,000 rows. The WebSocket and callback tests use local test servers. OAuth tests check the authorization URL, code exchange and token refresh with mock credentials. The opt-in scrolling benchmark measures GPUI update time without screen presentation. The opt-in lyrics test looks up a public track on LRCLIB. The opt-in archive test downloads the official Linux build to a temporary directory and runs its version check. These tests do not require a Spotify account or play audio.
 
 The text input adapts the GPUI Apache-2.0 example. See [LICENSE-input](LICENSE-input). Inter subsets are distributed under the [SIL Open Font License](assets/OFL.txt). Spotify names and marks belong to their respective owners.
+
+## Arch Linux releases
+
+Install the prebuilt x86_64 package with `paru -S spotvoreny-bin` or download the
+`.pkg.tar.zst` file from [GitHub Releases](https://github.com/xxanqw/spotvoreny/releases)
+and run `sudo pacman -U ./spotvoreny-bin-<version>-1-x86_64.pkg.tar.zst` with its exact filename.
+Launch `spotvoreny` from the menu or terminal. The package includes the client, desktop entry,
+icons and third-party license notices. Soloist is downloaded separately on first use.
+
+For maintainers, update the version in Cargo.toml and Cargo.lock, commit to main, then
+push the matching stable `vMAJOR.MINOR.PATCH` tag. Woodpecker builds the locked release on
+Arch Linux, creates a GitHub Release with the binary archive, Arch package and SHA256SUMS,
+then publishes the PKGBUILD and .SRCINFO for `spotvoreny-bin` to AUR. A retry reuses
+the published archive. Older versions cannot overwrite a newer AUR package.
+
+The repository secrets `github_release_token` (GitHub Contents read/write) and
+`aur_ssh_key` (an SSH key registered with AUR) are restricted to tag events.
+Only push release tags from reviewed commits. Validate the workflow with
+`woodpecker-cli lint --strict .woodpecker.yml`.
