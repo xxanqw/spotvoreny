@@ -129,16 +129,12 @@ impl Store {
             return None;
         }
         Some(match target {
+            Target::Home(lang) => (format!("home-feed-{}", lang.locale()), 30 * MINUTE),
             Target::Library => (SAVED_LIBRARY.into(), LIBRARY_TTL),
             Target::SavedAlbums => ("saved-albums".into(), LIBRARY_TTL),
             Target::FollowedArtists => (FOLLOWED_ARTISTS.into(), LIBRARY_TTL),
             Target::Profile => ("public-profile".into(), LIBRARY_TTL),
-            Target::Top(n) => (format!("top-{n}"), 6 * 3600),
-            Target::Shelf(n) => (
-                format!("shelf-{n}"),
-                if n == 5 { 6 * 3600 } else { 30 * MINUTE },
-            ),
-            Target::Detail(_) | Target::Releases(..) => return None,
+            Target::Detail(_) | Target::Releases(..) | Target::Section(..) => return None,
         })
     }
     pub fn card(&self, uri: &str) -> Option<Card> {

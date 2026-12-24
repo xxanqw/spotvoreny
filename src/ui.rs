@@ -3,7 +3,9 @@ mod discover;
 mod emoji;
 mod footer_text;
 pub(crate) use footer_text::FooterText;
+mod home;
 mod intro;
+pub(crate) use home::HomeFilter;
 mod lyric;
 mod now_playing;
 pub(crate) use lyric::LyricMotion;
@@ -14,6 +16,7 @@ mod settings;
 mod setup;
 pub(crate) use settings::SettingsTab;
 mod skeleton;
+mod strip;
 mod visual;
 use super::*;
 use Command as Cmd;
@@ -209,9 +212,12 @@ fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 fn cover(n: usize, size: f32) -> Img {
-    img(ImageSource::Resource(Resource::Embedded(
-        format!("c{n}.webp").into(),
-    )))
+    let resource = Resource::Embedded(format!("c{n}.webp").into());
+    img(if size <= 96. {
+        thumbnail(resource, size)
+    } else {
+        ImageSource::Resource(resource)
+    })
     .size(px(size))
     .object_fit(ObjectFit::Cover)
     .rounded(px(4.))
@@ -260,11 +266,11 @@ impl Render for Tip {
 }
 fn dj_jump(l: &live::Live, cx: &Cx) -> Stateful<Div> {
     let hint = if l.dj_speaking() {
-        "DJ говорить"
+        tr::dj_talking()
     } else if l.dj_jumping {
-        "Змінюємо тему…"
+        tr::changing_theme()
     } else {
-        "Змінити тему DJ"
+        tr::dj_theme()
     };
     let el = if l.dj_speaking() || l.dj_jumping {
         row().id("dj-jump").opacity(0.42)
@@ -325,15 +331,15 @@ fn heart(id: Id, liked: bool, cx: &Cx) -> Stateful<Div> {
 fn share_button(id: &'static str, link: Link, color: u32, cx: &Cx) -> Stateful<Div> {
     button(id, "share", 21., color, Cmd::CopyLink(link), cx)
         .debug_selector(move || id.into())
-        .tooltip(|_, cx| cx.new(|_| Tip("Скопіювати посилання")).into())
+        .tooltip(|_, cx| cx.new(|_| Tip(tr::copy_link())).into())
 }
 fn playlist_button(n: usize, saved: bool, saving: bool, cx: &Cx) -> Stateful<Div> {
     let (name, text, color) = if saving {
-        ("more", "Збереження…", SUB)
+        ("more", tr::saving(), SUB)
     } else if saved {
-        ("saved", "Вилучити з медіатеки", GREEN)
+        ("saved", tr::remove_library(), GREEN)
     } else {
-        ("save", "Додати до медіатеки", INK)
+        ("save", tr::add_library(), INK)
     };
     button("save-playlist", name, 30., color, Cmd::SaveItem(n), cx)
         .rounded_full()
@@ -537,8 +543,20 @@ fn original_art(image: &str) -> ImageSource {
         window.use_asset::<assets::OriginalArt>(&resource, cx)
     })
 }
-fn square_art(image: &str) -> ImageSource {
+fn thumb_edge(size: f32, window: &Window) -> u32 {
+    (size * window.scale_factor()).round().clamp(1., 384.) as u32
+}
+fn thumbnail(resource: Resource, size: f32) -> ImageSource {
+    ImageSource::from(move |window: &mut Window, cx: &mut App| {
+        let key = (resource.clone(), thumb_edge(size, window));
+        window.use_asset::<assets::Thumbnail>(&key, cx)
+    })
+}
+fn square_art(image: &str, size: f32) -> ImageSource {
     let resource = art_resource(image);
+    if size <= 96. {
+        return thumbnail(resource, size);
+    }
     ImageSource::from(move |window: &mut Window, cx: &mut App| {
         window.use_asset::<assets::SquareArt>(&resource, cx)
     })
@@ -563,7 +581,7 @@ fn avatar(name: &str, image: &str, d: f32) -> Div {
         ))
         .when(!image.is_empty(), |s| {
             s.child(
-                img(square_art(image))
+                img(square_art(image, d))
                     .id("avatar-image")
                     .with_loading(move || skeleton::block(d / 2.).size_full().into_any_element())
                     .absolute()
@@ -585,7 +603,7 @@ fn art_shape(image: &str, art: usize, d: f32, remote: bool, circle: bool) -> Div
         .bg(rgb(0x282828))
         .when(!image.is_empty(), |el| {
             el.child(
-                img(square_art(image))
+                img(square_art(image, d))
                     .id("art-image")
                     .with_loading(move || {
                         skeleton::block(if circle { d / 2. } else { 5. })
@@ -623,12 +641,12 @@ fn track_art(t: &Track, size: f32) -> Div {
         track_image(t, size),
         t.art,
         size,
-        !t.uri.is_empty() || t.title == "Нічого не грає",
+        !t.uri.is_empty() || t.title == tr::idle(),
     )
 }
 fn library_art(p: &Player, page: Page, size: f32, remote: bool) -> (&str, Div) {
     match page {
-        Page::Liked => ("Вподобані треки", liked_cover(size)),
+        Page::Liked => (tr::liked_songs(), liked_cover(size)),
         Page::List(i) => {
             let pl = &p.prefs.playlists[i];
             (&pl.title, artwork(&pl.image, pl.art, size, remote))
@@ -642,19 +660,19 @@ fn library_art(p: &Player, page: Page, size: f32, remote: bool) -> (&str, Div) {
 }
 fn library_description(p: &Player, page: Page) -> String {
     match page {
-        Page::Liked => format!("Плейліст • {}", count(p.prefs.liked.len())),
+        Page::Liked => tr::playlist_info(count(p.prefs.liked.len())),
         Page::List(n) => {
             let pl = &p.prefs.playlists[n];
             if pl.owner.is_empty() {
-                format!("Плейліст • {}", count(pl.tracks.len()))
+                tr::playlist_info(count(pl.tracks.len()))
             } else {
-                format!("Плейліст • {}", pl.owner)
+                tr::playlist_info(&pl.owner)
             }
         }
         Page::Media(n) => {
             let e = &p.catalog.entries[n];
             if let Some(owner) = p.catalog.owners.get(&n) {
-                format!("Плейліст • {owner}")
+                tr::playlist_owner(owner)
             } else if let Some(release) = e.details.release.as_deref() {
                 let artists = release
                     .artists
@@ -694,7 +712,7 @@ fn library_filters(active: LibraryFilter, window: &Window, cx: &Cx) -> (Div, [f3
         chip(Albums),
         chip(Singles),
         chip(Artists),
-        ("Нещодавні", Cmd::Go(Page::Recent), false),
+        (tr::recent(), Cmd::Go(Page::Recent), false),
     ];
     for (i, (title, cmd, selected)) in chips.into_iter().enumerate() {
         let width = text_width(title, 13., window).ceil() + 14.;
@@ -838,10 +856,10 @@ fn panel(width: f32) -> Div {
 
 // GPUI clips children to a rectangle, even on a rounded div. Paint only the
 // four outside corners after the scrolling content, video and fixed overlays.
-fn panel_corners() -> impl IntoElement {
+fn corners_on(background: u32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        |bounds, _, window, _| {
+        move |bounds, _, window, _| {
             let r = px(PANEL_RADIUS);
             let centers = bounds.inset(r);
             use Corner::*;
@@ -855,7 +873,7 @@ fn panel_corners() -> impl IntoElement {
                         r * 2.,
                         transparent_black(),
                         r,
-                        rgb(SIDE),
+                        rgb(background),
                         BorderStyle::Solid,
                     ));
                 });
@@ -985,6 +1003,7 @@ enum Slot {
     Shortcut(usize),
     Shelf(usize, usize),
     Tile(usize),
+    Feature(usize),
 }
 
 struct Reveal {
@@ -1086,6 +1105,7 @@ fn card_play(
     .opacity(amount)
     .debug_selector(move || match slot {
         Slot::Shelf(r, i) => format!("play-shelf-{r}-{i}"),
+        Slot::Feature(i) => format!("play-feature-{i}"),
         Slot::Tile(i) => format!("play-tile-{i}"),
         Slot::Shortcut(i) => format!("play-quick-{i}"),
     })
@@ -1106,7 +1126,7 @@ impl Spot {
             .live
             .as_ref()
             .map(|l| l.profile.as_str())
-            .unwrap_or("Демо");
+            .unwrap_or(tr::demo());
         let search = row()
             .id("search")
             .debug_selector(|| "search".into())
@@ -1149,10 +1169,7 @@ impl Spot {
                     .child(
                         clickable("brand", Cmd::Go(Page::Home), cx)
                             .mr(px(10.))
-                            .child(
-                                icon("Spotvoreny-Mark-White.svg", intro::ICON, INK)
-                                    .when(self.intro.is_some(), |i| i.invisible()),
-                            ),
+                            .child(icon("Spotvoreny-Mark-White.svg", intro::ICON, INK)),
                     )
                     .child(button(
                         "back",
@@ -1234,8 +1251,23 @@ impl Spot {
                 })
             || self.library_filter == LibraryFilter::All && self.library_pending()
     }
+    fn panel_widths(&self, width: f32) -> (f32, f32, f32) {
+        let right = self.queue || self.now_track.is_some() && !self.large;
+        let panel = if right {
+            (width * 0.222).clamp(238., 405.)
+        } else {
+            0.
+        };
+        let available = width - 24. - panel - if right { 8. } else { 0. };
+        let side = if self.player.prefs.settings.folded || available < 660. {
+            72.
+        } else {
+            (width * 0.225).clamp(224., 384.).min(available - 440.)
+        };
+        (side, available - side, panel)
+    }
     fn sidebar(&mut self, width: f32, height: f32, window: &Window, cx: &Cx) -> Div {
-        let folded = self.player.prefs.settings.folded;
+        let folded = width <= 72.;
         let order = &self.filtered_library;
         let filter_height = if folded { 0. } else { 44. };
         let h = height - 60. - filter_height;
@@ -1261,7 +1293,7 @@ impl Spot {
         }
         if order.is_empty() && !pending && !folded {
             content = content.child(at(18., 36.).px(px(16.)).child(label(
-                "У цій категорії поки порожньо",
+                tr::category_empty(),
                 13.,
                 SUB,
             )));
@@ -1327,13 +1359,18 @@ impl Spot {
                     .h(px(60.))
                     .px(px(if folded { 20. } else { 14. }))
                     .gap(px(6.))
-                    .child(button("fold", "panel", 20., SUB, Cmd::Fold, cx))
+                    .child(if folded && !self.player.prefs.settings.folded {
+                        button("library", "panel", 20., SUB, Cmd::Go(Page::Library), cx)
+                            .debug_selector(|| "library".into())
+                    } else {
+                        button("fold", "panel", 20., SUB, Cmd::Fold, cx)
+                    })
                     .when(!folded, |s| {
                         s.child(
                             clickable("library", Cmd::Go(Page::Library), cx)
                                 .debug_selector(|| "library".into())
                                 .flex_1()
-                                .child(bold("Медіатека", 16., INK)),
+                                .child(bold(tr::library(), 16., INK)),
                         )
                         .child(
                             button("create", "plus", 19., INK, Cmd::Open(Popup::Edit(None)), cx)
@@ -1417,9 +1454,9 @@ impl Spot {
             .live
             .as_ref()
             .map(|l| l.profile.as_str())
-            .unwrap_or("Демо");
+            .unwrap_or(tr::demo());
         let (cover, owner, kind) = match self.page {
-            Page::Liked => (liked_cover(d), profile, "Плейліст"),
+            Page::Liked => (liked_cover(d), profile, tr::playlist()),
             Page::List(i) => {
                 let pl = &self.player.prefs.playlists[i];
                 (
@@ -1429,7 +1466,7 @@ impl Spot {
                     } else {
                         &pl.owner
                     },
-                    "Плейліст",
+                    tr::playlist(),
                 )
             }
             _ => (
@@ -1439,13 +1476,13 @@ impl Spot {
                     .justify_center()
                     .child(icon("history", d * 0.4, INK)),
                 profile,
-                "Медіатека",
+                tr::library(),
             ),
         };
         let duration = if self.total >= 3600 {
-            format!("{} год {} хв", self.total / 3600, self.total / 60 % 60)
+            tr::hours_minutes(self.total / 3600, self.total / 60 % 60)
         } else {
-            format!("{} хв", self.total / 60)
+            tr::minutes(self.total / 60)
         };
         let text_width = width - d - 44. - 23.;
         let description = self.description_link(text_width, window, cx);
@@ -1577,10 +1614,10 @@ impl Spot {
         let size = (width * 0.21).clamp(88., 168.);
         let mut stats = Vec::new();
         if let Some(n) = info.and_then(|p| p.followers) {
-            stats.push(format!("Підписники {n}"));
+            stats.push(tr::follower_count(n));
         }
         if let Some(n) = info.and_then(|p| p.following) {
-            stats.push(format!("Підписки {n}"));
+            stats.push(tr::following_count(n));
         }
         row()
             .relative()
@@ -1595,7 +1632,7 @@ impl Spot {
                     .flex_1()
                     .min_w_0()
                     .gap(px(4.))
-                    .child(bold("Профіль", 13., INK))
+                    .child(bold(tr::profile(), 13., INK))
                     .child(page_heading(
                         name,
                         width - 2. * PAD - size - 22.,
@@ -1615,7 +1652,7 @@ impl Spot {
                                 .gap(px(10.))
                                 .child(pill(
                                     "open-profile",
-                                    "Відкрити в Spotify",
+                                    tr::open_in_spotify(),
                                     true,
                                     Cmd::OpenProfile,
                                     cx,
@@ -1635,7 +1672,7 @@ impl Spot {
         let data = &self.player.catalog.profile;
         let mut heading = self.library_filter.label().to_string();
         let order = if profile {
-            heading = "Публічні плейлісти".into();
+            heading = tr::public_playlists().into();
             if let Some(info) = &self.player.catalog.profile_info {
                 heading.push_str(&format!(" · {}", info.total));
             }
@@ -1649,7 +1686,8 @@ impl Spot {
             0.
         };
         let hero = profile.then(|| self.profile_header(width, header, window, cx));
-        let show_filters = !profile && self.player.prefs.settings.folded;
+        let show_filters =
+            !profile && self.panel_widths(f32::from(window.viewport_size().width)).0 <= 72.;
         let top = header + if show_filters { 120. } else { 76. };
         let cols = (((width - 32.) / 177.) as usize).max(2);
         let stride = (width - 32.) / cols as f32;
@@ -1671,15 +1709,17 @@ impl Spot {
                 .child(bold(heading, 26., INK)),
         );
         if show_filters {
-            v = v.child(
-                at(68. - m.y, 42.)
-                    .px(px(26.))
-                    .child(library_filters(self.library_filter, window, cx).0),
-            );
+            v = v.child(at(68. - m.y, 42.).px(px(26.)).child(filter_strip(
+                self.library_filter,
+                &mut self.filter_motion,
+                width - 52.,
+                window,
+                cx,
+            )));
         }
         if !profile && order.is_empty() && !pending {
             v = v.child(at(top - m.y, 48.).px(px(26.)).child(label(
-                "У цій категорії поки порожньо",
+                tr::category_empty(),
                 15.,
                 SUB,
             )));
@@ -1704,13 +1744,10 @@ impl Spot {
                         row()
                             .px(px(PAD))
                             .gap(px(12.))
-                            .child(
-                                label("Підключи librespot для перегляду плейлістів", 14., SUB)
-                                    .min_w_0(),
-                            )
+                            .child(label(tr::playlists_require_session(), 14., SUB).min_w_0())
                             .child(pill(
                                 "profile-settings",
-                                "Налаштування",
+                                tr::settings(),
                                 false,
                                 Cmd::Go(Page::Settings),
                                 cx,
@@ -1721,7 +1758,7 @@ impl Spot {
                 v = v.child(discover::more(data, Target::Profile, end - m.y, cx));
             } else if order.is_empty() && !pending {
                 v = v.child(at(top - m.y, 68.).px(px(PAD)).child(label(
-                    "Ще немає публічних плейлістів",
+                    tr::no_public_playlists(),
                     15.,
                     SUB,
                 )));
@@ -1735,7 +1772,7 @@ impl Spot {
                 };
                 let (title, cover) = library_art(&self.player, page, size, self.live.is_some());
                 let description = if profile {
-                    "Плейліст".into()
+                    tr::playlist().into()
                 } else {
                     library_description(&self.player, page)
                 };
@@ -1871,7 +1908,6 @@ impl Spot {
         }
         let p = &self.player;
         let loading = match self.page {
-            Page::Home => p.catalog.top[p.catalog.period].busy,
             Page::Media(n) => p.catalog.entries[n].data.busy,
             page => self.live.as_ref().is_some_and(|l| match page {
                 Page::Liked => l.loading_liked,
@@ -1917,7 +1953,7 @@ impl Spot {
         let heading = |sort: Sort| {
             let duration = sort == Sort::Duration;
             let name = if episodes && sort == Sort::Album {
-                "Дата виходу"
+                tr::release_date()
             } else {
                 sort.name()
             };
@@ -1991,7 +2027,7 @@ impl Spot {
                 );
             }
         } else if self.rows.is_empty() {
-            let status = "Треків не знайдено";
+            let status = tr::tracks_not_found();
             table = table.child(at(start + 72., 34.).child(label(status, 15., SUB).text_center()))
         }
         // The sticky column header occludes the first 45 pixels once pinned.
@@ -2001,7 +2037,8 @@ impl Spot {
         for i in scroll::adjacent(rows.clone(), self.rows.len()) {
             let url = track_image(&p.tracks[self.rows[i]], cover_size);
             if !url.is_empty() {
-                window.use_asset::<assets::SquareArt>(&art_resource(url), cx);
+                let key = (art_resource(url), thumb_edge(cover_size, window));
+                window.use_asset::<assets::Thumbnail>(&key, cx);
             }
         }
         for index in rows {
@@ -2197,7 +2234,7 @@ impl Spot {
                         .flex_none()
                         .rounded_full()
                         .justify_center()
-                        .tooltip(|_, cx| cx.new(|_| Tip("Буферизація · натисни для паузи")).into())
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr::pause_buffering())).into())
                         .child(
                             skeleton::block(17.)
                                 .size(px(34.))
@@ -2278,13 +2315,13 @@ impl Spot {
                     "devices",
                 )
             } else {
-                ("Пристрої", SUB, "devices")
+                (tr::devices(), SUB, "devices")
             }
         } else {
             match p.device {
                 Device::Soloist => ("Soloist", GREEN, "devices"),
                 Device::Phone => ("iPhone", GREEN, "phone"),
-                Device::Offline => ("Офлайн", 0xffad73, "devices"),
+                Device::Offline => (tr::offline(), 0xffad73, "devices"),
             }
         };
         let right = row()
@@ -2293,37 +2330,33 @@ impl Spot {
             .justify_end()
             .gap(px(if wide { 6. } else { 1. }))
             .when_some(self.live.as_ref(), |s, l| {
-                s.when(width >= 1000., |s| {
-                    s.child(button(
-                        "info",
-                        "mini",
-                        18.,
-                        if l.panel == Some(live::Panel::Artist) {
-                            GREEN
-                        } else {
-                            SUB
-                        },
-                        Cmd::Artist,
-                        cx,
-                    ))
-                })
+                s.when(
+                    width >= 1000. && !p.prefs.settings.disable_now_playing,
+                    |s| {
+                        s.child(
+                            button(
+                                "info",
+                                "mini",
+                                18.,
+                                if self.now_track.is_some() { GREEN } else { SUB },
+                                Cmd::Artist,
+                                cx,
+                            )
+                            .tooltip(|_, cx| cx.new(|_| Tip(tr::now_playing())).into()),
+                        )
+                    },
+                )
                 .child(
                     button(
                         "lyrics",
                         "lyrics",
                         18.,
-                        if l.panel == Some(live::Panel::Lyrics) {
-                            GREEN
-                        } else {
-                            SUB
-                        },
+                        if l.full_lyrics { GREEN } else { SUB },
                         Cmd::Lyrics,
                         cx,
                     )
                     .relative()
-                    .when(l.panel == Some(live::Panel::Lyrics), |s| {
-                        s.child(active_dot())
-                    })
+                    .when(l.full_lyrics, |s| s.child(active_dot()))
                     .debug_selector(|| "lyrics".into()),
                 )
             })
@@ -2406,12 +2439,16 @@ impl Spot {
                             .max_w(px(width * 0.24 - 42.))
                             .min_w_0()
                             .gap(px(12.))
-                            .child(
-                                clickable("now-cover", Cmd::Artist, cx)
-                                    .debug_selector(|| "now-cover".into())
-                                    .flex_none()
-                                    .child(track_art(t, if wide { 56. } else { 46. })),
-                            )
+                            .child(div().flex_none().child(
+                                if p.prefs.settings.disable_now_playing {
+                                    track_art(t, if wide { 56. } else { 46. }).into_any_element()
+                                } else {
+                                    clickable("now-cover", Cmd::Artist, cx)
+                                        .debug_selector(|| "now-cover".into())
+                                        .child(track_art(t, if wide { 56. } else { 46. }))
+                                        .into_any_element()
+                                },
+                            ))
                             .child(self.footer_text.clone()),
                     )
                     .when(!t.uri.starts_with("spotify:episode:"), |s| {
@@ -2493,10 +2530,10 @@ impl Spot {
                     .w_full()
                     .px(px(16.))
                     .justify_between()
-                    .child(bold("Черга", 18., INK))
+                    .child(bold(tr::queue(), 18., INK))
                     .child(button("dismiss", "close", 19., SUB, Cmd::Queue, cx)),
             )
-            .child(bold("Зараз грає", 15., INK).pl(px(16.)).h(px(26.)))
+            .child(bold(tr::now_playing(), 15., INK).pl(px(16.)).h(px(26.)))
             .child(
                 row()
                     .h(px(60.))
@@ -2504,7 +2541,7 @@ impl Spot {
                     .child(song(p.track(), 44., true, false, None)),
             )
             .child(
-                bold("Далі в черзі", 15., INK)
+                bold(tr::next_up(), 15., INK)
                     .pl(px(16.))
                     .pt(px(9.))
                     .h(px(40.)),
@@ -2516,10 +2553,11 @@ impl Spot {
         let Some(l) = self
             .live
             .as_ref()
-            .filter(|l| l.panel == Some(live::Panel::Lyrics))
+            .filter(|l| l.full_lyrics || l.side_lyrics)
         else {
             return self.now_playing(width, h, window, cx);
         };
+        let sidebar = !l.full_lyrics;
         let colors = l.words.as_ref().and_then(|words| words.colors);
         let cover = if colors.is_none() {
             cover_tone(
@@ -2538,28 +2576,58 @@ impl Spot {
         };
         let theme = self.lyric_motion.theme(colors, cover, window);
         let controls = theme.active;
-        let mut view = panel(width).occlude().child(
-            row()
-                .h(px(58.))
-                .flex_none()
-                .w_full()
-                .px(px(16.))
-                .gap(px(4.))
-                .child(bold("Текст пісні", 17., controls))
-                .child(space())
-                .when(
-                    Link::Track(self.player.current).available(&self.player),
-                    |s| {
-                        s.child(share_button(
-                            "share-current",
-                            Link::Track(self.player.current),
+        let mut view = panel(width)
+            .occlude()
+            .debug_selector(|| {
+                if sidebar {
+                    "lyrics-panel".into()
+                } else {
+                    "lyrics-full".into()
+                }
+            })
+            .child(
+                row()
+                    .h(px(58.))
+                    .flex_none()
+                    .w_full()
+                    .px(px(16.))
+                    .gap(px(4.))
+                    .child(bold(tr::lyrics(), if sidebar { 15. } else { 17. }, controls).min_w_0())
+                    .child(space())
+                    .when(
+                        !sidebar && Link::Track(self.player.current).available(&self.player),
+                        |s| {
+                            s.child(share_button(
+                                "share-current",
+                                Link::Track(self.player.current),
+                                controls,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(sidebar, |el| {
+                        el.child(
+                            button("full-lyrics", "open-panel", 17., controls, Cmd::Lyrics, cx)
+                                .debug_selector(|| "full-lyrics".into())
+                                .tooltip(|_, cx| cx.new(|_| Tip(tr::fullscreen())).into()),
+                        )
+                    })
+                    .child(
+                        button(
+                            "hide",
+                            "close",
+                            18.,
                             controls,
+                            if sidebar {
+                                Cmd::SideLyrics
+                            } else {
+                                Cmd::Lyrics
+                            },
                             cx,
-                        ))
-                    },
-                )
-                .child(button("hide", "close", 18., controls, Cmd::Lyrics, cx)),
-        );
+                        )
+                        .debug_selector(|| "close-lyrics".into()),
+                    ),
+            );
         view = view.bg(rgb(theme.background));
         if t.uri.is_empty() || l.loading {
             return view
@@ -2572,7 +2640,7 @@ impl Spot {
                         .child(song(t, 46., false, false, None).hover_underline(None)),
                 )
                 .child(if t.uri.is_empty() {
-                    label("Спершу увімкни трек", 15., theme.active).m(px(18.))
+                    label(tr::play_first(), 15., theme.active).m(px(18.))
                 } else {
                     skeleton::lyrics()
                 });
@@ -2585,17 +2653,16 @@ impl Spot {
                     .items_center()
                     .justify_center()
                     .child(bold(
-                        l.lyric_error
-                            .unwrap_or("Для цього треку тексту не знайдено"),
+                        l.lyric_error.unwrap_or(tr::no_lyrics()),
                         20.,
                         theme.active,
                     ))
                     .child(pill(
                         "retry-lyrics",
                         if l.metadata_ready {
-                            "Спробувати ще"
+                            tr::try_again()
                         } else {
-                            "Налаштування"
+                            tr::settings()
                         },
                         true,
                         if l.metadata_ready {
@@ -2649,7 +2716,7 @@ impl Spot {
         let add_option = |source| {
             (
                 "plus",
-                "Додати до плейліста".into(),
+                tr::add_to_playlist().into(),
                 Cmd::Open(Popup::Add(source)),
                 false,
             )
@@ -2659,7 +2726,7 @@ impl Spot {
             Popup::Photo(n) => return self.photo_view(n, width, height, cx),
             Popup::Description(page) => {
                 custom_note = self.playlist_description(page).map(str::to_owned);
-                "Опис плейліста"
+                tr::description()
             }
             Popup::Profile => return self.menu_overlay(self.profile_menu(cx), false, cx),
             Popup::Device if self.live.is_some() => {
@@ -2668,7 +2735,7 @@ impl Spot {
             Popup::Device => {
                 lines.push((
                     "devices",
-                    "Цей комп’ютер · Soloist".into(),
+                    tr::this_computer().into(),
                     Cmd::Connect(Device::Soloist),
                     p.device == Device::Soloist,
                 ));
@@ -2681,23 +2748,23 @@ impl Spot {
                 if p.device == Device::Soloist {
                     lines.push((
                         "close",
-                        "Від’єднати Soloist".into(),
+                        tr::disconnect().into(),
                         Cmd::Connect(Device::Offline),
                         false,
                     ))
                 }
                 lines.push((
                     "reload",
-                    "Підключити Soloist знову".into(),
+                    tr::reconnect_soloist().into(),
                     Cmd::Connect(Device::Soloist),
                     false,
                 ));
                 note = Some(if p.device == Device::Offline {
-                    "Зв’язок втрачено. Чергу й позицію збережено."
+                    tr::queue_saved()
                 } else {
-                    "Демо · пристрої змодельовано"
+                    tr::simulated()
                 });
-                "Пристрій відтворення"
+                tr::playback_device()
             }
             Popup::Track(id) => {
                 let song = !p.tracks[id].uri.starts_with("spotify:episode:");
@@ -2706,12 +2773,7 @@ impl Spot {
                     let liked = self.likes.contains(&id);
                     lines.push((
                         if liked { "saved" } else { "save" },
-                        if liked {
-                            "Прибрати з уподобаних"
-                        } else {
-                            "Вподобати"
-                        }
-                        .into(),
+                        if liked { tr::unlike() } else { tr::like() }.into(),
                         Cmd::Like(id),
                         liked,
                     ));
@@ -2720,31 +2782,31 @@ impl Spot {
                     {
                         lines.push((
                             "close",
-                            "Прибрати з плейліста".into(),
+                            tr::remove_from_playlist().into(),
                             Cmd::Remove(id),
                             false,
                         ));
                     }
                 }
                 if !self.live.as_ref().is_some_and(live::Live::dj_active) {
-                    lines.push(("add", "Додати до черги".into(), Cmd::QueueAdd(id), false));
+                    lines.push(("add", tr::add_to_queue().into(), Cmd::QueueAdd(id), false));
                 }
                 if song {
                     lines.push((
                         "radio",
-                        "Перейти до радіо треку".into(),
+                        tr::go_radio().into(),
                         Cmd::Visit(id, Destination::Radio),
                         false,
                     ));
                     lines.push((
                         "artist",
-                        "Перейти до виконавця".into(),
+                        tr::go_artist().into(),
                         Cmd::Visit(id, Destination::Artist(0)),
                         false,
                     ));
                     lines.push((
                         "album",
-                        "Перейти до альбому".into(),
+                        tr::go_album().into(),
                         Cmd::Visit(id, Destination::Album),
                         false,
                     ));
@@ -2752,13 +2814,13 @@ impl Spot {
                 if Link::Track(id).available(p) {
                     lines.push((
                         "share",
-                        "Скопіювати посилання".into(),
+                        tr::copy_link().into(),
                         Cmd::CopyLink(Link::Track(id)),
                         false,
                     ));
                     lines.push((
                         "external",
-                        "Відкрити в Spotify".into(),
+                        tr::open_in_spotify().into(),
                         Cmd::OpenTrack(id),
                         false,
                     ))
@@ -2775,9 +2837,9 @@ impl Spot {
                     lines.push((
                         if saved { "saved" } else { "save" },
                         if saved {
-                            "Вилучити з медіатеки"
+                            tr::remove_library()
                         } else {
-                            "Додати до медіатеки"
+                            tr::add_library()
                         }
                         .into(),
                         Cmd::SaveItem(n),
@@ -2787,7 +2849,7 @@ impl Spot {
                 if Link::Page(page).available(p) {
                     lines.push((
                         "share",
-                        "Скопіювати посилання".into(),
+                        tr::copy_link().into(),
                         Cmd::CopyLink(Link::Page(page)),
                         false,
                     ));
@@ -2802,35 +2864,30 @@ impl Spot {
                     if Link::Page(self.page).available(p) {
                         lines.push((
                             "share",
-                            "Скопіювати посилання".into(),
+                            tr::copy_link().into(),
                             Cmd::CopyLink(Link::Page(self.page)),
                             false,
                         ));
                     }
                     lines.push((
                         "pencil",
-                        "Перейменувати".into(),
+                        tr::rename().into(),
                         Cmd::Open(Popup::Edit(Some(i))),
                         false,
                     ))
                 }
                 if self.live.is_none() {
-                    lines.push((
-                        "add",
-                        "Додати список до черги".into(),
-                        Cmd::AppendList,
-                        false,
-                    ));
+                    lines.push(("add", tr::queue_list().into(), Cmd::AppendList, false));
                 }
                 lines.push((
                     "compact",
-                    "Компактний список".into(),
+                    tr::compact().into(),
                     Cmd::Dense,
                     p.prefs.settings.dense,
                 ));
                 self.page_title(self.page)
             }
-            Popup::Add(_) => "Додати до плейліста",
+            Popup::Add(_) => tr::add_to_playlist(),
             Popup::Sort => {
                 for sort in Sort::ALL {
                     let selected = self.sort == sort;
@@ -2845,17 +2902,17 @@ impl Spot {
                         selected,
                     ))
                 }
-                "Сортування"
+                tr::sort()
             }
             Popup::New(_) => {
-                note = Some("Створити приватний плейліст і додати до нього вибране.");
-                "Новий плейліст"
+                note = Some(tr::new_playlist_hint());
+                tr::new_playlist()
             }
             Popup::Edit(i) => {
                 if i.is_some() {
-                    "Перейменувати"
+                    tr::rename()
                 } else {
-                    "Новий плейліст"
+                    tr::new_playlist()
                 }
             }
         };
@@ -2978,7 +3035,7 @@ impl Spot {
                         .gap(px(10.))
                         .px(px(9.))
                         .child(icon("left", 15., SUB))
-                        .child(bold("Додати до плейліста", 13., INK)),
+                        .child(bold(tr::add_to_playlist(), 13., INK)),
                 )
                 .child(
                     action("new-playlist", Cmd::Open(Popup::New(source)), cx)
@@ -2988,7 +3045,7 @@ impl Spot {
                         .gap(px(10.))
                         .px(px(9.))
                         .child(icon("plus", 15., INK))
-                        .child(label("До нового", 13., INK)),
+                        .child(label(tr::add_new(), 13., INK)),
                 )
                 .when(n > 0, |s| {
                     s.child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgba(0xffffff21)))
@@ -3075,9 +3132,9 @@ impl Spot {
                         .h(px(40.))
                         .child(bold(
                             if matches!(menu, Popup::New(_)) {
-                                "Створити"
+                                tr::create()
                             } else {
-                                "Зберегти"
+                                tr::save()
                             },
                             15.,
                             SIDE,
@@ -3113,8 +3170,8 @@ impl Spot {
 impl Spot {
     fn title(&self) -> &str {
         match self.web.stage {
-            Setup::Account => return "Вхід · Spotvoreny",
-            Setup::Connections => return "Налаштування · Spotvoreny",
+            Setup::Account => return tr::login_title(),
+            Setup::Connections => return tr::setup_title(),
             Setup::Restoring => return "Spotvoreny",
             Setup::Player => {}
         }
@@ -3160,7 +3217,6 @@ impl Render for Spot {
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width).max(760.);
         let height = f32::from(viewport.height).max(490.);
-        let panel = (width * 0.24).clamp(298., 395.);
         self.sync_canvas(window, cx);
         let now = std::time::Instant::now();
         let elapsed = Intro::frame(&mut self.intro, now);
@@ -3175,7 +3231,7 @@ impl Render for Spot {
             window.request_animation_frame();
             intro::overlay(t, cx)
         });
-        if matches!(self.intro, Some(Intro::Reveal(_))) {
+        if self.intro.as_ref().is_some_and(Intro::revealing) {
             return root.children(splash);
         }
         if self.web.stage != Setup::Player {
@@ -3197,25 +3253,8 @@ impl Render for Spot {
             }
         }
         self.refresh(cx);
-        let side = if self.player.prefs.settings.folded {
-            72.
-        } else {
-            (width * 0.225).clamp(224., 360.)
-        };
-        let float = width < 1150.;
-        let details = self.now_track.is_some() && !self.large;
-        let lyrics = self
-            .live
-            .as_ref()
-            .is_some_and(|l| l.panel == Some(live::Panel::Lyrics));
-        let mid = width
-            - side
-            - 24.
-            - if (self.queue || details) && !float {
-                panel + 8.
-            } else {
-                0.
-            };
+        let lyrics = self.live.as_ref().is_some_and(|l| l.full_lyrics);
+        let (side, mid, panel) = self.panel_widths(width);
         let h = height - FOOT - BAR;
         let body = row()
             .relative()
@@ -3224,7 +3263,7 @@ impl Render for Spot {
             .w_full()
             .px(px(8.))
             .gap(px(8.))
-            .child(self.sidebar(side, h, window, cx).child(panel_corners()))
+            .child(self.sidebar(side, h, window, cx).child(corners_on(SIDE)))
             .child(
                 (if lyrics {
                     self.details(mid, h, window, cx)
@@ -3241,17 +3280,16 @@ impl Render for Spot {
                             .h(px(4.)),
                     )
                 })
-                .child(panel_corners()),
+                .child(corners_on(SIDE)),
             )
-            .when(self.queue || details, |s| {
+            .when(panel > 0., |s| {
                 s.child(
                     (if self.queue {
                         self.queue_panel(panel, h, cx)
                     } else {
                         self.details(panel, h, window, cx)
                     })
-                    .child(panel_corners())
-                    .when(float, |q| q.absolute().right(px(8.)).top_0().shadow_lg()),
+                    .child(corners_on(SIDE)),
                 )
             })
             .when(self.large, |s| s.child(self.large_view(h, cx)));
@@ -3362,10 +3400,7 @@ impl Render for Spot {
                                 .bg(rgb(0x282828))
                                 .p(px(12.))
                                 .child(label(
-                                    format!(
-                                        "Буферизація Soloist · {}",
-                                        duration(self.player.position)
-                                    ),
+                                    tr::buffering(duration(self.player.position)),
                                     14.,
                                     INK,
                                 ))
@@ -3375,7 +3410,7 @@ impl Render for Spot {
                                         el.child(
                                             pill(
                                                 "retry-buffer",
-                                                "Повторити з цієї позиції",
+                                                tr::retry_position(),
                                                 false,
                                                 Cmd::SeekMs(ms),
                                                 cx,
@@ -3406,9 +3441,9 @@ impl Render for Spot {
                             .child(pill(
                                 "retry-session",
                                 if self.live.as_ref().is_some_and(|l| l.retrying) {
-                                    "Підключаємося…"
+                                    tr::connecting()
                                 } else {
-                                    "Повторити"
+                                    tr::retry()
                                 },
                                 false,
                                 Cmd::RetrySession,
@@ -3417,9 +3452,9 @@ impl Render for Spot {
                             .child(pill(
                                 "renew-session",
                                 if self.live.as_ref().is_some_and(|l| l.busy) {
-                                    "Скасувати"
+                                    tr::cancel()
                                 } else {
-                                    "Увійти знову"
+                                    tr::relogin()
                                 },
                                 false,
                                 Cmd::Reauthorize,

@@ -1,6 +1,6 @@
 # Spotvoreny
 
-An unofficial Ukrainian-language Spotify client for Linux, written in Rust and GPUI 0.2.2. Soloist handles local audio playback. The account connection uses your own Spotify Web API application. Optional metadata comes from librespot. Live mode is the default.
+An unofficial Spotify client for Linux with Ukrainian and English interfaces, written in Rust and GPUI 0.2.2. Soloist handles local audio playback. The account connection uses your own Spotify Web API application. Optional metadata comes from librespot. Live mode is the default.
 
 ## Arch Linux / KDE
 
@@ -16,6 +16,8 @@ For a standalone executable, run `cargo build --release --locked`. Run `./instal
 Wayland link buttons use `wl-copy` from `wl-clipboard`. For the optional live visualizer on Arch, install `pipewire` and `pipewire-audio`.
 
 ## First run
+
+Choose **Українська** or **English** on the sign-in screen or under **Settings → General → Appearance → Language**. Ukrainian is the default. The selection takes effect immediately and is saved locally. Spotify supplies its own titles, descriptions and lyrics.
 
 The startup animation uses GPUI’s Vulkan renderer while the app connects in the background. Click or press Escape to skip it.
 
@@ -39,7 +41,9 @@ The optional metadata session uses librespot’s public client and a separate PK
 
 ### Home and artists
 
-Home keeps the quick links above Spotify’s Made For You, Top Mixes and What’s New feeds, listening history, saved podcasts and top artists. The final table requests [top tracks](https://developer.spotify.com/personal/documentation/web-api/reference/get-users-top-artists-and-tracks) in pages of ten for Spotify’s short, medium and long periods. Top artists use the six-month period. Live recommendations are never assembled from local history. Only `--demo` uses sample cards.
+Home uses Spotify’s personalized Home feed for quick links, rows and individual recommendations. The feed requires the librespot connection. Its rows follow Spotify’s order and the client requests the selected language. Only `--demo` uses sample cards.
+
+Swipe horizontally over a row of cards, use Shift with the mouse wheel, or click the row’s arrows. Each row moves independently. Home, artist pages and mixed search results load the next page near the end of a row when Spotify provides a continuation. Ordinary vertical scrolling still moves the page. Home displays individual Spotify recommendations in a two-column grid below the rows.
 
 The library combines playlists, mixes, saved albums, singles, EPs and followed artists from Spotify’s `libraryV3` query. Pinned items stay at the top. Without librespot, the client uses the Web API for [saved releases](https://developer.spotify.com/personal/documentation/web-api/reference/get-users-saved-albums) and [followed artists](https://developer.spotify.com/personal/documentation/web-api/reference/get-followed). Click a category in the sidebar to filter both library views. Click it again to show everything. Hover over a card to reveal the Play button. Open a mix and click **+** to [save it to your Spotify library](https://developer.spotify.com/personal/documentation/web-api/reference/save-library-items). The green check removes it from your library. The displayed state changes after Spotify confirms the request.
 
@@ -47,9 +51,9 @@ Click your avatar and choose **Профіль** to see your Spotify profile. The
 
 Right-click a track, album, artist, playlist, podcast or episode and choose **Скопіювати посилання**. The share button on a detail page or in Now Playing also copies an `open.spotify.com` link to the clipboard.
 
-Click the current cover to open **Зараз грає**. With librespot connected and FFmpeg installed, Spotify Canvas loops silently in the panel and pauses with the song. Disable it under **Налаштування → Загальні → Вигляд → Spotify Canvas**. The app only asks Spotify for the visible track. It keeps up to eight recent Canvas results in memory for five minutes, with a 24 MiB limit on compressed clips. Decoding stops when the panel closes. Until the first frame arrives, or if there is no video, a square cover appears above the title. The artist preview shows up to three lines of the biography.
+**Зараз грає** opens by default. Change it under **Налаштування → Загальні → Вигляд → Панель «Зараз грає»**. Click the current cover to return to the panel from the queue or lyrics. With librespot connected and FFmpeg installed, Spotify Canvas loops silently in the panel and pauses with the song. Disable it under **Налаштування → Загальні → Вигляд → Spotify Canvas**. The app only asks Spotify for the visible track. It keeps up to eight recent Canvas results in memory for five minutes, with a 24 MiB limit on compressed clips. Decoding stops when the panel closes. Until the first frame arrives, or if there is no video, a square cover appears above the title. The artist preview shows up to three lines of the biography.
 
-If Spotify includes DJ in Made For You, it appears first. Click DJ in Home or the library to start a Spotify DJ session on Soloist through Connect. The current page stays open. While DJ is starting or active, the queue closes and the queue button and shortcut are unavailable. DJ requires a supported Spotify account and a paired Soloist device.
+Click DJ in Home or the library to start a Spotify DJ session on Soloist through Connect. The current page stays open. While DJ is starting or active, the queue closes and the queue button and shortcut are unavailable. DJ requires a supported Spotify account and a paired Soloist device.
 
 A status message stays visible while Spotify starts DJ and Soloist confirms playback. Shuffle is hidden during DJ playback. The blue waveform button **Змінити тему DJ** replaces Repeat. It sends a Connect `jump` signal to the active Soloist device to [change the mood](https://support.spotify.com/co-en/article/dj/). Next still skips one song. While Soloist reports a DJ announcement, Previous, Pause, Next and the DJ button are disabled. The same restriction applies to Space and Ctrl+Left/Right.
 
@@ -65,7 +69,7 @@ The personal API serves albums and podcast episodes. Spotify can change the priv
 
 After Spotify confirms the account, Spotvoreny reads metadata from `$XDG_CACHE_HOME/spotvoreny/library-v1` or `~/.cache/spotvoreny/library-v1`. Each account has a separate directory. Signing out clears that account’s cache. The files contain library, Home and artist metadata. Artist profiles, recording credits and discography pages are cached for thirty minutes. Follow status is checked separately. Credentials stay in Secret Service and Soloist manages audio separately.
 
-On startup, playlists, pins and Liked Songs reuse data for ten minutes. Recent plays reuse data for two minutes. Home sections use thirty minutes, or six hours for top artists and tracks. When a playlist’s Spotify `snapshot_id` is unchanged, its tracks can be reused across launches. Confirmed edits update or invalidate the affected cache.
+On startup, playlists, pins and Liked Songs reuse data for ten minutes. Recent plays reuse data for two minutes. Home is cached for thirty minutes per language. When a playlist’s Spotify `snapshot_id` is unchanged, its tracks can be reused across launches. Confirmed edits update or invalidate the affected cache.
 
 Spotvoreny can display a cached first page up to a day old while refreshing Home, mixes, podcasts, artists and the public profile. Album tracks appear before supplementary rights and release metadata arrive. Independent catalog requests share a librespot session, with up to four requests in flight. Mixes, radio and popular tracks request metadata in batches of up to 30 unique tracks.
 
@@ -86,7 +90,7 @@ Open **Налаштування → Загальні → Soloist** for key manag
 - The existing key survives updates. If you rotate it in the [dashboard](https://developer.spotify.com/dashboard/soloist), use the same clipboard action to save the replacement. See [Soloist authentication](https://developer.spotify.com/personal/documentation/soloist/concepts/authentication).
 - An existing standalone Soloist process can be used via `SPOTVORENY_SOLOIST_ADDR=127.0.0.1:9090 cargo run --locked` with its local WebSocket enabled. This setting disables managed startup and installation controls. Without a managed install the app also looks for Soloist's standard WebSocket files, then checks port 9090. External processes are never upgraded or stopped.
 - Only loopback addresses are accepted. [Soloist WebSocket](https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api) events supply track, queue, volume, options and timing. The playlist Play button starts its Spotify context. Starting at a particular track uses the [Spotify playback endpoint](https://developer.spotify.com/personal/documentation/web-api/reference/start-a-users-playback) with the playlist URI and a track offset. Liked songs, recent history and custom orders send the ordered track URIs from the selection onward. Local playback targets Soloist by its unique Connect name.
-- **Existing logins** need **Profile → Налаштування → Загальні → Оновити доступ** once to grant playback control, `user-top-read`, `user-follow-read` and `user-follow-modify`. Approve the new permissions in the browser. Soloist keeps its existing API key and playback session.
+- **Existing logins** need **Profile → Налаштування → Загальні → Оновити доступ** once to grant playback control, `user-follow-read` and `user-follow-modify`. Approve the new permissions in the browser. Soloist keeps its existing API key and playback session.
 
 ## Controls
 
@@ -102,11 +106,12 @@ Open **Налаштування → Загальні → Soloist** for key manag
 | Ctrl+, | Open settings |
 | Q / Escape | Toggle queue / dismiss overlay |
 | Mouse 4 / Mouse 5 | Go back / forward |
-| Two-finger horizontal swipe on the touchpad | Go back or forward |
+| Two-finger horizontal swipe on the touchpad | Scroll a card row or library filters under the pointer. Elsewhere, go back or forward |
+| Shift + mouse wheel over a card row | Scroll the row horizontally |
 | Home / End / Page Up / Page Down | Navigate a long list |
 | Right-click or … | Track actions, including playlist and library changes |
 | Current track title / artist name | Open the album / open that artist |
-| Current cover / microphone | Toggle Now Playing / lyrics |
+| Current cover / microphone | Return to Now Playing / toggle full lyrics |
 | Click a timed line | Seek to that line |
 | Profile / devices | Public profile and settings / Spotify Connect device selection |
 
@@ -114,9 +119,9 @@ Right-click a song and choose **Перейти до радіо треку** to o
 
 The library includes saved songs, recent plays and playlists. Changes to likes, creation and renaming of playlists, and adding or removing tracks are applied after Spotify confirms the write. Spotify may deny access to some playlists. Search combines tracks, artists, albums, playlists, podcasts, episodes and audiobooks. It requests up to ten results per type after a 300 ms pause in typing. Select a category to load more. Audiobooks open in Spotify. Recent searches stay in memory for the current session.
 
-Opening lyrics first requests Spotify’s `color-lyrics` transcription using the track ID and album image ID. If this fails or no text is available, the optional [LRCLIB](https://lrclib.net/docs) fallback sends the title, primary artist, album and duration. It tries an exact lookup and then searches for a close recording match. Disable **Шукати тексти на LRCLIB** under **Налаштування → Загальні → Тексти пісень** to use librespot alone. Synced lyrics follow playback unless you disable **Стежити за поточним рядком**. Live preferences are stored in `$XDG_STATE_HOME/spotvoreny/settings.json` or `~/.local/state/spotvoreny/settings.json`.
+The Now Playing preview and the lyrics view share one lookup per track. The client first requests Spotify’s `color-lyrics` transcription using the track ID and album image ID. If this fails or no text is available, the optional [LRCLIB](https://lrclib.net/docs) fallback sends the title, primary artist, album and duration. It tries an exact lookup and then searches for a close recording match. Disable **Шукати тексти на LRCLIB** under **Налаштування → Загальні → Тексти пісень** to use librespot alone. Synced lyrics follow playback unless you disable **Стежити за поточним рядком**. Live preferences are stored in `$XDG_STATE_HOME/spotvoreny/settings.json` or `~/.local/state/spotvoreny/settings.json`.
 
-Lyrics use the Spotify palette or a color sampled from the track artwork. Scrolling pauses automatic following. Click **До поточного рядка** to return to the singer, or click a timed line to seek.
+Click the expand icon on the lyrics preview to follow the song in the right panel. Click the preview text or the microphone for the larger view. Lyrics use the Spotify palette or a color sampled from the track artwork. Scrolling pauses automatic following. Click **До поточного рядка** to return to the singer, or click a timed line to seek.
 
 Open **Налаштування** with `Ctrl+,`. The **Загальні** tab groups connections, appearance and lyrics. **Клавіатура** lists the playback and navigation shortcuts.
 

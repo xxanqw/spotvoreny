@@ -1,9 +1,11 @@
+use crate::i18n as tr;
 mod cache;
 mod canvas_video;
 mod catalog;
 mod connect;
 mod discovery;
 mod dj;
+mod i18n;
 use catalog::{Item, Kind, LibraryFilter, Target};
 mod auth;
 mod live;
@@ -88,6 +90,7 @@ enum Destination {
 enum Command {
     Visual(ui::Edit),
     SettingsTab(ui::SettingsTab),
+    SetLanguage(tr::Language),
     Authorize,
     Reauthorize,
     RetrySession,
@@ -107,11 +110,11 @@ enum Command {
     Lyrics,
     OpenArtist,
     Visit(Id, Destination),
-    Period(usize),
     Discography(release::Group),
     AlbumArtist(usize, usize),
     LoadMore(Target),
-    Slide(usize, usize),
+    HomeFilter(ui::HomeFilter),
+    ExpandShelf(usize),
     SaveItem(usize),
     CopyLink(Link),
     OpenProfile,
@@ -138,6 +141,8 @@ enum Command {
     ScrollMode,
     LyricSource,
     ToggleCanvas,
+    ToggleNowPlaying,
+    SideLyrics,
     FollowLyrics,
     RetryLyrics,
     Next,
@@ -183,15 +188,15 @@ struct WebForm {
 impl WebForm {
     fn new(cx: &mut Context<Spot>) -> Self {
         let id = cx.new(|cx| {
-            let mut field = TextInput::new("Введи Client ID", cx);
+            let mut field = TextInput::new(tr::client_id, cx);
             if let Ok(value) = std::env::var("SPOTVORENY_CLIENT_ID") {
                 field.set(&value, cx)
             }
             field
         });
-        let secret = cx.new(|cx| TextInput::masked("Введи Client Secret", cx));
+        let secret = cx.new(|cx| TextInput::masked(tr::client_secret, cx));
         let redirect = cx.new(|cx| {
-            let mut field = TextInput::new(auth::DEFAULT_URI, cx);
+            let mut field = TextInput::new(|| auth::DEFAULT_URI, cx);
             field.set(auth::DEFAULT_URI, cx);
             field
         });
@@ -203,7 +208,7 @@ impl WebForm {
             stage: Setup::Player,
             key_pending: false,
             key_error: None,
-            soloist: cx.new(|cx| TextInput::masked("API-ключ Soloist", cx)),
+            soloist: cx.new(|cx| TextInput::masked(tr::soloist_key, cx)),
         }
     }
     fn clear_secret(&self, cx: &mut App) {
@@ -248,7 +253,6 @@ struct Spot {
     filter_open: bool,
     sort: Sort,
     desc: bool,
-    demo_now: bool,
     canvas_view: Option<Entity<ui::CanvasView>>,
     now_track: Option<Id>,
     pending_link: Option<(Id, Destination)>,
@@ -260,6 +264,8 @@ struct Spot {
     play_motion: ui::PlayMotion,
     motion: [Motion; 5],
     home_y: f32,
+    home_filter: ui::HomeFilter,
+    expanded_shelf: Option<usize>,
     selected: Option<usize>,
     reveal_selection: bool,
     queue_selection: Option<(usize, Id)>,
@@ -286,9 +292,9 @@ impl Spot {
     fn new(window: &mut Window, cx: &mut Context<Self>, player: Player) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
-        let search = cx.new(|cx| TextInput::new("Що хочеш послухати?", cx));
-        let filter = cx.new(|cx| TextInput::new("Знайти трек", cx));
-        let editor = cx.new(|cx| TextInput::new("Назва плейліста", cx));
+        let search = cx.new(|cx| TextInput::new(tr::search_prompt, cx));
+        let filter = cx.new(|cx| TextInput::new(tr::find_track, cx));
+        let editor = cx.new(|cx| TextInput::new(tr::playlist_name, cx));
         cx.on_focus(&search.focus_handle(cx), window, |s, _, cx| {
             if s.page != Page::Search {
                 s.large = false;
@@ -325,7 +331,6 @@ impl Spot {
             filter_open: false,
             sort: Sort::Custom,
             desc: false,
-            demo_now: false,
             canvas_view: None,
             now_track: None,
             pending_link: None,
@@ -337,6 +342,8 @@ impl Spot {
             play_motion: Default::default(),
             motion: Default::default(),
             home_y: 0.,
+            home_filter: Default::default(),
+            expanded_shelf: None,
             selected: None,
             reveal_selection: false,
             queue_selection: None,
@@ -344,7 +351,7 @@ impl Spot {
             lyric_motion: Default::default(),
             settings_tab: Default::default(),
             preview: cx.new(|_| ui::Preview::default()),
-            color_input: cx.new(|cx| TextInput::new("#RRGGBB", cx)),
+            color_input: cx.new(|cx| TextInput::new(|| "#RRGGBB", cx)),
             drag_scroll: None,
             library_filter: LibraryFilter::All,
             filter_motion: Default::default(),
@@ -376,7 +383,7 @@ impl Spot {
                             }
                         }
                         if s.live.as_mut().is_some_and(|l| l.dj_timed_out(now)) {
-                            s.message("Soloist не підтвердив запуск DJ. Спробуй ще раз.");
+                            s.message(tr::dj_unconfirmed());
                             cx.notify();
                         }
                         for m in &mut s.motion {
@@ -399,7 +406,7 @@ impl Spot {
                                     .unwrap_or(s.player.position)
                                     .min(s.player.track().seconds);
                                 let mut changed = false;
-                                if l.panel == Some(live::Panel::Lyrics)
+                                if (l.full_lyrics || s.now_track.is_some() && !s.large)
                                     && let Some(words) = l.words.as_ref().filter(|w| w.synced)
                                     && let Some(ms) = l.status.millis(true)
                                 {
@@ -489,6 +496,36 @@ impl Spot {
         self.likes = self.player.prefs.liked.iter().copied().collect();
         self.dirty = false
     }
+    fn set_language(&mut self, language: tr::Language, cx: &mut Context<Self>) {
+        if self.player.prefs.settings.language == language {
+            return;
+        }
+        let idle = tr::idle();
+        tr::set(language);
+        self.player.prefs.settings.language = language;
+        if let Some(track) = self.player.tracks.first_mut()
+            && track.uri.is_empty()
+            && track.title == idle
+        {
+            track.title = tr::idle().into();
+        }
+        self.notice = None;
+        self.expanded_shelf = None;
+        self.home_y = 0.;
+        let catalog = &mut self.player.catalog;
+        if let Some(l) = &self.live {
+            // Previous requests are ignored by Catalog::current, including
+            // responses that arrive after the new language has been selected.
+            catalog.clear_home();
+            if l.metadata_ready && !l.profile.is_empty() {
+                self.load_catalog(Target::Home(language));
+            }
+        } else {
+            catalog.localize_demo(&self.player.tracks);
+        }
+        self.save();
+        cx.notify();
+    }
     fn save(&mut self) {
         self.dirty = true;
         let result = if self.live.is_some() {
@@ -498,7 +535,7 @@ impl Spot {
         };
         if let Err(err) = result {
             eprintln!("{err}");
-            self.message("Не вдалося зберегти зміни")
+            self.message(tr::save_failed())
         }
     }
     fn visible(&self, cx: &App) -> Vec<Id> {
@@ -520,27 +557,26 @@ impl Spot {
     fn page_title(&self, page: Page) -> &str {
         match page {
             Page::List(i) => &self.player.prefs.playlists[i].title,
-            Page::Recent => "Нещодавні",
-            Page::Liked => "Вподобані треки",
-            Page::Home => "Головна",
+            Page::Recent => tr::recent(),
+            Page::Liked => tr::liked_songs(),
+            Page::Home => tr::home(),
             Page::About(i) | Page::Media(i) => &self.player.catalog.entries[i].item.name,
-            Page::Library => "Медіатека",
-            Page::Profile => "Профіль",
-            Page::Settings => "Налаштування",
-            Page::Search => "Результати пошуку",
+            Page::Library => tr::library(),
+            Page::Profile => tr::profile(),
+            Page::Settings => tr::settings(),
+            Page::Search => tr::results(),
         }
     }
     fn change(&mut self, to: Page, cx: &mut Context<Self>) {
         if let Some(l) = &mut self.live
-            && l.panel == Some(live::Panel::Lyrics)
+            && l.full_lyrics
         {
-            l.panel = None;
+            l.full_lyrics = false;
         }
         if self.page == Page::Home {
             self.home_y = self.motion[0].y;
         }
         self.pending_link = None;
-        self.demo_now = false;
         self.play_motion = Default::default();
         if self.page == Page::Search {
             self.find.scroll = self.motion[0].y;
@@ -621,12 +657,7 @@ impl Spot {
             Command::Close
         } else if self.large && !forward {
             Command::Large
-        } else if !forward
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|l| l.panel == Some(live::Panel::Lyrics))
-        {
+        } else if !forward && self.live.as_ref().is_some_and(|l| l.full_lyrics) {
             Command::Lyrics
         } else {
             Command::History(forward)
@@ -688,14 +719,17 @@ impl Spot {
                 self.popup = None
             } else if self.large {
                 self.large = false
-            } else if self.demo_now {
-                self.demo_now = false
-            } else if let Some(l) = &mut self.live
-                && l.panel.is_some()
-            {
-                l.panel = None
             } else if self.queue {
                 self.queue = false
+            } else if let Some(l) = &mut self.live
+                && (l.full_lyrics || l.side_lyrics)
+            {
+                if l.full_lyrics {
+                    l.full_lyrics = false
+                } else {
+                    l.side_lyrics = false
+                }
+                self.lyric_motion.reset_lines();
             } else if matches!(self.page, Page::Settings | Page::Profile | Page::About(_)) {
                 self.travel(false, cx)
             } else if self.filter_open {
@@ -760,7 +794,7 @@ impl Spot {
                         _ => return,
                     };
                     l.request(account::Request::Refresh(collection));
-                    self.message("Оновлюю список зі Spotify…");
+                    self.message(tr::refreshing());
                     cx.notify()
                 }
             }
@@ -825,8 +859,22 @@ impl Spot {
             _ => {}
         }
     }
+    fn prefetch_catalog(&mut self, target: Target, offset: usize, cx: &mut Context<Self>) {
+        let c = &mut self.player.catalog;
+        if !c.current(target) {
+            return;
+        }
+        let data = c.data(target);
+        if !data.busy && data.error.is_none() && data.next == Some(offset) {
+            self.load_catalog(target);
+            cx.notify();
+        }
+    }
     fn load_catalog(&mut self, target: Target) {
         let c = &mut self.player.catalog;
+        if !c.current(target) {
+            return;
+        }
         let data = c.data(target);
         if data.busy {
             return;
@@ -841,12 +889,6 @@ impl Spot {
                 None
             };
             l.request(account::Request::Discover(target, offset, item));
-        } else if let Target::Top(n) = target {
-            let len = self.player.tracks.len();
-            let end = (offset + 10).min(len);
-            data.ids.extend((offset..end).map(|j| (j + n * 3) % len));
-            data.next = (end < len).then_some(end);
-            self.dirty = true;
         }
     }
     fn visit(&mut self, id: Id, dest: Destination, resolve: bool, cx: &mut Context<Self>) {
@@ -899,9 +941,9 @@ impl Spot {
                 let need_session = !l.profile.is_empty();
                 self.go(Page::Settings, cx);
                 self.message(if need_session {
-                    "Підключи librespot для радіо треку"
+                    tr::radio_requires_session()
                 } else {
-                    "Увійди в Spotify"
+                    tr::sign_in()
                 });
                 return;
             }
@@ -910,7 +952,7 @@ impl Spot {
                     self.pending_link = Some((id, dest));
                     l.request(account::Request::Resolve(t.uri.clone()));
                 } else {
-                    self.message("Немає даних про трек")
+                    self.message(tr::missing_track())
                 }
                 return;
             }
@@ -964,7 +1006,7 @@ impl Spot {
             data.loaded = true;
         }
         if let Some(l) = &mut self.live {
-            l.panel = None;
+            l.full_lyrics = false;
         }
         self.queue = false;
         self.go(Page::Media(n), cx)
@@ -1016,8 +1058,8 @@ impl Spot {
         match cmd {
             SetupKey | FinishSetup | CancelLogin | RetrySession | Reauthorize | LinkSession
             | RetryLyrics | Authorize | WebDashboard | CopyRedirect | Logout | Dashboard
-            | PasteKey | Update | Restart | Transfer(_) | Lyrics | OpenArtist | OpenTrack(_)
-            | DjJump => {}
+            | PasteKey | Update | Restart | Transfer(_) | Lyrics | SideLyrics | OpenArtist
+            | OpenTrack(_) | DjJump => {}
             LibraryCategory(filter) => {
                 self.library_filter = if self.library_filter == filter {
                     LibraryFilter::All
@@ -1034,7 +1076,9 @@ impl Spot {
             SearchTab(tab) => {
                 if self.find.tab != tab {
                     self.find.tab = tab;
-                    self.find.pending = None;
+                    if self.find.pending.as_ref().is_some_and(|q| q.tab != tab) {
+                        self.find.pending = None;
+                    }
                     self.find.error = None;
                     self.sort = model::Sort::Custom;
                     self.desc = false;
@@ -1055,9 +1099,10 @@ impl Spot {
             }
             PlayEpisode(_) => {}
             SettingsTab(tab) => self.settings_tab = tab,
+            SetLanguage(language) => self.set_language(language, cx),
             Visual(edit) => self.edit_visualizer(edit, cx),
             Artist => {
-                self.demo_now ^= true;
+                self.motion[Pane::Now as usize].reset();
                 self.queue = false;
                 self.large = false
             }
@@ -1086,35 +1131,29 @@ impl Spot {
                     let detail = &mut self.player.catalog.entries[n].details;
                     detail.group = group;
                     let data = &mut detail.discography[group as usize];
-                    data.first = 0;
                     self.play_motion = Default::default();
                     if !data.loaded {
                         self.load_catalog(Target::Releases(n, group));
                     }
                 }
             }
-            Period(n) => {
-                self.player.catalog.period = n;
-                self.selected = None;
-                self.sort = model::Sort::Custom;
-                self.desc = false;
-                self.dirty = true;
-                if !self.player.catalog.top[n].loaded {
-                    self.load_catalog(Target::Top(n))
-                }
-            }
             LoadMore(target) => self.load_catalog(target),
-            Slide(r, first) => {
-                let c = &mut self.player.catalog;
-                match self.page {
-                    Page::Media(n) if r == 6 => {
-                        let d = &mut c.entries[n].details;
-                        d.discography[d.group as usize].first = first;
+            HomeFilter(tab) => {
+                if self.home_filter != tab {
+                    for (_, section) in &self.player.catalog.sections {
+                        if let Some(strip) = section.strip.get() {
+                            strip.borrow_mut().reset();
+                        }
                     }
-                    Page::Media(n) if r == 7 => c.entries[n].details.related.first = first,
-                    Page::Home => c.shelves[r].first = first,
-                    _ => {}
                 }
+                self.home_filter = tab;
+                self.expanded_shelf = None;
+                self.play_motion = Default::default();
+                self.invalidate();
+            }
+            ExpandShelf(r) => {
+                self.expanded_shelf = (self.expanded_shelf != Some(r)).then_some(r);
+                self.play_motion = Default::default();
             }
             OpenProfile => {
                 if let Some(url) = &self.player.catalog.profile_url {
@@ -1123,7 +1162,7 @@ impl Spot {
             }
             CopyLink(link) => {
                 if let Some(url) = link.url(&self.player) {
-                    self.copy_link(url, "Посилання скопійовано", cx);
+                    self.copy_link(url, tr::copied(), cx);
                 }
             }
             SaveItem(n) => {
@@ -1146,7 +1185,7 @@ impl Spot {
                         self.dirty = true;
                     }
                 } else if state.is_none() {
-                    self.message("Онови доступ Spotify в налаштуваннях")
+                    self.message(tr::renew_access())
                 }
             }
             ShowBioCard => {
@@ -1186,6 +1225,13 @@ impl Spot {
                 self.player.prefs.settings.instant_scroll ^= true;
                 self.save()
             }
+            ToggleNowPlaying => {
+                self.player.prefs.settings.disable_now_playing ^= true;
+                if let Some(l) = &mut self.live {
+                    l.side_lyrics = false;
+                }
+                self.save()
+            }
             ToggleCanvas => {
                 self.player.prefs.settings.disable_canvas ^= true;
                 self.save()
@@ -1193,7 +1239,7 @@ impl Spot {
             LyricSource => {
                 self.player.prefs.settings.disable_lrclib ^= true;
                 if let Some(l) = &mut self.live {
-                    l.words = None;
+                    l.reset_lyrics();
                 }
                 self.save()
             }
@@ -1224,7 +1270,7 @@ impl Spot {
                 } else if let Some(&id) = ids.get(index.unwrap_or_default()) {
                     self.player.start(page, ids, id)
                 } else {
-                    self.message("У списку немає треків")
+                    self.message(tr::no_tracks())
                 }
             }
             Next => self.player.advance(false),
@@ -1238,9 +1284,9 @@ impl Spot {
                     One => Off,
                 };
                 self.message(match self.player.repeat {
-                    Off => "Без повтору",
-                    All => "Повторювати список",
-                    One => "Повторювати трек",
+                    Off => tr::repeat_off(),
+                    All => tr::repeat_all(),
+                    One => tr::repeat_one(),
                 })
             }
             Mute => {
@@ -1253,31 +1299,30 @@ impl Spot {
                 }
             }
             Queue => {
-                self.demo_now = false;
                 self.queue_selection = None;
                 self.large = false;
                 if let Some(l) = &mut self.live {
-                    l.panel = None
+                    l.full_lyrics = false
                 }
                 self.queue ^= true
             }
             Large => {
                 if let Some(l) = &mut self.live
-                    && l.panel == Some(live::Panel::Lyrics)
+                    && l.full_lyrics
                 {
-                    l.panel = None
+                    l.full_lyrics = false
                 }
                 self.large ^= true;
                 self.queue = false
             }
             QueueAdd(i) => {
                 self.player.manual.push_back(i);
-                self.message("Додано до черги")
+                self.message(tr::queued())
             }
             AppendList => {
                 let ids = self.visible(cx);
                 self.player.manual.extend(ids);
-                self.message("Додано до черги")
+                self.message(tr::queued())
             }
             QueueJump(i) => {
                 for _ in 0..=i {
@@ -1296,9 +1341,9 @@ impl Spot {
             Connect(d) => {
                 self.player.connect(d);
                 self.message(match d {
-                    Device::Offline => "Зв’язок із Soloist втрачено",
-                    Device::Soloist => "Підключено · Soloist",
-                    Device::Phone => "Підключено · iPhone",
+                    Device::Offline => tr::disconnected(),
+                    Device::Soloist => tr::connected_soloist(),
+                    Device::Phone => tr::connected_phone(),
                 })
             }
             Filter => {
@@ -1327,9 +1372,7 @@ impl Spot {
                     Popup::Edit(i) => i
                         .map(|i| self.player.prefs.playlists[i].title.clone())
                         .unwrap_or_default(),
-                    Popup::New(AddSource::Playlist(page)) => {
-                        format!("Копія · {}", self.page_title(page))
-                    }
+                    Popup::New(AddSource::Playlist(page)) => tr::copy_of(self.page_title(page)),
                     Popup::New(AddSource::Track(id)) => self.player.tracks[id].title.clone(),
                     _ => return,
                 };
@@ -1417,13 +1460,13 @@ impl Spot {
                 let tracks = source.demo_tracks(&self.player);
                 let ids = &mut self.player.prefs.playlists[index].tracks;
                 if matches!(source, AddSource::Track(id) if ids.contains(&id)) {
-                    self.message("Уже є в плейлісті")
+                    self.message(tr::already_added())
                 } else if tracks.is_empty() {
-                    self.message("Плейліст порожній")
+                    self.message(tr::empty_playlist())
                 } else {
                     ids.extend(tracks);
                     self.save();
-                    self.message("Додано до плейліста")
+                    self.message(tr::added())
                 }
             }
             Remove(id) => {
@@ -1470,24 +1513,34 @@ fn main() {
                 .expect("packaged Inter fonts");
             input::bind(cx);
             let demo = std::env::args().any(|arg| arg == "--demo");
+            let settings = if demo {
+                Settings::default()
+            } else {
+                Settings::read().unwrap_or_default()
+            };
+            tr::set(settings.language);
             let mut player = if demo {
                 Player::demo()
             } else {
                 Player::empty()
             };
             if demo && let Some(prefs) = Preferences::read(player.tracks.len()) {
+                tr::set(prefs.settings.language);
+                player.catalog.localize_demo(&player.tracks);
                 player.prefs = prefs;
                 player.order_from_preferences();
+            }
+            if !demo {
+                player.prefs.settings = settings;
             }
             cx.open_window(window_options(cx), |window, cx| {
                 let mut audio = None;
                 let spot = cx.new(|cx| {
                     let mut s = Spot::new(window, cx, player);
                     if !demo {
-                        s.player.prefs.settings = Settings::read().unwrap_or_default();
                         audio = Some(s.connect_live(cx));
                     }
-                    s.intro = Some(ui::Intro::Reveal(std::time::Instant::now()));
+                    s.intro = Some(ui::Intro::default());
                     Spot::timer(cx);
                     s
                 });
@@ -1550,7 +1603,7 @@ mod tests {
         let initial = player(cx);
         for key in ["escape", "space", "click"] {
             spot.update(cx, |s, cx| {
-                s.intro = Some(Intro::Reveal(std::time::Instant::now()));
+                s.intro = Some(Intro::default());
                 cx.notify();
             });
             cx.run_until_parked();
@@ -1595,6 +1648,12 @@ mod tests {
         click(cx, "menu-back");
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.disable_now_playing = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("track-2").unwrap();
         let pos = gpui::point(row.right() - px(50.), px(714.));
         let menu = right(cx, pos);
         assert!(menu.right() <= pos.x && menu.bottom() <= pos.y);
@@ -1607,8 +1666,13 @@ mod tests {
             })
         };
         assert_eq!(page_kind(cx), super::Kind::Radio);
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.disable_now_playing = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
         click(cx, "now-cover");
-        assert!(spot.read_with(cx, |s, _| s.demo_now));
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_some()));
         click(cx, "now-album");
         assert_eq!(page_kind(cx), super::Kind::Album);
         click(cx, "now-artists");
@@ -1852,7 +1916,7 @@ mod tests {
                 } else {
                     "HEARTBURN".into()
                 };
-                s.demo_now = panel;
+                s.player.prefs.settings.disable_now_playing = !panel;
                 cx.notify();
             });
             cx.run_until_parked();
@@ -1976,6 +2040,7 @@ mod tests {
         use gpui::{ScrollDelta, ScrollWheelEvent, point};
         let (spot, cx) = cx.add_window_view(|w, cx| {
             let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
             p.prefs.settings.instant_scroll = true;
             Spot::new(w, cx, p)
         });
@@ -2024,14 +2089,15 @@ mod tests {
         };
         let (spot, cx) = cx.add_window_view(|w, cx| {
             let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
             p.prefs.settings.instant_scroll = true;
             let c = &mut p.catalog;
-            let single = c.shelves[2].ids[1];
+            let single = c.sections[2].1.ids[1];
             c.entries[single].details.release = Some(Box::new(Release {
                 format: Format::Ep,
                 ..Default::default()
             }));
-            c.saved.ids = vec![c.shelves[2].ids[0], c.shelves[5].ids[0], single];
+            c.saved.ids = vec![c.sections[2].1.ids[0], c.sections[3].1.ids[0], single];
             Spot::new(w, cx, p)
         });
         cx.simulate_resize(size(px(1360.), px(860.)));
@@ -2116,7 +2182,7 @@ mod tests {
             assert!((0.45..0.55).contains(&spot.read_with(cx, |s, _| s.player.volume)));
         }
         click(cx, "now-cover");
-        assert!(spot.read_with(cx, |s, _| s.demo_now));
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_some()));
         cx.simulate_keystrokes("escape");
         click(cx, "library");
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Library);
@@ -2124,21 +2190,15 @@ mod tests {
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::List(0));
     }
     #[gpui::test]
-    fn ranks_and_artist_navigation(cx: &mut TestAppContext) {
+    fn artist_navigation(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
         cx.simulate_resize(size(px(1360.), px(960.)));
         cx.run_until_parked();
-        click(cx, "home");
-        cx.simulate_keystrokes("end");
+        spot.update(cx, |s, cx| {
+            s.change(Page::List(0), cx);
+            cx.notify();
+        });
         cx.run_until_parked();
-        assert_eq!(spot.read_with(cx, |s, _| s.rows.len()), 10);
-        click(cx, "period-1");
-        assert_eq!(spot.read_with(cx, |s, _| s.player.catalog.period), 1);
-        click(cx, "period-2");
-        click(cx, "more-results");
-        assert_eq!(spot.read_with(cx, |s, _| s.rows.len()), 20);
-        click(cx, "period-0");
-        assert_eq!(spot.read_with(cx, |s, _| s.rows.len()), 10);
         click(cx, "artist-1");
         let Page::Media(i) = spot.read_with(cx, |s, _| s.page) else {
             panic!("artist not opened")
@@ -2178,6 +2238,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_filters_expand_and_panel_reclaims_space(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        click(cx, "home");
+        assert!(cx.debug_bounds("now-hero").is_some());
+        assert!(spot.read_with(cx, |s, _| s.rows.is_empty()));
+        let before = cx.debug_bounds("home-feed").unwrap();
+        click(cx, "all-shelf-10");
+        assert!(cx.debug_bounds("card-10-4").is_some());
+        click(cx, "all-shelf-10");
+        assert_eq!(spot.read_with(cx, |s, _| s.expanded_shelf), None);
+        // A mixed section stays available under each of its matching filters.
+        let (album, show) = spot.update(cx, |s, _| {
+            let c = &mut s.player.catalog;
+            let album = c.sections[2].1.ids[0];
+            let mut item = c.entries[album].item.clone();
+            item.uri = "demo:show".into();
+            item.kind = super::Kind::Show;
+            let show = c.add(item);
+            c.sections.push((
+                "Mixed".into(),
+                super::catalog::PageData {
+                    ids: vec![album, show],
+                    ..Default::default()
+                },
+            ));
+            (album, show)
+        });
+        let filtered = |cx: &mut VisualTestContext| {
+            spot.read_with(cx, |s, _| {
+                s.home_cards(&s.player.catalog.sections.last().unwrap().1)
+                    .collect::<Vec<_>>()
+            })
+        };
+        click(cx, "home-podcasts");
+        assert_eq!(filtered(cx), vec![show]);
+        click(cx, "home-music");
+        assert_eq!(filtered(cx), vec![album]);
+        assert!(cx.debug_bounds("card-10-0").is_some());
+        click(cx, "queue");
+        assert!(spot.read_with(cx, |s, _| s.queue && s.now_track.is_none()));
+        click(cx, "queue");
+        assert!(spot.read_with(cx, |s, _| !s.queue && s.now_track.is_some()));
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.disable_now_playing = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_none()));
+        assert!(cx.debug_bounds("home-feed").unwrap().size.width > before.size.width);
+        let settings: crate::model::Settings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.disable_now_playing);
+    }
+    #[gpui::test]
     fn home_and_preferences(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
         cx.simulate_resize(size(px(1360.), px(860.)));
@@ -2188,11 +2303,11 @@ mod tests {
             cx.simulate_resize(size(px(width), px(height)));
             cx.run_until_parked();
             let shortcut = cx.debug_bounds("shortcut-0").unwrap();
-            let first = cx.debug_bounds("card-0-0").unwrap();
+            let first = cx.debug_bounds("card-10-0").unwrap();
             assert!(first.top() > shortcut.bottom() && first.right() < px(width));
         }
         let current = spot.read_with(cx, |s, _| s.player.current);
-        let card = cx.debug_bounds("card-0-1").unwrap();
+        let card = cx.debug_bounds("card-10-1").unwrap();
         cx.simulate_click(
             card.origin + gpui::point(px(32.), px(32.)),
             Modifiers::default(),
@@ -2201,7 +2316,7 @@ mod tests {
         assert_eq!(
             spot.read_with(cx, |s, _| (s.page, s.selected, s.player.current)),
             (
-                Page::Media(spot.read_with(cx, |s, _| s.player.catalog.shelves[0].ids[1])),
+                Page::Media(spot.read_with(cx, |s, _| s.player.catalog.sections[0].1.ids[1])),
                 None,
                 current
             )

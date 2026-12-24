@@ -1,5 +1,6 @@
 //! User-supplied credentials for Web API calls. The optional librespot
 //! streaming grant uses its own public PKCE client and no app secret.
+use crate::i18n as tr;
 use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
     EndpointSet, RedirectUrl, RefreshToken, Scope, TokenUrl,
@@ -20,9 +21,7 @@ use tokio::{
 pub const DEFAULT_URI: &str = "http://127.0.0.1:8888/callback";
 // Deliberately distinct from the old keyring entries for the built-in client ID.
 pub const KEYRING: &str = "https://accounts.spotify.com/spotvoreny/web-api/v1";
-const SCOPES: &str = "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played user-top-read user-follow-read user-follow-modify";
-const BAD_URI: &str = "Вкажи http://127.0.0.1:порт/шлях або http://[::1]:порт/шлях";
-const EXCHANGE: &str = "Spotify відхилив запит. Перевір Client ID, Client Secret і Redirect URI.";
+const SCOPES: &str = "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played user-follow-read user-follow-modify";
 type OAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -36,7 +35,7 @@ pub enum SessionIssue {
 impl SessionIssue {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Offline => "Немає зв’язку зі Spotify. Повторюємо підключення автоматично.",
+            Self::Offline => tr::reconnecting(),
             Self::SignIn(msg) => msg,
         }
     }
@@ -67,22 +66,22 @@ impl Login {
     pub fn validate(&self) -> Result<SocketAddr> {
         if self.client_id.len() != 32 || !self.client_id.bytes().all(|c| c.is_ascii_alphanumeric())
         {
-            return Err("Перевір Client ID у Spotify Dashboard.");
+            return Err(tr::check_id());
         }
         if self.secret.is_empty()
             || self.secret.len() > 512
             || !self.secret.bytes().all(|b| b.is_ascii_graphic())
         {
-            return Err("Введи Client Secret із налаштувань застосунку.");
+            return Err(tr::enter_secret());
         }
-        let url = Url::parse(&self.redirect).map_err(|_| BAD_URI)?;
+        let url = Url::parse(&self.redirect).map_err(|_| tr::bad_uri())?;
         let ip: IpAddr = url
             .host_str()
-            .ok_or(BAD_URI)?
+            .ok_or(tr::bad_uri())?
             .trim_matches(&['[', ']'][..])
             .parse()
-            .map_err(|_| BAD_URI)?;
-        let port = url.port().filter(|v| *v != 0).ok_or(BAD_URI)?;
+            .map_err(|_| tr::bad_uri())?;
+        let port = url.port().filter(|v| *v != 0).ok_or(tr::bad_uri())?;
         if !ip.is_loopback()
             || url.scheme() != "http"
             || !url.username().is_empty()
@@ -91,7 +90,7 @@ impl Login {
             || url.fragment().is_some()
             || url.as_str() != self.redirect
         {
-            return Err(BAD_URI);
+            return Err(tr::bad_uri());
         }
         Ok(SocketAddr::new(ip, port))
     }
@@ -106,7 +105,7 @@ impl Login {
             .set_token_uri(
                 TokenUrl::new("https://accounts.spotify.com/api/token".into()).expect("static URL"),
             )
-            .set_redirect_uri(RedirectUrl::new(self.redirect.clone()).map_err(|_| BAD_URI)?))
+            .set_redirect_uri(RedirectUrl::new(self.redirect.clone()).map_err(|_| tr::bad_uri())?))
     }
     pub async fn token(
         &self,
@@ -121,12 +120,10 @@ impl Login {
                 .await
                 .map_err(|error| match error {
                     RequestTokenError::ServerResponse(e) => match e.error() {
-                        InvalidGrant => SessionIssue::SignIn(
-                            "Spotify відкликав або завершив сеанс. Увійди знову.",
-                        ),
-                        InvalidClient | UnauthorizedClient => SessionIssue::SignIn(
-                            "Перевір Client ID і Client Secret у Spotify Dashboard.",
-                        ),
+                        InvalidGrant => SessionIssue::SignIn(tr::session_expired()),
+                        InvalidClient | UnauthorizedClient => {
+                            SessionIssue::SignIn(tr::check_credentials())
+                        }
                         _ => SessionIssue::Offline,
                     },
                     _ => SessionIssue::Offline,
@@ -143,26 +140,24 @@ impl Login {
         client: OAuthClient,
     ) -> Result<BasicTokenResponse> {
         let addr = self.validate()?;
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|_| "Порт Redirect URI недоступний. Зміни порт тут і в Dashboard.")?;
+        let listener = TcpListener::bind(addr).await.map_err(|_| tr::port_busy())?;
         let (url, state) = authorize(&client);
         let opened = tokio::task::spawn_blocking(move || open::that(url.as_str())).await;
         if !matches!(opened, Ok(Ok(()))) {
-            return Err("Не вдалося відкрити браузер.");
+            return Err(tr::browser_failed());
         }
-        let uri = Url::parse(&self.redirect).map_err(|_| BAD_URI)?;
+        let uri = Url::parse(&self.redirect).map_err(|_| tr::bad_uri())?;
         let code = timeout(
             Duration::from_secs(180),
             wait_for_code(listener, uri.path(), state.secret()),
         )
         .await
-        .map_err(|_| "Час входу минув. Звір Redirect URI із Dashboard.")??;
+        .map_err(|_| tr::redirect_timeout())??;
         client
             .exchange_code(code)
             .request_async(http)
             .await
-            .map_err(|_| EXCHANGE)
+            .map_err(|_| tr::exchange_failed())
     }
 }
 const SESSION_CALLBACK: &str = "http://127.0.0.1:8898/login";
@@ -193,27 +188,27 @@ pub async fn authorize_session(http: &Client) -> Result<String> {
     use oauth2::TokenResponse;
     let listener = TcpListener::bind("127.0.0.1:8898")
         .await
-        .map_err(|_| "Порт 8898 зайнятий")?;
+        .map_err(|_| tr::port_in_use())?;
     let client = session_client();
     let (url, state, verifier) = session_authorization(&client);
     if !matches!(
         tokio::task::spawn_blocking(move || open::that(url.as_str())).await,
         Ok(Ok(()))
     ) {
-        return Err("Не вдалося відкрити браузер.");
+        return Err(tr::browser_failed());
     }
     let code = timeout(
         Duration::from_secs(180),
         wait_for_code(listener, "/login", state.secret()),
     )
     .await
-    .map_err(|_| "Час входу минув.")??;
+    .map_err(|_| tr::sign_in_timeout())??;
     let token = client
         .exchange_code(code)
         .set_pkce_verifier(verifier)
         .request_async(http)
         .await
-        .map_err(|_| "Spotify відхилив запит librespot.")?;
+        .map_err(|_| tr::session_denied())?;
     Ok(token.access_token().secret().clone())
 }
 
@@ -261,10 +256,7 @@ async fn wait_for_code(
     state: &str,
 ) -> Result<AuthorizationCode> {
     loop {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .map_err(|_| "Помилка локального з’єднання.")?;
+        let (mut stream, _) = listener.accept().await.map_err(|_| tr::local_error())?;
         let mut line = String::new();
         if let Ok(Ok(_)) = timeout(
             Duration::from_secs(3),
@@ -275,7 +267,7 @@ async fn wait_for_code(
         {
             let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to Spotvoreny.").await;
             if code.is_empty() {
-                return Err("Вхід у Spotify скасовано.");
+                return Err(tr::spotify_cancelled());
             }
             return Ok(AuthorizationCode::new(code));
         }
@@ -341,10 +333,14 @@ mod tests {
             "https://accounts.spotify.com"
         );
         assert_eq!(q["response_type"], "code");
+        assert!(
+            !q["scope"]
+                .split_whitespace()
+                .any(|scope| scope == "user-top-read")
+        );
         for scope in [
             "user-read-playback-state",
             "user-modify-playback-state",
-            "user-top-read",
             "user-follow-read",
             "user-follow-modify",
         ] {

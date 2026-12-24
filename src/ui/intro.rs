@@ -1,46 +1,47 @@
-//! Startup scene. GPUI batches the meshes, gradients, shadows and particles
-//! into its Vulkan pass. The timeline is independent of audio and network I/O.
-use super::{BAR, Cx};
+//! A pair of strokes forms the Spotvoreny mark on a spinning vinyl record.
+//! Two cached masks provide the grooves and reflections. The rest of the
+//! scene is drawn in GPUI's GPU pass, independently of audio and networking.
+use super::Cx;
 use gpui::{prelude::*, *};
 use std::time::Instant;
 
 pub(super) const ICON: f32 = 32.;
-const DOCK: f32 = 1.35;
-const END: f32 = 1.86;
+const HOLD: f32 = 0.96;
+const DISSOLVE: f32 = HOLD + 0.21;
+const END: f32 = 1.48;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Intro {
-    Reveal(Instant),
-    Warmup,
-    Dock(Instant),
+#[derive(Default)]
+pub(crate) struct Intro {
+    previous: Option<Instant>,
+    elapsed: f32,
 }
 
 impl Intro {
+    pub(super) fn revealing(&self) -> bool {
+        self.elapsed < HOLD
+    }
+
     pub(super) fn frame(slot: &mut Option<Self>, now: Instant) -> Option<f32> {
-        let t = match (*slot)? {
-            Self::Reveal(start) => {
-                let t = now.duration_since(start).as_secs_f32();
-                // Lay out the first screen under the opaque mark before
-                // starting the flight. First-use font and icon uploads can
-                // otherwise consume much of the transition on a cold start.
-                if (DOCK..END).contains(&t) {
-                    *slot = Some(Self::Warmup);
-                    DOCK
-                } else {
-                    t
-                }
-            }
-            Self::Warmup => {
-                *slot = Some(Self::Dock(now));
-                DOCK
-            }
-            Self::Dock(start) => DOCK + now.duration_since(start).as_secs_f32(),
-        };
-        if t >= END {
+        let scene = slot.as_mut()?;
+        // GPUI can lay out an unmapped Wayland window well before its first
+        // buffer is presented. A stalled frame must not skip the whole scene.
+        let dt = scene
+            .previous
+            .replace(now)
+            .map_or(0., |last| now.saturating_duration_since(last).as_secs_f32());
+        let next = scene.elapsed + dt.min(0.05);
+        if scene.revealing() && next >= HOLD {
+            // Warm up the player or login form behind the opaque record.
+            // Exclude the first layout and font uploads from the fade clock.
+            scene.elapsed = HOLD;
+            scene.previous = None;
+        } else if next >= END {
             *slot = None;
             return None;
+        } else {
+            scene.elapsed = next;
         }
-        Some(t)
+        Some(scene.elapsed)
     }
 }
 
@@ -62,8 +63,8 @@ pub(super) fn overlay(t: f32, cx: &Cx) -> impl IntoElement + use<> {
         .child(
             canvas(
                 |_, _, _| (),
-                move |bounds, _, window, _| {
-                    paint(window, bounds, t);
+                move |bounds, _, window, cx| {
+                    paint(window, bounds, t, cx);
                 },
             )
             .size_full(),
@@ -77,20 +78,6 @@ fn smooth(t: f32, start: f32, end: f32) -> f32 {
 
 fn tint(color: u32, alpha: f32) -> Hsla {
     Hsla::from(rgb(color)).opacity(alpha.clamp(0., 1.))
-}
-
-fn glow(w: &mut Window, p: Point<Pixels>, radius: f32, alpha: f32) {
-    let d = px(radius);
-    w.paint_shadows(
-        Bounds::centered_at(p, size(d, d)),
-        (d * 0.5).into(),
-        &[BoxShadow {
-            color: tint(0x00ed8a, alpha),
-            offset: Point::default(),
-            blur_radius: d * 0.92,
-            spread_radius: px(0.),
-        }],
-    );
 }
 
 // Corresponding points on the two edges of the original 320-unit mark.
@@ -166,202 +153,185 @@ fn strip(
     }
 }
 
-fn mark(w: &mut Window, center: Point<Pixels>, d: f32, t: f32, dock: f32) {
-    let reach = smooth(t, 0.19, 0.99);
-    if reach == 0. {
+// Trace from the waist towards the two angled tips. The leading edge
+// tapers until the last part of the stroke reaches its full width.
+fn mark(w: &mut Window, center: Point<Pixels>, d: f32, t: f32) {
+    let progress = 1. - (1. - ((t - 0.08) / 0.64).clamp(0., 1.)).powi(2);
+    let alpha = smooth(t, 0.08, 0.21) * (1. - smooth(t, HOLD + 0.07, DISSOLVE + 0.10));
+    if alpha <= 0. {
         return;
     }
     let mut body = Path::new(center);
-    let mut rim = Path::new(center);
     for sign in [1., -1.] {
-        let section = |u: f32| {
+        strip(&mut body, 56, |f| {
+            let u = 1. - f * progress;
             let (a, b) = edges(u);
             let world = |v: Point<f32>| center + (v * (d * sign / 320.)).map(px);
-            (world(a), world(b))
-        };
-        let lead = smooth(t, 0.17, 0.92);
-        let (a, _) = section(lead);
-        let light = 1. - smooth(t, 0.87, 1.08);
-        if light > 0. {
-            glow(w, a, d * 0.32, 0.82 * light);
-            glow(w, a, d * 0.10, light);
-        }
-        strip(&mut body, 50, |f| {
-            let u = f * reach;
-            let (a, b) = section(u);
-            let width = smooth(reach - u + smooth(t, 0.79, 0.99) * 0.17, 0., 0.17);
-            (a, a + (b - a) * width)
-        });
-
-        strip(&mut rim, 50, |f| {
-            let (a, b) = section(f * lead);
-            (a, a + (b - a) * 0.055)
+            let width = smooth(
+                progress * (1. - f) + 0.23 * smooth(progress, 0.82, 1.),
+                0.,
+                0.23,
+            );
+            let middle = (a + b) * 0.5;
+            (
+                world(middle + (a - middle) * width),
+                world(middle + (b - middle) * width),
+            )
         });
     }
-    let shine = smooth(t, 0.83, 1.40);
+    let shine = smooth(t, 0.38, 0.91);
+    let highlight = shine * 1.95 - 0.44;
     let base = linear_gradient(
-        126.,
-        linear_color_stop(rgb(0x8fffc1), 0.),
-        linear_color_stop(rgb(0x17e875), 0.75),
+        142.,
+        linear_color_stop(tint(0x9cffca, alpha), 0.),
+        linear_color_stop(tint(0x12e373, alpha), 0.84),
     );
-    w.paint_path(
-        body.clone(),
-        if shine == 0. {
-            rgb(0x24e678).into()
-        } else {
-            base
-        },
-    );
-    if shine > 0. && shine < 1. {
-        let x = shine * 1.7 - 0.35;
+    if shine == 0. || shine == 1. {
+        w.paint_path(body, base);
+    } else {
+        let strength = smooth(shine, 0., 0.22);
+        w.paint_path(body.clone(), base);
         w.paint_path(
             body.clone(),
             linear_gradient(
-                116.,
-                linear_color_stop(tint(0xeefffa, 0.), x - 0.18),
-                linear_color_stop(tint(0xeefffa, 0.90), x),
+                120.,
+                linear_color_stop(tint(0xeefffa, 0.), highlight - 0.22),
+                linear_color_stop(tint(0xeefffa, 0.8 * strength), highlight),
             ),
         );
         w.paint_path(
-            body.clone(),
+            body,
             linear_gradient(
-                116.,
-                linear_color_stop(tint(0x24e678, 0.), x),
-                linear_color_stop(tint(0x24e678, 1.), x + 0.18),
+                120.,
+                linear_color_stop(tint(0x4af494, 0.), highlight),
+                linear_color_stop(tint(0x4af494, strength), highlight + 0.16),
             ),
         );
-    }
-    if dock > 0. {
-        w.paint_path(body, tint(0xffffff, dock));
-    }
-    if t < 1.24 {
-        w.paint_path(rim, tint(0xd5ffeb, 0.94 * (1. - smooth(t, 0.8, 1.24))));
     }
 }
 
-// A still frame from the reveal, sized for the login window.
+fn square(center: Point<Pixels>, d: f32) -> Bounds<Pixels> {
+    Bounds::centered_at(center, size(px(d), px(d)))
+}
+fn glow(w: &mut Window, p: Point<Pixels>, d: f32, color: u32, alpha: f32) {
+    w.paint_shadows(
+        square(p, d),
+        px(d * 0.5).into(),
+        &[BoxShadow {
+            color: tint(color, alpha),
+            offset: Point::default(),
+            blur_radius: px(d * 0.62),
+            spread_radius: px(0.),
+        }],
+    );
+}
+
+fn vinyl(w: &mut Window, center: Point<Pixels>, d: f32, t: f32, cx: &App) {
+    let angle = -2.55 + 1.41 * (1. - (1. - t.min(1.)).powi(3)) + 0.75 * t;
+    let circle = |diameter: f32| square(center, diameter);
+    let ring = |diameter: f32, color: Hsla| {
+        outline(circle(diameter), color, BorderStyle::Solid).corner_radii(px(diameter * 0.5))
+    };
+    let disc = |diameter: f32, color: Background| {
+        fill(circle(diameter), color).corner_radii(px(diameter * 0.5))
+    };
+    let light =
+        |angle: f32| center + point(px(angle.sin() * d * 0.43), px(-angle.cos() * d * 0.43));
+    glow(w, light(angle), d * 0.82, 0x04de8c, 0.28);
+    glow(
+        w,
+        light(angle + std::f32::consts::PI),
+        d * 0.85,
+        0x087d85,
+        0.26,
+    );
+    glow(w, center, d * 0.89, 0x010503, 1.);
+    w.paint_quad(disc(d, rgb(0x070b0c).into()));
+    w.paint_quad(ring(d, tint(0x9de8d1, 0.21)));
+    w.paint_quad(ring(d - 4., tint(0xa6c8c0, 0.12)));
+
+    // Scale and rotate fixed-size masks to reuse the same two atlas entries.
+    // The grooves take two draws regardless of disc size or display DPI.
+    let pivot = center.scale(w.scale_factor());
+    let scale = d / 384.;
+    let mut layer = |path: &'static str, rotation: f32, colour: u32, alpha: f32| {
+        let transform = TransformationMatrix::unit()
+            .translate(pivot)
+            .rotate(radians(rotation))
+            .scale(size(scale, scale))
+            .translate(pivot.negate());
+        let _ = w.paint_svg(
+            circle(384.),
+            path.into(),
+            transform,
+            tint(colour, alpha),
+            cx,
+        );
+    };
+    layer("vinyl-grooves.svg", 0., 0x94b6af, 0.12);
+    for (offset, colour, alpha) in [
+        (0., 0xa2ffe3, 0.52),
+        (std::f32::consts::PI, 0x89d7dd, 0.42),
+        (1.49, 0x7f9abb, 0.15),
+        (-1.65, 0x8ddda5, 0.16),
+    ] {
+        layer("vinyl-light.svg", angle + offset, colour, alpha);
+    }
+    layer("vinyl-grooves.svg", 0., 0x020405, 0.65);
+    let label = d * 0.448;
+    w.paint_quad(disc(
+        label,
+        linear_gradient(
+            150.,
+            linear_color_stop(rgb(0x13352e), 0.),
+            linear_color_stop(rgb(0x041611), 1.),
+        ),
+    ));
+    w.paint_quad(ring(label, tint(0xa3ffcc, 0.28)));
+    w.paint_quad(ring(label - 6., tint(0x52eea4, 0.10)));
+    glow(w, center, label * 0.52, 0x17ed7a, 0.18);
+}
+
+// Share the settled artwork with the sign-in screen.
 pub(super) fn artwork() -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        |bounds, _, w, _| {
-            let d = f32::from(bounds.size.width.min(bounds.size.height)) * 0.39;
-            glow(w, bounds.center(), d * 1.35, 0.42);
-            waves(w, bounds, d, 0.49);
-            mark(w, bounds.center(), d, 1.45, 0.);
+        |bounds, _, w, cx| {
+            let d = f32::from(bounds.size.width.min(bounds.size.height)) * 0.74;
+            vinyl(w, bounds.center(), d, HOLD, cx);
+            mark(w, bounds.center(), d * 0.265, HOLD);
         },
     )
-    .absolute()
-    .inset_0()
+    .w_full()
+    .flex_1()
+    .min_h_0()
 }
 
-fn paint(w: &mut Window, bounds: Bounds<Pixels>, t: f32) {
-    let dock = smooth(t, DOCK, END);
-    let alpha = 1. - smooth(t, DOCK + 0.06, END - 0.04);
-    let origin = bounds.center();
-    let dest = bounds.origin + point(px(20. + ICON / 2.), px(BAR / 2.));
-    let center = origin
-        + (dest - origin) * dock
-        + point(px(0.), bounds.size.height * (-0.38 * dock * (1. - dock)));
-    let scale = f32::from(bounds.size.height.min(bounds.size.width)).min(1020.);
-    let diameter = scale * (0.32 - 0.074 * smooth(t, 0.26, 1.32) + 0.009 * smooth(t, 1.25, 1.49));
-    let d = diameter + (ICON - diameter) * dock;
-    w.paint_quad(fill(bounds, tint(0x020705, alpha)));
-    if alpha > 0. {
-        let pulse = smooth(t, 0., 0.37) * (1. - 0.62 * smooth(t, 0.90, 1.37));
-        glow(w, origin, scale * 0.58, 0.28 * pulse * alpha);
-        glow(w, center, d * 1.03, 0.33 * pulse * alpha);
-    }
-    if t < DOCK {
-        waves(w, bounds, d, t);
-        // The two strokes meet at the waist of the mark.
-        let burst = smooth(t, 0.77, 1.32);
-        if burst > 0. && burst < 1. {
-            glow(w, center, d * 0.84, 1. - burst);
-            for i in 1..=94 {
-                let seed = i as f32;
-                let angle = seed * 2.399963;
-                let speed = (seed * 0.41421357).fract();
-                let radius = d * (0.15 + 0.96 * speed) * (1. - (1. - burst).powi(3));
-                let p = center + point(px(angle.cos() * radius), px(angle.sin() * radius * 0.72));
-                let r = px(1.4 + 1.7 * speed);
-                let a = (1. - burst) * smooth(burst, 0., 0.15);
-                w.paint_quad(
-                    fill(Bounds::centered_at(p, size(r, r)), tint(0x9cffbe, a))
-                        .corner_radii(r * 0.5),
-                );
-            }
-        }
-    }
-    mark(w, center, d, t, dock);
-}
-
-// Two opposing sets of filaments sweep in from the edges. Particles
-// share their flow field and retain the same seeds across redraws.
-fn waves(w: &mut Window, bounds: Bounds<Pixels>, d: f32, t: f32) {
+fn paint(w: &mut Window, bounds: Bounds<Pixels>, t: f32, cx: &App) {
+    let scale = f32::from(bounds.size.width.min(bounds.size.height)).min(940.);
     let center = bounds.center();
-    let span = f32::from(bounds.size.width) * 0.5;
-    let opacity = 1. - smooth(t, 0.54, 1.33);
-    if opacity == 0. {
-        return;
-    }
-    let front = 1. - smooth(t, -0.08, 0.23);
-    let sweep = |u: f32, phase: f32, sign: f32| {
-        let x = 0.388 * d + (span - 0.388 * d) * u;
-        let y = d
-            * (-0.34
-                + u.sqrt()
-                    * (0.49 * (u * 5.2 + t * 4.4 + phase).sin()
-                        + 0.26 * (phase * 1.3 + u * 8.6 - t * 3.1).cos()
-                        + phase * 0.21));
-        center + point(px(x * sign), px(y * sign))
-    };
-    for sign in [1., -1.] {
-        let core = sweep(front, 0., sign);
-        glow(w, core, 0.38 * d, 0.86 * opacity);
-        let pulse = (1. - smooth(t, 0.22, 0.59)) * opacity;
-        glow(w, core, 0.105 * d, pulse);
-        for i in 0..18 {
-            let phase = (i as f32 - 8.5) * 0.109;
-            let head = (front + phase.abs() * front * 0.36).min(1.);
-            if head >= 1. {
-                continue;
-            }
-            let mut line = Path::new(sweep(head, phase, sign));
-            strip(&mut line, 44, |f| {
-                let u = head + f * (1. - head);
-                let p = sweep(u, phase, sign);
-                let half = px((0.91 + 0.96 * (1. - phase.abs())) * (1. - f).sqrt());
-                (p, p + point(px(0.), half))
-            });
-            let a = opacity * (0.40 + 0.58 * (1. - phase.abs()).powi(3));
-            w.paint_path(
-                line,
-                linear_gradient(
-                    if sign > 0. { 90. } else { 270. },
-                    linear_color_stop(tint(0x73ffce, a), 0.12),
-                    linear_color_stop(tint(0x06cd74, 0.), 1.),
-                ),
-            );
-        }
-        for i in 1..=144 {
-            let seed = i as f32;
-            let phase = (seed * 7.31).sin();
-            let u = (seed * 0.618034 + 2. - t * (0.5 + phase * 0.28)).fract();
-            let scatter = 0.25 * (seed * 4.3).sin() * (seed * 3.32).cos();
-            let p = sweep(u, phase, sign) + point(px(0.), px(scatter * d));
-            let depth = (seed * 0.75488).fract();
-            let a = opacity * smooth(u, front, front + 0.12) * (1. - u) * depth * 1.35;
-            let r = px(0.85 + depth * 1.95);
-            w.paint_quad(
-                fill(Bounds::centered_at(p, size(r, r)), tint(0x72ffbc, a)).corner_radii(r * 0.5),
-            );
+    let settle = (1. - (t / 0.85).min(1.)).powi(3);
+    let diameter = scale * 0.555 * (1. - 0.29 * settle);
+    let dark = 0x06090a;
+    // The grooves disappear first. The mark lingers over the first few
+    // frames of the UI, so the transition never cuts to an empty frame.
+    let reveal = smooth(t, DISSOLVE, END);
+    w.paint_quad(fill(bounds, tint(dark, 1. - reveal)));
+    if t < DISSOLVE {
+        let out = smooth(t, HOLD, DISSOLVE);
+        vinyl(w, center, diameter * (1. + 0.10 * out), t, cx);
+        let opacity = smooth(t, 0., 0.23) * (1. - out);
+        if opacity < 1. {
+            w.paint_quad(fill(bounds, tint(dark, 1. - opacity)));
         }
     }
+    let shrink = 1. - 0.14 * smooth(t, HOLD, DISSOLVE + 0.10);
+    mark(w, center, diameter * 0.265 * shrink, t);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DOCK, Intro, edges};
+    use super::{END, HOLD, Intro, edges};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -372,15 +342,37 @@ mod tests {
     }
 
     #[test]
-    fn first_layout_does_not_consume_the_flight() {
+    fn slow_window_mapping_and_layout_do_not_skip_the_reveal_or_fade() {
         let start = Instant::now();
-        let mut state = Some(Intro::Reveal(start));
+        let mut state = Some(Intro::default());
         let mut frame = |ms| Intro::frame(&mut state, start + Duration::from_millis(ms));
         assert_eq!(frame(0), Some(0.));
-        assert_eq!(frame(1360), Some(DOCK));
-        assert_eq!(frame(1660), Some(DOCK));
-        assert!(frame(1700).unwrap() > DOCK);
-        assert_eq!(frame(2200), None);
-        assert_eq!(frame(2300), None);
+        assert_eq!(frame(1500), Some(0.05));
+        for n in 1..=18 {
+            assert!(frame(1500 + n * 50).unwrap() < HOLD);
+        }
+        assert_eq!(frame(2450), Some(HOLD));
+        assert_eq!(frame(3300), Some(HOLD));
+        assert!((HOLD..END).contains(&frame(3316).unwrap()));
+        for n in 1..=11 {
+            frame(3316 + n * 50);
+        }
+        assert_eq!(frame(3900), None);
+    }
+
+    #[test]
+    fn timeline_duration_is_independent_of_refresh_rate() {
+        for hz in [30, 60, 144, 240] {
+            let start = Instant::now();
+            let mut state = Some(Intro::default());
+            for n in 0..=hz * 2 {
+                let t = n as f32 / hz as f32;
+                if Intro::frame(&mut state, start + Duration::from_secs_f32(t)).is_none() {
+                    assert!((END..=END + 3. / hz as f32).contains(&t));
+                    break;
+                }
+            }
+            assert!(state.is_none());
+        }
     }
 }

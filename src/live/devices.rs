@@ -1,5 +1,6 @@
 use super::*;
 use crate::connect::{Action, Event, Job, Output};
+use crate::i18n as tr;
 use std::time::Instant;
 
 impl Live {
@@ -152,7 +153,7 @@ impl Live {
                         d.active = !d.id.is_empty() && state["device"]["id"] == d.id;
                     }
                     self.use_local(p);
-                    return Some("Активний пристрій змінився");
+                    return Some(tr::device_changed());
                 }
                 let output = Output::parse(&state["device"]);
                 if let Some(v) = output.volume {
@@ -188,7 +189,7 @@ impl Live {
                     let index = self.intern(p, track);
                     if index != p.current {
                         p.current = index;
-                        self.details(p);
+                        self.reset_details();
                     }
                 }
                 let ms = state["progress_ms"].as_u64().unwrap_or_default();

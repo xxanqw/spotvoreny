@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="-192 -192 384 384">
+  <!-- One reflection on the lacquer. GPUI tints and rotates the alpha mask. -->
+  <defs>
+    <clipPath id="disc"><circle r="190"/></clipPath>
+    <radialGradient id="soft">
+      <stop stop-color="white"/>
+      <stop offset=".38" stop-color="white" stop-opacity=".54"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="beam">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".32" stop-color="white" stop-opacity=".13"/>
+      <stop offset=".6" stop-color="white" stop-opacity=".68"/>
+      <stop offset=".67" stop-color="white" stop-opacity=".94"/>
+      <stop offset=".72" stop-color="white" stop-opacity=".53"/>
+      <stop offset=".88" stop-color="white" stop-opacity=".08"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#disc)">
+    <ellipse cy="-160" rx="138" ry="176" fill="url(#soft)" opacity=".34"/>
+    <ellipse cy="-208" rx="58" ry="205" fill="url(#beam)" opacity=".54"/>
+    <ellipse cy="-180" rx="15" ry="168" fill="url(#soft)" transform="rotate(-14)" opacity=".15"/>
+    <ellipse cy="-188" rx="78" ry="6" fill="url(#soft)"/>
+  </g>
+</svg>

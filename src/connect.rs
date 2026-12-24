@@ -1,5 +1,6 @@
 //! Spotify Connect discovery and explicitly targeted Web API commands.
 //! Device IDs are ephemeral. Never persist them or retry a write on another device.
+use crate::i18n as tr;
 use crate::{
     account::{API, items, string},
     model::{Page, Repeat},
@@ -131,19 +132,18 @@ impl Job {
             .bearer_auth(access)
             .send()
             .await
-            .map_err(|_| "Немає зв’язку зі Spotify Connect")?;
+            .map_err(|_| tr::connect_offline())?;
         match response.status().as_u16() {
             204 => Ok(Value::Null),
-            200..=299 if matches!(self, Self::List | Self::State(_)) => response
-                .json()
-                .await
-                .map_err(|_| "Не вдалося прочитати відповідь Spotify"),
+            200..=299 if matches!(self, Self::List | Self::State(_)) => {
+                response.json().await.map_err(|_| tr::bad_response())
+            }
             200..=299 => Ok(Value::Null),
-            401 => Err("Онови доступ до Spotify у налаштуваннях"),
-            403 => Err("Spotify заборонив керування. Перевір доступ і Premium"),
-            404 => Err("Пристрій недоступний. Онови список"),
-            429 => Err("Ліміт запитів Spotify. Повтори пізніше"),
-            _ => Err("Не вдалося виконати команду Spotify Connect"),
+            401 => Err(tr::renew_spotify()),
+            403 => Err(tr::premium_required()),
+            404 => Err(tr::device_unavailable()),
+            429 => Err(tr::rate_limited()),
+            _ => Err(tr::connect_failed()),
         }
     }
 
@@ -151,7 +151,7 @@ impl Job {
         let result = if authorized {
             self.send(http, access).await
         } else {
-            Err("Перевір з’єднання та доступ до Spotify")
+            Err(tr::check_connection())
         };
         match self {
             Self::List => Event::List(result.map(|v| outputs(&v))),

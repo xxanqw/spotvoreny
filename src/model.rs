@@ -1,3 +1,4 @@
+use crate::i18n as tr;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
@@ -52,13 +53,15 @@ pub struct Preferences {
     #[serde(flatten)]
     pub settings: Settings,
 }
-#[derive(Default, Serialize, Deserialize, Clone, Copy)]
+#[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
+    pub language: tr::Language,
     pub visualizer: crate::visualizer::Style,
     pub instant_scroll: bool,
     pub disable_lrclib: bool,
     pub disable_canvas: bool,
+    pub disable_now_playing: bool,
     pub manual_lyrics: bool,
     pub dense: bool,
     pub folded: bool,
@@ -134,12 +137,12 @@ impl Sort {
     ];
     pub fn name(self) -> &'static str {
         match self {
-            Self::Custom => "Власний порядок",
-            Self::Title => "Назва",
-            Self::Artist => "Виконавець",
-            Self::Album => "Альбом",
-            Self::Duration => "Тривалість",
-            Self::Date => "Дата додавання",
+            Self::Custom => tr::custom_order(),
+            Self::Title => tr::title(),
+            Self::Artist => tr::artist(),
+            Self::Album => tr::album(),
+            Self::Duration => tr::duration(),
+            Self::Date => tr::date_added(),
         }
     }
 }
@@ -160,13 +163,7 @@ pub fn duration(s: u32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 pub fn count(n: usize) -> String {
-    let word = match (n % 100, n % 10) {
-        (11..=14, _) => "треків",
-        (_, 1) => "трек",
-        (_, 2..=4) => "треки",
-        _ => "треків",
-    };
-    format!("{n} {word}")
+    tr::track_count(n)
 }
 
 /// Track IDs index the current session catalog. The local queue simulator is demo-only.
@@ -227,7 +224,7 @@ impl Player {
         Self {
             catalog: Default::default(),
             tracks: vec![Track {
-                title: "Нічого не грає".into(),
+                title: tr::idle().into(),
                 seconds: 1,
                 ..Default::default()
             }],
@@ -299,7 +296,7 @@ impl Player {
             Page::List(i) => self.prefs.playlists[i].tracks.clone(),
             Page::Liked => self.prefs.liked.clone(),
             Page::Recent => self.recent.clone(),
-            Page::Home => self.catalog.top[self.catalog.period].ids.clone(),
+            Page::Home => vec![],
             Page::Media(n) => self.catalog.entries[n].data.ids.clone(),
             Page::Settings | Page::Profile | Page::About(_) => vec![],
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),

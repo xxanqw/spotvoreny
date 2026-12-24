@@ -1,4 +1,5 @@
 //! OAuth, library mutations and metadata. No audio backend or Connect player here.
+use crate::i18n as tr;
 mod playlists;
 use crate::auth::{Login, SessionIssue};
 use crate::cache::{self, Cache, Store};
@@ -335,15 +336,15 @@ fn soloist_id<'a>(
     let mut candidates = items(&devices["devices"])
         .filter(|d| !device.is_empty() && d["name"] == device && d["is_restricted"] != true);
     let Some(target) = candidates.next() else {
-        return Err("Вибери Soloist у Spotify Connect і спробуй знову");
+        return Err(tr::select_soloist());
     };
     if candidates.next().is_some() {
-        return Err("Кілька пристроїв мають однакову назву Soloist");
+        return Err(tr::duplicate_devices());
     }
     target["id"]
         .as_str()
         .filter(|s| !s.is_empty() && (!active_only || target["is_active"] == true))
-        .ok_or("Вибери Soloist у Spotify Connect і спробуй знову")
+        .ok_or(tr::select_soloist())
 }
 impl Account {
     fn new(http: Client, events: flume::Sender<Reply>) -> Self {
@@ -453,14 +454,10 @@ impl Account {
                 .map_err(|_| SessionIssue::Offline)?;
             match res.status().as_u16() {
                 401 => {
-                    return Err(SessionIssue::SignIn(
-                        "Spotify відхилив сеанс. Увійди знову.",
-                    ));
+                    return Err(SessionIssue::SignIn(tr::rejected_session()));
                 }
                 403 => {
-                    return Err(SessionIssue::SignIn(
-                        "Перевір доступ акаунта до застосунку в Dashboard.",
-                    ));
+                    return Err(SessionIssue::SignIn(tr::check_dashboard()));
                 }
                 200 => (),
                 _ => return Err(SessionIssue::Offline),
@@ -511,11 +508,11 @@ impl Account {
             &librespot_core::authentication::Credentials::with_access_token(token),
         )
         .await
-        .map_err(|_| "Spotify не підключив librespot. Спробуй ще раз.")?;
+        .map_err(|_| tr::session_failed())?;
         if self.user.is_empty() || credentials.username.as_deref() != Some(self.user.as_str()) {
-            return Err("Вибери той самий акаунт Spotify, що й для медіатеки.");
+            return Err(tr::library_account());
         }
-        let login = self.login.as_mut().ok_or("Спершу увійди в Spotify")?;
+        let login = self.login.as_mut().ok_or(tr::sign_in_first())?;
         login.playback = Some(credentials);
         let _ = self.events.send(Reply::Save(login.clone()));
         // Keep ongoing Web API collection reads alive when adding librespot.
@@ -554,10 +551,10 @@ impl Account {
                 Ok(Some(words)) => Ok(Some(words)),
                 _ if external => crate::lyrics::lookup(&http, &track)
                     .await
-                    .map_err(|_| "Не вдалося підключитися до LRCLIB"),
+                    .map_err(|_| tr::lrclib_failed()),
                 Ok(None) => Ok(None),
-                Err(_) if session.is_none() => Err("Підключи librespot у налаштуваннях"),
-                Err(_) => Err("Немає з’єднання зі Spotify для текстів пісень"),
+                Err(_) if session.is_none() => Err(tr::connect_librespot()),
+                Err(_) => Err(tr::lyrics_offline()),
             };
             let _ = events.send(Reply::Lyrics(track.uri, result));
         }));
@@ -677,10 +674,10 @@ impl Api {
                 }
                 let status = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
                 let msg = match status.map(|s| s.as_u16()) {
-                    Some(403) => "Spotify обмежив доступ до цих даних",
-                    Some(429) => "Ліміт запитів Spotify. Повтори пізніше",
-                    Some(401) => "Увійди в Spotify знову",
-                    _ => "Не вдалося виконати запит Spotify",
+                    Some(403) => tr::restricted(),
+                    Some(429) => tr::rate_limited(),
+                    Some(401) => tr::sign_in_again(),
+                    _ => tr::request_failed(),
                 };
                 let reply = if let Some(q) = search {
                     Reply::SearchFailed(q, msg)
@@ -688,7 +685,7 @@ impl Api {
                     Reply::AddFailed(msg)
                 } else if playback {
                     Reply::PlaybackError(if status.is_some_and(|s| s == 403) {
-                        "Немає доступу до керування. Онови доступ у налаштуваннях"
+                        tr::control_denied()
                     } else {
                         msg
                     })
@@ -751,28 +748,23 @@ impl Api {
         card
     }
     async fn send_dj(&self, device: &str, action: crate::dj::Action) -> Result<(), &'static str> {
-        let credentials = self
-            .credentials
-            .as_ref()
-            .ok_or("Підключи librespot для DJ")?;
+        let credentials = self.credentials.as_ref().ok_or(tr::dj_requires_session())?;
         let mut slot = self.worker.lock().await;
         // Discover the Connect target while the metadata session signs in.
         let (devices, worker) = tokio::join!(
             self.get("/me/player/devices", &[]),
             take_worker(&mut slot, credentials)
         );
-        *slot = Some(worker.map_err(|_| "Не вдалося підключити DJ до Spotify")?);
-        let devices = devices.map_err(|_| "Не вдалося отримати пристрої Spotify")?;
+        *slot = Some(worker.map_err(|_| tr::dj_failed())?);
+        let devices = devices.map_err(|_| tr::devices_failed())?;
         let id = soloist_id(&devices, device, matches!(action, crate::dj::Action::Jump))?;
         let mut worker = slot.take().expect("connected DJ worker");
         let accepted = worker
             .dj(id.to_owned(), action)
             .await
-            .map_err(|_| "Немає відповіді від DJ")?;
+            .map_err(|_| tr::dj_timeout())?;
         *slot = Some(worker);
-        accepted
-            .then_some(())
-            .ok_or("Spotify не запустив DJ на цьому пристрої")
+        accepted.then_some(()).ok_or(tr::dj_start_failed())
     }
 
     async fn process(&self, job: Request) -> Result<Option<Request>> {
@@ -1081,7 +1073,7 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                             a.login = Some(settings.clone());
                         }
                         let result = tokio::select! {
-                            _=cancel=> {a.clear(); let _ = a.events.send(Reply::LoginFailed("Вхід скасовано.")); continue;},
+                            _=cancel=> {a.clear(); let _ = a.events.send(Reply::LoginFailed(tr::cancelled())); continue;},
                             res=a.authenticate(settings,true)=>res,
                         };
                         if let Err(issue) = result {
@@ -1108,7 +1100,7 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                     Request::Lyrics(track, external) => a.lyrics(track, external),
                     Request::Session(cancel) => {
                         let result = tokio::select! {
-                            _=cancel=>Err("Вхід скасовано."),
+                            _=cancel=>Err(tr::cancelled()),
                             res=a.authorize_session()=>res,
                         };
                         let _ = a.events.send(match result {
@@ -1120,7 +1112,7 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                         if let Some(mut settings) = a.login.clone() {
                             settings.refresh = None;
                             let result = tokio::select! {
-                                _=cancel=>Err(SessionIssue::SignIn("Вхід скасовано.")),
+                                _=cancel=>Err(SessionIssue::SignIn(tr::cancelled())),
                                 res=a.authenticate(settings,true)=>res,
                             };
                             if let Err(issue) = result {

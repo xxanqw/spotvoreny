@@ -62,6 +62,82 @@ impl Theme {
     }
 }
 
+pub(super) fn preview(
+    words: &account::Words,
+    current: Option<usize>,
+    cover: Option<u32>,
+    width: f32,
+    cx: &Cx,
+) -> Div {
+    let bg = words
+        .colors
+        .map(|c| c.background)
+        .or_else(|| cover.map(|c| c >> 8))
+        .unwrap_or(0x314453);
+    let theme = Theme::new(bg, words.colors);
+    let start = current
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(words.lines.len().saturating_sub(3));
+    let mut body = clickable("preview-text", Cmd::Lyrics, cx)
+        .debug_selector(|| "preview-text".into())
+        .flex_col()
+        .items_start()
+        .w_full()
+        .gap(px(7.));
+    for (i, (_, text)) in words.lines.iter().enumerate().skip(start).take(3) {
+        let color = if words.synced {
+            theme.line(i, current)
+        } else {
+            theme.active
+        };
+        body = body.child(
+            bold(
+                if text.is_empty() {
+                    "♪".to_owned()
+                } else {
+                    text.clone()
+                },
+                (width * 0.057).clamp(15., 20.),
+                color,
+            )
+            .debug_selector(move || format!("preview-line-{i}"))
+            .w_full()
+            .whitespace_normal()
+            .line_clamp(2),
+        );
+    }
+    col()
+        .mx(px(16.))
+        .mb(px(16.))
+        .rounded(px(8.))
+        .bg(rgb(bg))
+        .p(px(16.))
+        .pt(px(10.))
+        .gap(px(9.))
+        .flex_none()
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(bold(tr::lyrics(), 15., theme.active))
+                .child(
+                    button(
+                        "expand-preview",
+                        "open-panel",
+                        16.,
+                        theme.active,
+                        Cmd::SideLyrics,
+                        cx,
+                    )
+                    .rounded_full()
+                    .debug_selector(|| "expand-preview".into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::expand_lyrics())).into()),
+                ),
+        )
+        .child(body)
+}
+
 #[derive(Default)]
 pub(crate) struct LyricMotion {
     background: Option<(u32, u32, Instant)>,
@@ -148,15 +224,7 @@ impl Spot {
     ) -> Div {
         let l = self.live.as_mut().unwrap();
         let words = l.words.as_ref().unwrap();
-        let time = l.status.millis(self.player.playing).unwrap_or_default();
-        let index = if words.synced {
-            words
-                .lines
-                .partition_point(|(start, _)| *start <= time)
-                .checked_sub(1)
-        } else {
-            None
-        };
+        let index = l.current_line(&self.player);
         let motion = &mut self.lyric_motion;
         let now = Instant::now();
         if l.last_line != index {
@@ -174,7 +242,11 @@ impl Spot {
         if auto && !motion.paused {
             motion.follow(index.unwrap_or(0), now, window);
         }
-        let font = (width * 0.035).clamp(23., 38.);
+        let font = if !l.full_lyrics {
+            (width * 0.063).clamp(17., 23.)
+        } else {
+            (width * 0.035).clamp(23., 38.)
+        };
         let mut list = col()
             .id("lyric-lines")
             .track_scroll(&motion.scroll)
@@ -257,7 +329,7 @@ fn resume_button(cx: &Cx, theme: Theme) -> Stateful<Div> {
         .bg(rgb(theme.active))
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
-        .child(bold("До поточного рядка", 13., theme.background))
+        .child(bold(tr::current_line(), 13., theme.background))
         .on_click(cx.listener(|s, _, _, cx| {
             s.lyric_motion.resume();
             cx.notify();

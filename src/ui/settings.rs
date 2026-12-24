@@ -137,6 +137,27 @@ fn connection(
 }
 
 impl Spot {
+    pub(super) fn language_picker(&self, cx: &Cx) -> Div {
+        use tr::Language::*;
+        let mut picker = row().flex_none().gap(px(6.));
+        for (id, language, name) in [
+            ("language-uk", Uk, "Українська"),
+            ("language-en", En, "English"),
+        ] {
+            picker = picker.child(
+                pill(
+                    id,
+                    name,
+                    self.player.prefs.settings.language == language,
+                    Cmd::SetLanguage(language),
+                    cx,
+                )
+                .debug_selector(move || id.into()),
+            );
+        }
+        picker
+    }
+
     pub(super) fn settings(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         let inset = ((width - 784.) * 0.5).max(if width < 600. { 16. } else { 28. });
         let inner = width - 2. * inset;
@@ -148,13 +169,13 @@ impl Spot {
             .border_b_1()
             .border_color(rgb(0x333333));
         for (tab, id, title) in [
-            (SettingsTab::General, "settings-general", "Загальні"),
+            (SettingsTab::General, "settings-general", tr::general()),
             (
                 SettingsTab::Visualizer,
                 "settings-visualizer",
-                "Візуалізатор",
+                tr::visualizer(),
             ),
-            (SettingsTab::Keyboard, "settings-keyboard", "Клавіатура"),
+            (SettingsTab::Keyboard, "settings-keyboard", tr::keyboard()),
         ] {
             let selected = self.settings_tab == tab;
             tabs = tabs.child(
@@ -190,7 +211,7 @@ impl Spot {
                     .px(px(inset))
                     .pt(px(if short { 12. } else { 25. }))
                     .gap(px(6.))
-                    .child(bold("Налаштування", if short { 24. } else { 30. }, INK))
+                    .child(bold(tr::settings(), if short { 24. } else { 30. }, INK))
                     .child(tabs),
             );
         // Independent scroll positions keep switching tabs from displacing the form.
@@ -232,7 +253,7 @@ impl Spot {
 
     fn connections(&self, width: f32, cx: &Cx) -> Div {
         let live = self.live.as_ref();
-        let name = live.map_or("Деморежим", |l| {
+        let name = live.map_or(tr::demo_mode(), |l| {
             if l.profile.is_empty() {
                 "Spotify"
             } else {
@@ -254,9 +275,9 @@ impl Spot {
                     .child(bold(name.to_owned(), 17., INK))
                     .child(label(
                         if live.is_some() {
-                            "Обліковий запис Spotify"
+                            tr::spotify_account()
                         } else {
-                            "Локальна медіатека"
+                            tr::local_library()
                         },
                         13.,
                         SUB,
@@ -269,17 +290,13 @@ impl Spot {
                 .when(!l.profile.is_empty(), |s| {
                     s.child(action_button(
                         "renew",
-                        if l.busy {
-                            "Скасувати"
-                        } else {
-                            "Оновити доступ"
-                        },
+                        if l.busy { tr::cancel() } else { tr::renew() },
                         Cmd::Reauthorize,
                         cx,
                     ))
                 })
                 .when(!l.busy, |s| {
-                    s.child(action_button("logout-page", "Вийти", Cmd::Logout, cx))
+                    s.child(action_button("logout-page", tr::logout(), Cmd::Logout, cx))
                 });
             identity = identity
                 .when(width < 530., |s| s.flex_wrap())
@@ -291,18 +308,23 @@ impl Spot {
             if let Some(l) = live {
                 if connected {
                     if l.status.name.is_empty() || l.status.name == "Soloist" {
-                        "Підключено"
+                        tr::connected()
                     } else {
                         &l.status.name
                     }
                 } else {
-                    "Не підключено"
+                    tr::not_connected()
                 }
             } else {
-                "Демонстраційний плеєр"
+                tr::demo_player()
             },
             connected,
-            action_button("settings-device", "Пристрої", Cmd::Open(Popup::Device), cx),
+            action_button(
+                "settings-device",
+                tr::devices(),
+                Cmd::Open(Popup::Device),
+                cx,
+            ),
         ));
         if let Some(l) = live
             && !l.profile.is_empty()
@@ -313,29 +335,26 @@ impl Spot {
                     "album",
                     "librespot",
                     if l.metadata_ready {
-                        "Підключено"
+                        tr::connected()
                     } else {
-                        "Не підключено"
+                        tr::not_connected()
                     },
                     l.metadata_ready,
                     action_button(
                         "link-session",
                         if l.busy {
-                            "Скасувати"
+                            tr::cancel()
                         } else if l.metadata_ready {
-                            "Перепідключити"
+                            tr::reconnect()
                         } else {
-                            "Підключити"
+                            tr::connect()
                         },
                         Cmd::LinkSession,
                         cx,
                     ),
                 ))
                 .when(!l.metadata_ready, |s| {
-                    s.child(
-                        note("Для міксів, DJ і текстів пісень увійди в той самий акаунт Spotify.")
-                            .mb(px(10.)),
-                    )
+                    s.child(note(tr::connect_hint()).mb(px(10.)))
                 });
         }
         group
@@ -361,39 +380,39 @@ impl Spot {
             .child(heading("Soloist"))
             .when(!info.is_empty(), |el| el.child(note(info)))
             .child(group(
-                "Персональний API-ключ",
+                tr::personal_key(),
                 row()
                     .flex_wrap()
                     .gap(px(8.))
                     .child(action_button(
                         "settings-key-open",
-                        "Отримати ключ ↗",
+                        tr::get_key_link(),
                         Cmd::Dashboard,
                         cx,
                     ))
                     .child(action_button(
                         "settings-key-paste",
-                        "Вставити ключ із буфера",
+                        tr::paste_key(),
                         Cmd::PasteKey,
                         cx,
                     )),
             ))
             .child(divider())
             .child(group(
-                "Керування плеєром",
+                tr::controls(),
                 row()
                     .flex_wrap()
                     .gap(px(8.))
                     .child(action_button(
                         "settings-update",
-                        "Перевірити оновлення",
+                        tr::check_updates(),
                         Cmd::Update,
                         cx,
                     ))
                     .when(engine::directory().join("enabled").exists(), |el| {
                         el.child(action_button(
                             "settings-restart",
-                            "Перезапустити",
+                            tr::restart(),
                             Cmd::Restart,
                             cx,
                         ))
@@ -402,21 +421,32 @@ impl Spot {
     }
 
     fn appearance(&self, cx: &Cx) -> Div {
-        let p = self.player.prefs.settings;
+        let p = &self.player.prefs.settings;
         card()
-            .child(heading("Вигляд"))
+            .child(heading(tr::appearance()))
             .child(toggle(
                 "dense-setting",
-                "Компактний список треків",
+                tr::compact_list(),
                 "",
                 p.dense,
                 Cmd::Dense,
                 cx,
             ))
             .child(divider())
+            .child(
+                row()
+                    .w_full()
+                    .py(px(9.))
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(label(tr::language(), 15., INK))
+                    .child(self.language_picker(cx)),
+            )
+            .child(divider())
             .child(toggle(
                 "fold-setting",
-                "Згорнути медіатеку",
+                tr::collapse_library(),
                 "",
                 p.folded,
                 Cmd::Fold,
@@ -424,8 +454,17 @@ impl Spot {
             ))
             .child(divider())
             .child(toggle(
+                "now-setting",
+                tr::now_playing_panel(),
+                tr::panel_hint(),
+                !p.disable_now_playing,
+                Cmd::ToggleNowPlaying,
+                cx,
+            ))
+            .child(divider())
+            .child(toggle(
                 "scroll-setting",
-                "Плавне прокручування коліщатком",
+                tr::smooth_scrolling(),
                 "",
                 !p.instant_scroll,
                 Cmd::ScrollMode,
@@ -435,7 +474,7 @@ impl Spot {
                 s.child(divider()).child(toggle(
                     "canvas-setting",
                     "Spotify Canvas",
-                    "Показувати відео в панелі «Зараз грає».",
+                    tr::canvas_hint(),
                     !p.disable_canvas,
                     Cmd::ToggleCanvas,
                     cx,
@@ -443,10 +482,26 @@ impl Spot {
             })
     }
     fn lyric_settings(&self, cx: &Cx) -> Div {
-        let p = self.player.prefs.settings;
-        card().child(heading("Тексти пісень"))
-            .child(toggle("sync-setting","Стежити за поточним рядком","",!p.manual_lyrics,Cmd::FollowLyrics,cx))
-            .child(divider()).child(toggle("source-setting","Шукати тексти на LRCLIB","Якщо Spotify не надав текст, LRCLIB отримає назву треку, виконавця, альбом і тривалість.",!p.disable_lrclib,Cmd::LyricSource,cx))
+        let p = &self.player.prefs.settings;
+        card()
+            .child(heading(tr::lyrics_settings()))
+            .child(toggle(
+                "sync-setting",
+                tr::follow_line(),
+                "",
+                !p.manual_lyrics,
+                Cmd::FollowLyrics,
+                cx,
+            ))
+            .child(divider())
+            .child(toggle(
+                "source-setting",
+                tr::lrclib(),
+                tr::lrclib_hint(),
+                !p.disable_lrclib,
+                Cmd::LyricSource,
+                cx,
+            ))
     }
 }
 
@@ -487,22 +542,22 @@ fn shortcuts() -> Div {
         .flex_none()
         .gap(px(14.))
         .child(shortcut_group(
-            "Відтворення",
+            tr::playback(),
             &[
-                ("Пауза або відтворення", &["Пробіл"]),
-                ("Перемотати на 5 секунд", &["← / →"]),
-                ("Попередній або наступний трек", &["Ctrl", "← / →"]),
-                ("Змінити гучність", &["Ctrl", "↑ / ↓"]),
+                (tr::play_pause(), &[tr::space()]),
+                (tr::seek(), &["← / →"]),
+                (tr::skip(), &["Ctrl", "← / →"]),
+                (tr::change_volume(), &["Ctrl", "↑ / ↓"]),
             ],
         ))
         .child(shortcut_group(
-            "Навігація",
+            tr::navigation(),
             &[
-                ("Пошук", &["Ctrl", "K"]),
-                ("Черга", &["Q"]),
-                ("Налаштування", &["Ctrl", ","]),
-                ("Оновити список треків", &["Ctrl", "R"]),
-                ("Закрити панель або меню", &["Esc"]),
+                (tr::search(), &["Ctrl", "K"]),
+                (tr::queue(), &["Q"]),
+                (tr::settings(), &["Ctrl", ","]),
+                (tr::refresh_tracks(), &["Ctrl", "R"]),
+                (tr::close_panel(), &["Esc"]),
             ],
         ))
 }

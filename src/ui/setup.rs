@@ -73,7 +73,7 @@ fn field(
                             .debug_selector(|| "copy-redirect".into())
                             .h_full()
                             .flex_none()
-                            .child(bold("Копіювати", 13., GREEN).hover_underline(None)),
+                            .child(bold(tr::copy(), 13., GREEN).hover_underline(None)),
                     )
                 }),
         )
@@ -135,26 +135,23 @@ impl Spot {
             .w(px(left))
             .overflow_hidden()
             .child(gradient(153., 0x092e22ff, 0x04100eff))
-            .child(intro::artwork())
             .child(
                 row()
                     .px(px(20.))
                     .h(px(BAR))
                     .gap(px(10.))
-                    .child(
-                        icon("Spotvoreny-Mark-White.svg", intro::ICON, INK)
-                            .when(self.intro.is_some(), |s| s.invisible()),
-                    )
+                    .child(icon("Spotvoreny-Mark-White.svg", intro::ICON, INK))
                     .child(bold("Spotvoreny", 20., INK)),
             )
-            .child(space())
+            .child(intro::artwork())
             .child(
                 col()
                     .pl(px(if compact { 24. } else { 42. }))
                     .pb(px(if compact { 24. } else { 45. }))
                     .gap(px(14.))
-                    .child(step(1, "Акаунт Spotify"))
-                    .child(step(2, "Звук і тексти")),
+                    .child(step(1, tr::account()))
+                    .child(step(2, tr::audio_lyrics()))
+                    .child(self.language_picker(cx).mt(px(12.))),
             );
         let mut form = col()
             .w_full()
@@ -166,7 +163,7 @@ impl Spot {
             && let Some(issue) = live.issue
         {
             form = form
-                .child(heading("Сеанс Spotify"))
+                .child(heading(tr::session()))
                 .child(note(issue.message()))
                 .when_some(self.web.error, |el, msg| {
                     el.child(note(msg).text_color(rgb(0xff9b93)))
@@ -174,9 +171,9 @@ impl Spot {
                 .child(primary(
                     "retry-session",
                     if live.retrying {
-                        "Підключаємося…"
+                        tr::connecting()
                     } else {
-                        "Спробувати зараз"
+                        tr::try_now()
                     },
                     Cmd::RetrySession,
                     compact,
@@ -186,12 +183,12 @@ impl Spot {
                     row()
                         .gap(px(12.))
                         .child(
-                            pill("restore-login", "Увійти знову", false, Cmd::Reauthorize, cx)
+                            pill("restore-login", tr::relogin(), false, Cmd::Reauthorize, cx)
                                 .debug_selector(|| "restore-login".into()),
                         )
                         .child(pill(
                             "other-app",
-                            "Змінити дані",
+                            tr::edit_details(),
                             false,
                             Cmd::CancelLogin,
                             cx,
@@ -199,15 +196,9 @@ impl Spot {
                 );
         } else if restoring || (account && live.busy) {
             let (title, message) = if restoring && live.issue.is_none() {
-                (
-                    "Відновлюємо сеанс",
-                    "Перевіряємо збережений вхід у Spotify.",
-                )
+                (tr::restoring(), tr::checking_login())
             } else {
-                (
-                    "Підтвердь вхід",
-                    "Дозволь доступ у браузері й повернись сюди. Налаштування продовжиться автоматично.",
-                )
+                (tr::confirm(), tr::confirm_hint())
             };
             form = form
                 .child(heading(title))
@@ -217,27 +208,20 @@ impl Spot {
                 })
                 .child(row().child(pill(
                     "cancel-login",
-                    "Скасувати",
+                    tr::cancel(),
                     false,
                     Cmd::CancelLogin,
                     cx,
                 )));
         } else if account {
             form = form
-                .child(heading("Вхід у Spotify"))
-                .child(
-                    col()
-                        .gap(px(4.))
-                        .child(note(
-                            "Створи застосунок і скопіюй його дані з панелі розробника.",
-                        ))
-                        .child(link(
-                            "api-dashboard",
-                            "Spotify Dashboard",
-                            Cmd::WebDashboard,
-                            cx,
-                        )),
-                )
+                .child(heading(tr::spotify_login()))
+                .child(col().gap(px(4.)).child(note(tr::create_app())).child(link(
+                    "api-dashboard",
+                    "Spotify Dashboard",
+                    Cmd::WebDashboard,
+                    cx,
+                )))
                 .child(field("web-id", "Client ID", &self.web.id, compact))
                 .child(field(
                     "web-secret",
@@ -254,16 +238,14 @@ impl Spot {
                             &self.web.redirect,
                             compact,
                         ))
-                        .child(note(
-                            "Додай цю адресу до Redirect URIs у налаштуваннях застосунку.",
-                        )),
+                        .child(note(tr::redirect_hint())),
                 )
                 .when_some(self.web.error, |el, error| {
                     el.child(note(error).text_color(rgb(0xff9b93)))
                 })
                 .child(primary(
                     "authorize",
-                    "Увійти через Spotify",
+                    tr::login_with_spotify(),
                     Cmd::Authorize,
                     compact,
                     cx,
@@ -275,48 +257,45 @@ impl Spot {
                 row()
                     .gap(px(5.))
                     .child(icon("check", 15., GREEN))
-                    .child(bold("Підключено", 13., GREEN))
+                    .child(bold(tr::connected(), 13., GREEN))
             };
-            form = form
-                .child(heading("Звук і тексти"))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(px(10.))
-                        .child(avatar(&live.profile, &live.avatar, 32.))
-                        .child(bold(live.profile.clone(), 15., INK).flex_1().min_w_0())
-                        .when(!live.busy && !self.web.key_pending, |el| {
-                            el.child(
-                                clickable("switch-user", Cmd::Logout, cx)
-                                    .child(label("Змінити акаунт", 13., SUB).hover_underline(None)),
-                            )
-                        }),
-                )
-                .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(bold("Soloist", 19., INK))
-                        .when(status.logged_in, |el| el.child(ready()))
-                        .when(!status.connected && !external, |el| {
-                            el.child(link("get-key", "Отримати ключ", Cmd::Dashboard, cx))
-                        }),
-                );
+            form =
+                form.child(heading(tr::audio_lyrics()))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(10.))
+                            .child(avatar(&live.profile, &live.avatar, 32.))
+                            .child(bold(live.profile.clone(), 15., INK).flex_1().min_w_0())
+                            .when(!live.busy && !self.web.key_pending, |el| {
+                                el.child(clickable("switch-user", Cmd::Logout, cx).child(
+                                    label(tr::switch_account(), 13., SUB).hover_underline(None),
+                                ))
+                            }),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(bold("Soloist", 19., INK))
+                            .when(status.logged_in, |el| el.child(ready()))
+                            .when(!status.connected && !external, |el| {
+                                el.child(link("get-key", tr::get_key(), Cmd::Dashboard, cx))
+                            }),
+                    );
             form = if self.web.key_pending {
-                form.child(note("Налаштовуємо Soloist…"))
+                form.child(note(tr::soloist_setup()))
             } else if status.logged_in {
-                form.child(note("Можна відтворювати музику на цьому комп’ютері."))
+                form.child(note(tr::playable()))
             } else if status.connected {
-                form.child(note(
-                    "Відкрий Spotify та вибери Spotvoreny у списку пристроїв Spotify Connect.",
-                ))
+                form.child(note(tr::select_device()))
             } else if external {
-                form.child(note("Очікуємо з’єднання із зовнішнім Soloist."))
+                form.child(note(tr::external_soloist()))
             } else {
                 form.child(
                     col()
                         .gap(px(8.))
-                        .child(note("Введи ключ Soloist для відтворення музики."))
+                        .child(note(tr::key_hint()))
                         .when_some(self.web.key_error, |el, msg| {
                             el.child(note(msg).text_color(rgb(0xff9b93)))
                         })
@@ -326,12 +305,12 @@ impl Spot {
                                 .gap(px(8.))
                                 .child(div().flex_1().min_w_0().child(field(
                                     "soloist-key",
-                                    "API-ключ",
+                                    tr::api_key(),
                                     &self.web.soloist,
                                     true,
                                 )))
                                 .child(
-                                    pill("apply-key", "Підключити", false, Cmd::SetupKey, cx)
+                                    pill("apply-key", tr::connect(), false, Cmd::SetupKey, cx)
                                         .debug_selector(|| "apply-key".into())
                                         .mt(px(24.))
                                         .flex_none(),
@@ -351,9 +330,9 @@ impl Spot {
                                 pill(
                                     "link-session",
                                     if live.busy {
-                                        "Скасувати"
+                                        tr::cancel()
                                     } else {
-                                        "Підключити"
+                                        tr::connect()
                                     },
                                     false,
                                     Cmd::LinkSession,
@@ -364,11 +343,11 @@ impl Spot {
                         }),
                 )
                 .child(note(if live.busy {
-                    "Підтвердь доступ до того самого акаунта в браузері."
+                    tr::grant_hint()
                 } else if live.metadata_ready {
-                    "Доступ до персональних міксів і текстів пісень увімкнено."
+                    tr::access_enabled()
                 } else {
-                    "Увійди в той самий акаунт для персональних міксів і текстів пісень."
+                    tr::session_hint()
                 }))
                 .when_some(self.web.error, |el, msg| {
                     el.child(note(msg).text_color(rgb(0xff9b93)))
@@ -376,7 +355,7 @@ impl Spot {
                 .when(!live.busy && !self.web.key_pending, |el| {
                     el.child(primary(
                         "finish-setup",
-                        "Відкрити Spotvoreny",
+                        tr::open_app(),
                         Cmd::FinishSetup,
                         compact,
                         cx,

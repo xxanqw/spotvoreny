@@ -32,7 +32,7 @@ pub struct TextInput {
     masked: bool,
     focus_handle: FocusHandle,
     pub content: SharedString,
-    placeholder: SharedString,
+    placeholder: fn() -> &'static str,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -42,7 +42,7 @@ pub struct TextInput {
 }
 
 impl TextInput {
-    pub fn masked(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+    pub fn masked(placeholder: fn() -> &'static str, cx: &mut Context<Self>) -> Self {
         Self {
             masked: true,
             ..Self::new(placeholder, cx)
@@ -476,7 +476,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0xb4b4bf).into())
+            ((input.placeholder)().into(), rgb(0xb4b4bf).into())
         } else {
             (content, style.color)
         };
@@ -635,12 +635,12 @@ impl Focusable for TextInput {
 }
 
 impl TextInput {
-    pub fn new(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+    pub fn new(placeholder: fn() -> &'static str, cx: &mut Context<Self>) -> Self {
         Self {
             masked: false,
             focus_handle: cx.focus_handle(),
             content: "".into(),
-            placeholder: placeholder.into(),
+            placeholder,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,

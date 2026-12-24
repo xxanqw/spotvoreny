@@ -1,5 +1,6 @@
 //! One mixed request per query. Tabs share its first page and page independently.
 use super::*;
+use crate::i18n as tr;
 use account::{art, items, string};
 use serde_json::Value;
 
@@ -29,14 +30,14 @@ impl Tab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "Усе",
-            Self::Tracks => "Треки",
-            Self::Artists => "Виконавці",
-            Self::Albums => "Альбоми",
-            Self::Playlists => "Плейлісти",
-            Self::Shows => "Подкасти",
-            Self::Episodes => "Епізоди",
-            Self::Books => "Аудіокниги",
+            Self::All => tr::all(),
+            Self::Tracks => tr::tracks(),
+            Self::Artists => tr::artists(),
+            Self::Albums => tr::albums(),
+            Self::Playlists => tr::playlists(),
+            Self::Shows => tr::podcasts(),
+            Self::Episodes => tr::episodes(),
+            Self::Books => tr::audiobooks(),
         }
     }
 
@@ -127,7 +128,7 @@ impl Batch {
                 self.tracks.push(Track {
                     uri,
                     title: name,
-                    artist: v["show"]["name"].as_str().unwrap_or("Епізод").into(),
+                    artist: v["show"]["name"].as_str().unwrap_or(tr::episode()).into(),
                     album: string(&v["release_date"]),
                     image: art(&v["images"]),
                     seconds: (v["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1) as u32,
@@ -135,7 +136,7 @@ impl Batch {
                 });
                 return;
             }
-            "artist" => (Kind::Artist, "Виконавець".into()),
+            "artist" => (Kind::Artist, tr::artist().into()),
             "album" => {
                 let year = v["release_date"]
                     .as_str()
@@ -204,6 +205,7 @@ pub struct Results {
     pub term: String,
     pub tab: Tab,
     groups: [Vec<Id>; 8],
+    pub strips: [scroll::Strip; 8],
     pub best: Option<(Tab, Id)>,
     next: [Option<usize>; 8],
     pub pending: Option<Query>,
@@ -230,7 +232,10 @@ impl Results {
     }
 
     pub fn more(&self) -> bool {
-        self.next[self.tab as usize].is_some()
+        self.has_more(self.tab)
+    }
+    pub fn has_more(&self, tab: Tab) -> bool {
+        self.next[tab as usize].is_some()
     }
 
     pub fn remember(&mut self) {
@@ -277,6 +282,7 @@ impl Results {
             return;
         }
         self.pending = None;
+        let old_len = self.ids(q.tab).len();
         for t in batch.tracks {
             let tab = if t.uri.starts_with("spotify:episode:") {
                 Tab::Episodes
@@ -292,7 +298,8 @@ impl Results {
             self.next = batch.next;
             self.rank(p, &batch.best);
         } else {
-            self.next[q.tab as usize] = batch.next[q.tab as usize];
+            self.next[q.tab as usize] =
+                batch.next[q.tab as usize].filter(|_| self.ids(q.tab).len() > old_len);
         }
     }
 
@@ -351,7 +358,7 @@ impl Spot {
             {
                 self.find.local(&self.player, self.live.is_some());
             } else if self.find.term.chars().count() > 250 {
-                self.find.error = Some("Скороти запит до 250 символів");
+                self.find.error = Some(tr::query_too_long());
             } else {
                 self.find.pending = Some(Query {
                     term: self.find.term.clone(),
@@ -377,10 +384,13 @@ impl Spot {
     }
 
     pub(super) fn load_search(&mut self) {
+        self.load_search_tab(self.find.tab);
+    }
+
+    pub(super) fn load_search_tab(&mut self, tab: Tab) {
         if self.find.pending.is_some() || self.find.term.chars().count() > 250 {
             return;
         }
-        let tab = self.find.tab;
         self.find.error = None;
         self.find.serial = self.find.serial.wrapping_add(1);
         self.find.pending = Some(Query {

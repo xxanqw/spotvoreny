@@ -312,12 +312,12 @@ impl Spot {
             Edit::Palette(colors) => style.set(colors),
             Edit::Add(append) => {
                 let Some(color) = parse_color(&self.color_input.read(cx).content) else {
-                    self.message("Введи колір у форматі #RRGGBB");
+                    self.message(tr::invalid_hex());
                     return;
                 };
                 if append {
                     if count >= STOPS {
-                        self.message("У градієнті може бути до 8 кольорів");
+                        self.message(tr::gradient_full());
                         return;
                     }
                     style.colors[count] = color;
@@ -392,22 +392,22 @@ impl Spot {
         let prefs = self.player.prefs.settings.visualizer;
         let mode = segments(
             [
-                ("vis-off", "Вимк.", Edit::Mode(Mode::Off)),
-                ("vis-bars", "Спектр", Edit::Mode(Mode::Spectrum)),
-                ("vis-wave", "Хвиля", Edit::Mode(Mode::Wave)),
+                ("vis-off", tr::off(), Edit::Mode(Mode::Off)),
+                ("vis-bars", tr::spectrum(), Edit::Mode(Mode::Spectrum)),
+                ("vis-wave", tr::wave(), Edit::Mode(Mode::Wave)),
             ],
             cx,
             |edit| matches!(edit,Edit::Mode(m) if m==prefs.mode),
         );
         let enabled = prefs.mode != Mode::Off;
-        let basic = card().child(control("Режим", mode)).when(enabled, |s| {
+        let basic = card().child(control(tr::mode(), mode)).when(enabled, |s| {
             s.child(divider()).child(control(
-                "Яскравість",
+                tr::brightness(),
                 segments(
                     [
-                        ("vis-low", "М’яко", Edit::Strength(1)),
-                        ("vis-normal", "Звичайно", Edit::Strength(2)),
-                        ("vis-high", "Яскраво", Edit::Strength(3)),
+                        ("vis-low", tr::soft(), Edit::Strength(1)),
+                        ("vis-normal", tr::normal(), Edit::Strength(2)),
+                        ("vis-high", tr::bright(), Edit::Strength(3)),
                     ],
                     cx,
                     |edit| matches!(edit,Edit::Strength(v) if v==prefs.strength),
@@ -420,10 +420,7 @@ impl Spot {
                 .child(self.color_settings(prefs, width, cx))
                 .child(self.rate_settings(cx));
         }
-        body.child(
-            note("У плеєрі візуалізатор реагує на локальний звук Soloist через PipeWire.")
-                .px(px(4.)),
-        )
+        body.child(note(tr::visualizer_hint()).px(px(4.)))
     }
 
     fn rate_settings(&self, cx: &Cx) -> Div {
@@ -466,7 +463,7 @@ impl Spot {
                     .w_full()
                     .mt(px(9.))
                     .justify_between()
-                    .child(bold("Частота кадрів", 16., INK))
+                    .child(bold(tr::frame_rate(), 16., INK))
                     .child(
                         row()
                             .gap(px(8.))
@@ -493,13 +490,13 @@ impl Spot {
         use settings::{action_button, card, divider, note};
         let source = segments(
             [
-                ("vis-art", "З обкладинки", Edit::Cover(true)),
-                ("vis-custom", "Власні кольори", Edit::Cover(false)),
+                ("vis-art", tr::cover_colors(), Edit::Cover(true)),
+                ("vis-custom", tr::custom_colors(), Edit::Cover(false)),
             ],
             cx,
             |edit| matches!(edit,Edit::Cover(v) if v==prefs.cover),
         );
-        let mut group = card().child(control("Кольори", source));
+        let mut group = card().child(control(tr::colors(), source));
         if prefs.cover {
             return group;
         }
@@ -568,21 +565,17 @@ impl Spot {
                 .py(px(14.))
                 .gap(px(12.))
                 .flex_none()
-                .child(bold("Готові градієнти", 14., INK))
+                .child(bold(tr::presets(), 14., INK))
                 .child(presets)
                 .child(
                     row()
                         .h(px(34.))
                         .justify_between()
-                        .child(bold(
-                            format!("Палітра · {} з {STOPS}", prefs.stops().len()),
-                            14.,
-                            INK,
-                        ))
+                        .child(bold(tr::palette(prefs.stops().len(), STOPS), 14., INK))
                         .when(prefs.stops().len() > 1, |s| {
                             s.child(action_button(
                                 "vis-reverse",
-                                "Розвернути",
+                                tr::reverse(),
                                 Cmd::Visual(Edit::Reverse),
                                 cx,
                             ))
@@ -604,18 +597,16 @@ impl Spot {
                                 .rounded_full()
                                 .bg(rgb(INK))
                                 .hover(|s| s.bg(rgb(0xe4e4e4)))
-                                .child(bold("+ Додати", 13., SIDE)),
+                                .child(bold(tr::add_color(), 13., SIDE)),
                         )
                         .child(action_button(
                             "vis-single",
-                            "Один колір",
+                            tr::one_color(),
                             Cmd::Visual(Edit::Add(false)),
                             cx,
                         )),
                 )
-                .child(note(
-                    "Введи HEX-код. «Один колір» замінить ним усю палітру.",
-                )),
+                .child(note(tr::hex_hint())),
         );
         group
     }
@@ -742,7 +733,7 @@ impl Render for Preview {
             .debug_selector(|| "vis-preview".into());
         if !enabled {
             return body.flex().items_center().justify_center().child(label(
-                "Візуалізатор вимкнено",
+                tr::visualizer_disabled(),
                 14.,
                 SUB,
             ));
@@ -777,7 +768,7 @@ impl Render for Preview {
                         } else {
                             GREEN
                         })))
-                        .child(bold(format!("Демо · {} FPS", style.frame_rate()), 12., INK)),
+                        .child(bold(tr::demo_fps(style.frame_rate()), 12., INK)),
                 )
                 .child(
                     row()
@@ -793,9 +784,9 @@ impl Render for Preview {
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
                                 Tip(if paused {
-                                    "Продовжити демо"
+                                    tr::resume_demo()
                                 } else {
-                                    "Призупинити демо"
+                                    tr::pause_demo()
                                 })
                             })
                             .into()
@@ -897,7 +888,7 @@ mod tests {
             let percent = f32::from(fps - 15) / 225.;
             assert_eq!(Style::from_fraction(percent), fps);
             settings.visualizer.fps = fps;
-            let stored = serde_json::to_value(settings).unwrap();
+            let stored = serde_json::to_value(&settings).unwrap();
             let restored: Settings = serde_json::from_value(stored).unwrap();
             assert_eq!(restored.visualizer.frame_rate(), fps);
         }
@@ -939,7 +930,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.visualizer.set(&[0xff0000, 0x00ff00, 0x0000ff]);
         let result: Settings =
-            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
         assert_eq!(result.visualizer, settings.visualizer);
         let stops = result.visualizer.stops();
         assert_eq!(sample(stops, 0.), 0xff0000);

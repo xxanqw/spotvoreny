@@ -91,11 +91,16 @@ impl Spot {
     pub(super) fn sync_canvas(&mut self, window: &Window, cx: &mut Cx) {
         let open = self.web.stage == Setup::Player
             && !self.queue
-            && (self.demo_now
-                || self
-                    .live
-                    .as_ref()
-                    .is_some_and(|l| l.panel == Some(live::Panel::Artist)));
+            && !self.player.prefs.settings.disable_now_playing
+            && !self.live.as_ref().is_some_and(|l| l.full_lyrics);
+        if self.web.stage == Setup::Player
+            && let Some(l) = &mut self.live
+        {
+            l.sync_details(&self.player, open);
+            if open && !l.side_lyrics {
+                l.last_line = l.current_line(&self.player);
+            }
+        }
         let track = open.then_some(self.player.current);
         if self.now_track != track {
             self.motion[Pane::Now as usize].reset();
@@ -103,7 +108,8 @@ impl Spot {
         }
         let uri = &self.player.track().uri;
         let live = self.live.as_ref().filter(|l| {
-            open && l.metadata_ready
+            open && !l.side_lyrics
+                && l.metadata_ready
                 && !self.player.prefs.settings.disable_canvas
                 && account::track_id(uri).is_some()
         });
@@ -211,14 +217,8 @@ impl Spot {
                     .debug_selector(|| "save-current".into())
                     .rounded_full()
                     .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            Tip(if liked {
-                                "Прибрати з уподобаних"
-                            } else {
-                                "Вподобати"
-                            })
-                        })
-                        .into()
+                        cx.new(|_| Tip(if liked { tr::unlike() } else { tr::like() }))
+                            .into()
                     }),
                 )
             });
@@ -256,6 +256,32 @@ impl Spot {
             .w_full()
             .pb(px(16.))
             .child(hero);
+        if let Some(l) = &self.live
+            && !episode
+        {
+            if let Some(words) = l.words.as_ref().filter(|w| !w.lines.is_empty()) {
+                let tone = if words.colors.is_none() {
+                    cover_tone(track_image(t, 300.), t.art, true, window, cx)
+                } else {
+                    None
+                };
+                content = content.child(lyric::preview(words, l.last_line, tone, width, cx));
+            } else if l.loading {
+                content = content.child(
+                    col()
+                        .mx(px(16.))
+                        .mb(px(16.))
+                        .p(px(16.))
+                        .flex_none()
+                        .gap(px(14.))
+                        .rounded(px(8.))
+                        .bg(rgb(0x202020))
+                        .child(skeleton::line(0.5, 15.))
+                        .child(skeleton::line(0.85, 16.))
+                        .child(skeleton::line(0.65, 16.)),
+                );
+            }
+        }
         if let Some(card) = self.live.as_ref().and_then(|l| l.card.as_ref()) {
             if !episode && (!card.name.is_empty() || !t.artist.is_empty()) {
                 content = content.child(artist_card(card, &t.artist, width - 32., cx));
@@ -268,11 +294,11 @@ impl Spot {
                     .gap(px(14.))
                     .bg(rgb(0x242424))
                     .rounded(px(8.))
-                    .child(bold("Учасники запису", 16., INK));
+                    .child(bold(tr::credits(), 16., INK));
                 for (name, role) in &card.credits {
                     credits =
                         credits.child(col().child(label(name.clone(), 15., INK)).child(label(
-                            role.clone(),
+                            tr::credit(role).to_owned(),
                             13.,
                             SUB,
                         )));
@@ -284,7 +310,7 @@ impl Spot {
             && self
                 .live
                 .as_ref()
-                .is_some_and(|l| l.loading && l.card.is_none())
+                .is_some_and(|l| l.artist_loading && l.card.is_none())
         {
             content = content.child(
                 col()
@@ -294,7 +320,7 @@ impl Spot {
                     .bg(rgb(0x1f1f1f))
                     .rounded(px(8.))
                     .gap(px(14.))
-                    .child(bold("Про виконавця", 16., INK))
+                    .child(bold(tr::about_artist(), 16., INK))
                     .child(skeleton::block(40.).size(px(80.)))
                     .child(skeleton::line(0.6, 15.))
                     .child(skeleton::line(0.82, 12.))
@@ -308,12 +334,11 @@ impl Spot {
             .left(px(8.))
             .right(px(16.))
             .child(
-                button("hide", "hide-panel", 18., INK, Cmd::Artist, cx)
-                    .debug_selector(|| "hide-now".into())
-                    .rounded_full()
-                    .tooltip(|_, cx| cx.new(|_| Tip("Закрити панель")).into()),
+                bold(tr::now_playing(), 15., INK)
+                    .pl(px(8.))
+                    .flex_1()
+                    .min_w_0(),
             )
-            .child(space())
             .when(valid, |el| {
                 el.child(
                     button(
@@ -326,14 +351,14 @@ impl Spot {
                     )
                     .debug_selector(|| "now-options".into())
                     .rounded_full()
-                    .tooltip(|_, cx| cx.new(|_| Tip("Інші дії")).into()),
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::actions())).into()),
                 )
             })
             .child(
                 button("expand-now", "open-panel", 17., INK, Cmd::Large, cx)
                     .debug_selector(|| "expand-now".into())
                     .rounded_full()
-                    .tooltip(|_, cx| cx.new(|_| Tip("Розгорнути")).into()),
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::expand())).into()),
             );
         let weak = cx.weak_entity();
         let fade_start = if video.is_some() { height - 200. } else { 0. };
@@ -363,9 +388,7 @@ impl Spot {
                         .opacity(((m.y - fade_start) / 32.).clamp(0., 1.)),
                 )
             })
-            .child(buttons.when(video.is_none(), |el| {
-                el.opacity(0.).group_hover("now-panel", |s| s.opacity(1.))
-            }))
+            .child(buttons)
             .child(thumb(m, h, Pane::Now, cx));
         panel(width).occlude().child(view)
     }
@@ -451,7 +474,7 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
                 .debug_selector(|| "now-avatar".into()),
         );
     }
-    let title = bold("Про виконавця", 16., INK)
+    let title = bold(tr::about_artist(), 16., INK)
         .absolute()
         .top(px(16.))
         .left(px(16.))
@@ -474,7 +497,7 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
                         .child(bold(name.to_owned(), 16., INK).hover_underline(None)),
                 )
                 .when(!card.stats.is_empty(), |el| {
-                    el.child(label(card.stats.clone(), 14., SUB))
+                    el.child(label(tr::artist_stats(&card.stats), 14., SUB))
                 })
                 .when(!card.bio.is_empty(), |el| {
                     el.child(

@@ -1,3 +1,4 @@
+use crate::i18n as tr;
 use crate::{
     account::valid,
     model::{Id, Page, Player},
@@ -74,7 +75,7 @@ impl crate::Spot {
         cx: &mut gpui::Context<Self>,
     ) {
         if url.is_empty() {
-            self.message("Посилання порожнє");
+            self.message(tr::empty_link());
             return;
         }
         // GPUI 0.2.2 uses the last keyboard serial even for mouse clicks.
@@ -105,9 +106,9 @@ impl crate::Spot {
                         Ok(true) => s.message(message),
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
-                            s.message("Для надійного копіювання у Wayland встанови wl-clipboard");
+                            s.message(tr::install_clipboard());
                         }
-                        _ => s.message("Не вдалося скопіювати посилання"),
+                        _ => s.message(tr::copy_failed()),
                     }
                     cx.notify();
                 });

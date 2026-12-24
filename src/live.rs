@@ -6,11 +6,6 @@ use serde_json::{Value, json};
 use soloist::{Control, Event, command, with};
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Panel {
-    Artist,
-    Lyrics,
-}
 #[derive(Clone, Copy)]
 enum DjStart {
     Request,
@@ -34,7 +29,10 @@ pub struct Live {
     pub dj_jumping: bool,
     pub busy: bool,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    pub panel: Option<Panel>,
+    pub full_lyrics: bool,
+    pub side_lyrics: bool,
+    pub artist_loading: bool,
+    lyrics_requested: bool,
     pub card: Option<account::Card>,
     pub words: Option<account::Words>,
     pub loading: bool,
@@ -117,7 +115,10 @@ impl Live {
             busy: false,
             status: Default::default(),
             devices: Default::default(),
-            panel: None,
+            full_lyrics: false,
+            side_lyrics: false,
+            artist_loading: false,
+            lyrics_requested: false,
             words: None,
             card: None,
             loading: false,
@@ -147,7 +148,7 @@ impl Live {
         target: account::AddTo,
     ) -> &'static str {
         if self.adding {
-            return "Попереднє додавання ще триває";
+            return tr::adding_busy();
         }
         let items = match source {
             AddSource::Track(id) => account::AddItems::Track(p.tracks[id].uri.clone()),
@@ -159,17 +160,17 @@ impl Live {
                     _ => unreachable!(),
                 };
                 let Some(("playlist", id)) = crate::share::parts(uri) else {
-                    return "Немає доступу до плейліста";
+                    return tr::no_playlist_access();
                 };
                 account::AddItems::Playlist(id.into())
             }
-            _ => return "Немає доступу до плейліста",
+            _ => return tr::no_playlist_access(),
         };
         if self.api.send(Request::Add(items, target)).is_err() {
-            return "Немає з’єднання зі Spotify";
+            return tr::spotify_offline();
         }
         self.adding = true;
-        "Додаємо до плейліста…"
+        tr::adding()
     }
     pub fn list_id(&self, p: &Player, i: usize) -> String {
         p.prefs.playlists[i]
@@ -223,8 +224,8 @@ impl Live {
     }
     pub fn dj_progress(&self) -> Option<&'static str> {
         self.dj_pending.map(|state| match state {
-            DjStart::Request => "Запускаємо DJ…",
-            DjStart::Accepted(_) => "Очікуємо на відтворення DJ…",
+            DjStart::Request => tr::dj_starting(),
+            DjStart::Accepted(_) => tr::dj_waiting(),
         })
     }
 
@@ -246,23 +247,57 @@ impl Live {
     fn socket(&self, msg: Value) -> bool {
         self.status.logged_in && self.link.socket.try_send(msg).is_ok()
     }
-    fn details(&mut self, player: &Player) {
-        let t = player.track();
-        self.lyric_error = None;
+    pub fn current_line(&self, player: &Player) -> Option<usize> {
+        let words = self.words.as_ref().filter(|w| w.synced)?;
+        let time = self
+            .status
+            .millis(player.playing)
+            .unwrap_or(u64::from(player.position) * 1000);
+        words
+            .lines
+            .partition_point(|(start, _)| *start <= time)
+            .checked_sub(1)
+    }
+    pub fn reset_lyrics(&mut self) {
+        self.words = None;
         self.last_line = None;
+        self.lyric_error = None;
         self.loading = false;
-        if t.uri.is_empty() || (self.profile.is_empty() && self.panel != Some(Panel::Lyrics)) {
+        self.lyrics_requested = false;
+    }
+    fn reset_details(&mut self) {
+        self.card = None;
+        self.artist_loading = false;
+        self.reset_lyrics();
+    }
+    pub fn sync_details(&mut self, player: &Player, visible: bool) {
+        let t = player.track();
+        if t.uri.is_empty() || (!visible && !self.full_lyrics) {
             return;
         }
-        let request = match self.panel {
-            Some(Panel::Artist) => Request::Artist(t.uri.clone(), t.artist_id.clone()),
-            Some(Panel::Lyrics) => {
-                Request::Lyrics(t.clone(), !player.prefs.settings.disable_lrclib)
-            }
-            None => return,
-        };
-        self.loading = true;
-        self.request(request)
+        if visible
+            && !self.side_lyrics
+            && !self.profile.is_empty()
+            && !self.artist_loading
+            && self.card.is_none()
+            && !t.uri.starts_with("spotify:episode:")
+        {
+            self.artist_loading = true;
+            self.request(Request::Artist(t.uri.clone(), t.artist_id.clone()));
+        }
+        if !self.lyrics_requested
+            && self.words.is_none()
+            && (self.full_lyrics
+                || self.side_lyrics
+                || (!self.profile.is_empty() && account::track_id(&t.uri).is_some()))
+        {
+            self.lyrics_requested = true;
+            self.loading = true;
+            self.request(Request::Lyrics(
+                t.clone(),
+                !player.prefs.settings.disable_lrclib,
+            ));
+        }
     }
     fn frame(&mut self, v: Value, p: &mut Player) {
         if self.devices.remote.is_some() {
@@ -280,6 +315,9 @@ impl Live {
             self.devices.remote = None;
             self.devices.poll = None;
             p.device = Device::Soloist;
+        }
+        if v["type"] == "auth_state" && v["logged_in"] != true {
+            self.reset_details();
         }
         let status = &mut self.status;
         if let Some(name) = v["device_name"].as_str() {
@@ -321,8 +359,6 @@ impl Live {
                 p.current = 0;
                 p.upcoming.clear();
                 status.clock = None;
-                self.words = None;
-                self.card = None
             }
         }
         if let Some(playing) = v["status"].as_str()
@@ -419,16 +455,13 @@ impl Live {
                 p.current = id;
                 p.position = 0;
                 self.status.clock = None;
-                self.words = None;
-                self.card = None;
-                self.details(p)
+                self.reset_details()
             } else if incomplete
                 && !p.track().artist.is_empty()
                 && p.track().seconds > 1
-                && self.panel == Some(Panel::Lyrics)
                 && self.words.is_none()
             {
-                self.details(p)
+                self.reset_lyrics()
             }
         }
         if v["position"].is_object() {
@@ -510,7 +543,7 @@ impl Spot {
                                 if v["command"] == "seek" {
                                     l.socket(command("get_state"));
                                 }
-                                s.message("Soloist не виконав команду")
+                                s.message(tr::soloist_command_failed())
                             }
                             Event::Frame(v) => {
                                 l.frame(v, &mut s.player);
@@ -526,9 +559,7 @@ impl Spot {
                                 if s.web.stage == Setup::Connections {
                                     s.web.key_error = result.err();
                                 }
-                                s.message(result.err().unwrap_or(
-                                    "Ключ збережено. Обери Spotvoreny в Spotify Connect.",
-                                ));
+                                s.message(result.err().unwrap_or(tr::key_saved()));
                             }
                             Event::Offline => {
                                 if !l.status.connected {
@@ -548,7 +579,7 @@ impl Spot {
                                 l.status.active = false;
                                 s.player.playing = false;
                                 s.player.device = Device::Offline;
-                                s.message("Зв’язок із Soloist втрачено")
+                                s.message(tr::disconnected())
                             }
                         };
                         cx.notify()
@@ -586,9 +617,7 @@ impl Spot {
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
         // A reply queued during reauthorization can outlive its page.
-        if let Target::Detail(n) | Target::Releases(n, _) = target
-            && n >= p.catalog.entries.len()
-        {
+        if !p.catalog.current(target) {
             return;
         }
         let data = p.catalog.data(target);
@@ -661,18 +690,14 @@ impl Spot {
                         p.catalog.set_saved(i, on);
                         self.dirty = true;
                     } else {
-                        self.message("Не вдалося змінити підписку. Перевір доступ Spotify")
+                        self.message(tr::follow_failed())
                     }
                 } else if let Some(on) = state {
                     p.catalog.set_saved(i, on);
                     self.dirty = true;
-                    self.message(if on {
-                        "Додано до медіатеки"
-                    } else {
-                        "Вилучено з медіатеки"
-                    });
+                    self.message(if on { tr::saved() } else { tr::removed() });
                 } else {
-                    self.message("Не вдалося змінити медіатеку. Перевір доступ Spotify")
+                    self.message(tr::library_failed())
                 }
             }
             Reply::Save(login) => {
@@ -683,7 +708,7 @@ impl Spot {
                 cx.spawn(async move |weak, cx| {
                     if task.await.is_err() {
                         let _ = weak.update(cx, |s, cx| {
-                            s.message("Сеанс діятиме до виходу з програми");
+                            s.message(tr::temporary_session());
                             cx.notify()
                         });
                     }
@@ -702,7 +727,7 @@ impl Spot {
                     if self.page == Page::Search && self.find.offline {
                         self.search_changed(self.find.term.clone(), cx);
                     }
-                    self.message("З’єднання зі Spotify відновлено");
+                    self.message(tr::reconnected());
                 }
             }
             Reply::SessionReady => {
@@ -710,9 +735,7 @@ impl Spot {
                 l.metadata_ready = true;
                 l.busy = false;
                 l.cancel = None;
-                l.card = None;
-                l.words = None;
-                l.details(p);
+                l.reset_details();
                 for e in &mut p.catalog.entries {
                     if e.item.kind == Kind::Artist {
                         e.data.loaded = false;
@@ -720,10 +743,8 @@ impl Spot {
                     }
                 }
                 self.load_catalog(Target::Library);
-                for n in 0..3 {
-                    self.load_catalog(Target::Shelf(n))
-                }
-                self.message("Librespot підключено");
+                self.load_catalog(Target::Home(crate::i18n::current()));
+                self.message(tr::session_ready());
             }
             Reply::Profile(identity, connected) => {
                 l.devices = Default::default();
@@ -732,17 +753,17 @@ impl Spot {
                 l.dj_pending = None;
                 l.metadata_ready = connected;
                 if !l.profile.is_empty() {
-                    l.panel = None;
+                    l.full_lyrics = false;
+                    l.side_lyrics = false;
                     l.loading_list = None;
                     self.queue = false;
                     self.large = false;
                     self.selected = None;
-                    let settings = p.prefs.settings;
+                    let settings = std::mem::take(&mut p.prefs.settings);
                     *p = Player::empty();
                     p.prefs.settings = settings;
                     l.index.clear();
-                    l.card = None;
-                    l.words = None;
+
                     self.search_delay.take();
                     self.find = Default::default();
                     self.library_filter = LibraryFilter::All;
@@ -779,20 +800,14 @@ impl Spot {
                 for collection in [Collection::Liked, Collection::Library, Collection::Recent] {
                     l.request(Request::Load(collection, 0))
                 }
-                l.details(p);
+                l.reset_details();
                 if connected {
                     self.load_catalog(Target::Library);
-                    for n in 0..3 {
-                        self.load_catalog(Target::Shelf(n))
-                    }
+                    self.load_catalog(Target::Home(crate::i18n::current()));
                 } else {
                     self.load_catalog(Target::SavedAlbums);
                     self.load_catalog(Target::FollowedArtists);
                 }
-                for n in [4, 5] {
-                    self.load_catalog(Target::Shelf(n))
-                }
-                self.load_catalog(Target::Top(0));
             }
             Reply::LoginFailed(message) => {
                 l.busy = false;
@@ -831,10 +846,10 @@ impl Spot {
                 self.find = Default::default();
                 self.library_filter = LibraryFilter::All;
                 self.search.update(cx, |field, _| field.reset());
-                l.card = None;
-                l.words = None;
-                l.panel = None;
-                let settings = p.prefs.settings;
+                l.reset_details();
+                l.full_lyrics = false;
+                l.side_lyrics = false;
+                let settings = std::mem::take(&mut p.prefs.settings);
                 *p = Player::empty();
                 p.prefs.settings = settings;
                 if l.status.logged_in {
@@ -852,7 +867,7 @@ impl Spot {
                 cx.spawn(async move |weak, cx| {
                     if task.await.is_err() {
                         let _ = weak.update(cx, |s, cx| {
-                            s.message("Не вдалося видалити дані входу із системного сховища");
+                            s.message(tr::removal_failed());
                             cx.notify()
                         });
                     }
@@ -1053,14 +1068,14 @@ impl Spot {
                     }
                 }
                 let mut message = if added < total {
-                    format!("Spotify підтвердив лише {added} з {total}. Перевір плейліст")
+                    tr::partial_update(added, total)
                 } else if total == 0 {
-                    "Створено порожній плейліст".into()
+                    tr::created_empty().into()
                 } else {
-                    format!("Додано до плейліста · {added}")
+                    tr::added_count(added)
                 };
                 if skipped > 0 {
-                    message.push_str(&format!(" · Пропущено {skipped} недоступних"));
+                    message.push_str(&tr::skipped(skipped));
                 }
                 self.message(&message);
             }
@@ -1090,7 +1105,7 @@ impl Spot {
                         pl.tracks.retain(|i| *i != id)
                     }
                     self.dirty = true;
-                    self.message("Плейліст оновлено")
+                    self.message(tr::updated())
                 }
             }
             Reply::Resolved(uri, track) => {
@@ -1103,22 +1118,20 @@ impl Spot {
                         l.intern(p, track);
                         self.visit(id, dest, false, cx)
                     } else {
-                        self.message("Не вдалося завантажити дані треку")
+                        self.message(tr::track_failed())
                     }
                 }
             }
             Reply::Artist(uri, card) => {
                 if uri == p.track().uri {
                     l.card = Some(card);
-                    if l.panel == Some(Panel::Artist) {
-                        l.loading = false
-                    }
+                    l.artist_loading = false;
                 }
             }
             Reply::DjJumped(accepted) => {
                 l.dj_jumping = false;
                 if !accepted && l.dj_active() {
-                    self.message("Не вдалося змінити тему DJ на цьому пристрої")
+                    self.message(tr::theme_failed())
                 }
             }
             Reply::Playing(page) => {
@@ -1157,9 +1170,7 @@ impl Spot {
                     l.lyric_error = words.as_ref().err().copied();
                     l.words = words.ok().flatten();
                     self.lyric_motion.reset_lines();
-                    if l.panel == Some(Panel::Lyrics) {
-                        l.loading = false
-                    }
+                    l.loading = false;
                 }
             }
         }
@@ -1222,7 +1233,7 @@ impl Spot {
                     | DjJump
             )
         {
-            self.message("Перемикаємо пристрій…");
+            self.message(tr::switching_device());
             return true;
         }
         if (l.dj_speaking() && matches!(cmd, Toggle | Prev | Next | DjJump))
@@ -1278,7 +1289,7 @@ impl Spot {
                     return true;
                 }
                 if !l.status.connected && !self.web.soloist.read(cx).content.trim().is_empty() {
-                    self.web.key_error = Some("Натисни «Підключити» або очисть поле ключа.");
+                    self.web.key_error = Some(tr::key_pending());
                     return true;
                 }
                 self.web.soloist.update(cx, |field, _| field.reset());
@@ -1313,9 +1324,9 @@ impl Spot {
                     return true;
                 }
                 if !engine::valid_key(&key) {
-                    self.web.key_error = Some("Перевір API-ключ Soloist.");
+                    self.web.key_error = Some(tr::key_error());
                 } else if l.link.engine.send(Control::Key(key)).is_err() {
-                    self.web.key_error = Some("Soloist недоступний. Перезапусти Spotvoreny.");
+                    self.web.key_error = Some(tr::soloist_unavailable());
                 } else {
                     self.web.key_pending = true;
                     self.web.key_error = None;
@@ -1339,11 +1350,11 @@ impl Spot {
                     })
                 }
             }
-            RetryLyrics => l.details(p),
+            RetryLyrics => l.reset_lyrics(),
             WebDashboard => cx.open_url("https://developer.spotify.com/dashboard"),
             CopyRedirect => {
                 let uri = self.web.redirect.read(cx).content.trim().to_owned();
-                self.copy_link(uri, "Redirect URI скопійовано", cx);
+                self.copy_link(uri, tr::redirect_copied(), cx);
             }
             Authorize if self.web.stage == Setup::Account => {
                 if l.busy {
@@ -1375,14 +1386,14 @@ impl Spot {
             PasteKey => {
                 if let Some(key) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     engine(Control::Key(key));
-                    self.message("Налаштування Soloist…")
+                    self.message(tr::configuring())
                 } else {
-                    self.message("Скопіюй свій ключ Soloist")
+                    self.message(tr::copy_key())
                 }
             }
             Update => {
                 engine(Control::Update);
-                self.message("Перевірка оновлень Soloist…")
+                self.message(tr::checking())
             }
             Restart => engine(Control::Restart),
             Open(Popup::Device) => {
@@ -1413,28 +1424,23 @@ impl Spot {
                     cx.open_url(&format!("https://open.spotify.com/episode/{id}"))
                 }
             }
-            Artist | Lyrics => {
-                let panel = if matches!(cmd, Artist) {
-                    Panel::Artist
-                } else {
-                    Panel::Lyrics
-                };
-                if l.panel == Some(panel) {
-                    l.panel = None;
-                    return true;
-                }
+            Artist | Lyrics | SideLyrics => {
                 self.large = false;
                 self.queue = false;
-                l.panel = Some(panel);
+                match cmd {
+                    Lyrics => l.full_lyrics ^= true,
+                    SideLyrics => {
+                        l.full_lyrics = false;
+                        l.side_lyrics = !l.side_lyrics && !p.prefs.settings.disable_now_playing;
+                    }
+                    _ => {
+                        l.full_lyrics = false;
+                        l.side_lyrics = false;
+                        self.motion[Pane::Now as usize].reset();
+                    }
+                }
                 self.lyric_motion.reset_lines();
                 l.last_line = None;
-                if (panel == Panel::Artist && l.card.is_none())
-                    || (panel == Panel::Lyrics && l.words.is_none())
-                {
-                    l.details(p)
-                } else {
-                    l.loading = false
-                }
             }
             Open(Popup::Edit(_) | Popup::Add(_) | Popup::New(_))
             | Like(_)
@@ -1466,12 +1472,12 @@ impl Spot {
                     return true;
                 }
                 if remote {
-                    self.message("Для зміни теми DJ вибери Soloist");
+                    self.message(tr::dj_theme_device());
                 } else if !auth || !l.status.active {
                     l.open_devices();
                     self.popup = Some(Popup::Device)
                 } else if !l.metadata_ready {
-                    self.message("Підключи librespot для DJ")
+                    self.message(tr::dj_requires_session())
                 } else {
                     l.dj_jumping = true;
                     l.request(Request::JumpDj(l.status.name.clone()));
@@ -1480,7 +1486,7 @@ impl Spot {
             Queue | QueueJump(_) | QueueAdd(_) if l.dj_active() => {
                 self.queue = false;
                 self.queue_selection = None;
-                self.message("Черга недоступна під час DJ")
+                self.message(tr::dj_no_queue())
             }
             Toggle | Start | PlayEpisode(_) | Choose(_) | PlayFrom(..) | QueueJump(_) => {
                 let (page, index, rows, custom) = match cmd {
@@ -1512,14 +1518,14 @@ impl Spot {
                         return true;
                     }
                     if remote {
-                        self.message("Для запуску DJ вибери Soloist");
+                        self.message(tr::dj_device());
                     } else if l.status.context == dj && l.status.active {
                         if !p.playing {
                             send("play");
                         }
                     } else if !l.metadata_ready {
                         self.go(Page::Settings, cx);
-                        self.message("Підключи librespot для DJ");
+                        self.message(tr::dj_requires_session());
                     } else {
                         p.upcoming.clear();
                         l.dj_pending = Some(DjStart::Request);
@@ -1593,7 +1599,7 @@ impl Spot {
                 } else if page == Page::Liked && !custom && l.loading_liked {
                     // Starting during pagination must not truncate playback to the first 50 songs.
                     l.pending_liked = Some(index.unwrap_or_default());
-                    self.message("Завантажую решту вподобаних треків…");
+                    self.message(tr::loading_likes());
                 } else {
                     let n = index.unwrap_or_default();
                     let body = if matches!(cmd, QueueJump(_)) {
@@ -1613,7 +1619,7 @@ impl Spot {
                         json!({"uris":rows.iter().skip(n).copied().map(uri).collect::<Vec<_>>()})
                     };
                     if body["uris"].as_array().is_some_and(Vec::is_empty) {
-                        self.message("У списку немає треків")
+                        self.message(tr::no_tracks())
                     } else {
                         l.play_on_device(page, body)
                     }
@@ -1667,10 +1673,10 @@ impl Spot {
             }
             QueueAdd(i) => {
                 if !l.socket(with("add_to_queue", "uri", uri(i))) {
-                    self.message("Не вдалося додати трек")
+                    self.message(tr::add_failed())
                 }
             }
-            AppendList | QueueRemove(_) | Connect(_) => self.message("Soloist не підтримує цю дію"),
+            AppendList | QueueRemove(_) | Connect(_) => self.message(tr::unsupported()),
             _ => return false,
         }
         true
@@ -1704,6 +1710,117 @@ mod tests {
             "item":{"uri":URI,"decorations":{"identity":{"name":"Music"},"playback":{"duration_ms":216300},
             "creators":[{"entity":{"uri":"spotify:artist:0TnOYISbd1XYRBk9myaseg","decorations":{"identity":{"name":"Someone"}}}}]}},
             "position":{"position_ms":23000,"speed":1.0}})
+    }
+    #[gpui::test]
+    fn horizontal_shelf_prefetches_once_preserving_offsets(cx: &mut TestAppContext) {
+        use crate::{Target, catalog::Batch};
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.instant_scroll = true;
+            p.prefs.settings.disable_now_playing = true;
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(live);
+            s.back.push(Page::Liked);
+            s.forward.push(Page::Settings);
+            s.page = Page::Home;
+            s
+        });
+        cx.simulate_resize(size(px(1120.), px(900.)));
+        cx.run_until_parked();
+        let id =
+            crate::catalog::SectionId::parse("spotify:section:1111111111111111111111").unwrap();
+        spot.update(cx, |s, cx| {
+            let first = &mut s.player.catalog.sections[0].1;
+            first.next = Some(10);
+            first.section_id = Some(id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let pos = cx.debug_bounds("strip-10").unwrap().center();
+        let scroll = |cx: &mut VisualTestContext, x: f32, y: f32, shift| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: pos,
+                delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                modifiers: Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        let left = cx.debug_bounds("card-10-0").unwrap().left();
+        scroll(cx, -120., 1., false);
+        assert_eq!(
+            cx.debug_bounds("card-10-0").unwrap().left(),
+            left - px(120.)
+        );
+        scroll(cx, 0., 40., true);
+        assert_eq!(cx.debug_bounds("card-10-0").unwrap().left(), left - px(80.));
+        assert!(jobs.is_empty());
+        scroll(cx, -2000., 0., false);
+        scroll(cx, -2000., 0., false);
+        let target = Target::Section(0, id, crate::i18n::current());
+        assert!(matches!(jobs.try_recv(), Ok(Request::Discover(t,10,None)) if t==target));
+        assert!(jobs.is_empty());
+        let offset = spot.read_with(cx, |s, _| {
+            assert_eq!(s.page, Page::Home);
+            assert_eq!(s.motion[0].y, 0.);
+            let c = &s.player.catalog;
+            assert!(
+                c.sections[1]
+                    .1
+                    .strip
+                    .get()
+                    .is_none_or(|m| m.borrow().y == 0.)
+            );
+            c.sections[0].1.strip.get().unwrap().borrow().y
+        });
+        spot.update(cx, |s, cx| {
+            let c = &s.player.catalog;
+            let items = c.sections[1]
+                .1
+                .ids
+                .iter()
+                .map(|&i| c.entries[i].item.clone())
+                .collect();
+            s.reply(
+                Reply::Discover(
+                    target,
+                    10,
+                    Ok(Batch {
+                        items,
+                        ..Default::default()
+                    }),
+                ),
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        spot.read_with(cx, |s, _| {
+            let c = &s.player.catalog;
+            assert_eq!(c.sections[0].1.strip.get().unwrap().borrow().y, offset);
+            assert_eq!(c.sections[0].1.ids.len(), c.sections[1].1.ids.len() * 2);
+        });
+        let arrow = cx.debug_bounds("shelf-right-10").unwrap().center();
+        cx.simulate_click(arrow, Modifiers::default());
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| {
+            s.player.catalog.sections[0]
+                .1
+                .strip
+                .get()
+                .unwrap()
+                .borrow()
+                .y
+                > offset
+        }));
+        scroll(cx, 0., -88., false);
+        assert_eq!(spot.read_with(cx, |s, _| s.motion[0].y), 88.);
+        assert!(jobs.is_empty());
     }
     #[gpui::test]
     fn search_debounces_and_pages_one_category(cx: &mut TestAppContext) {
@@ -1804,7 +1921,6 @@ mod tests {
     }
     #[gpui::test]
     fn skeletons_follow_requests_and_keep_cached_rows_visible(cx: &mut TestAppContext) {
-        use super::Panel;
         use crate::account::Collection;
         let (mut live, _, _) = mock();
         live.profile = "test".into();
@@ -1814,19 +1930,18 @@ mod tests {
         let (spot, cx) = cx.add_window_view(move |w, cx| {
             let mut s = Spot::new(w, cx, Player::empty());
             live.frame(snapshot(), &mut s.player);
-            s.player.catalog.shelves[0].busy = true;
+            s.player.catalog.home.busy = true;
             s.page = Page::Home;
             s.live = Some(live);
             s
         });
         cx.simulate_resize(size(px(1360.), px(860.)));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("loading-card-0-0").is_some());
+        assert!(cx.debug_bounds("loading-home").is_some());
         spot.update(cx, |s, cx| {
             s.change(Page::Liked, cx);
             let live = s.live.as_mut().unwrap();
-            live.panel = Some(Panel::Artist);
-            live.loading = true;
+            live.artist_loading = true;
             cx.notify();
         });
         cx.run_until_parked();
@@ -1842,7 +1957,7 @@ mod tests {
         spot.update(cx, |s, cx| {
             let live = s.live.as_mut().unwrap();
             assert!(live.loading_liked);
-            live.panel = Some(Panel::Lyrics);
+            live.full_lyrics = true;
             let query = |term: &str| crate::search::Query {
                 term: term.into(),
                 ..Default::default()
@@ -1873,6 +1988,7 @@ mod tests {
             let mut s = Spot::new(w, cx, Player::empty());
             s.page = Page::Home;
             live.frame(snapshot(), &mut s.player);
+            s.player.prefs.settings.disable_now_playing = true;
             s.live = Some(live);
             s
         });
@@ -1964,12 +2080,6 @@ mod tests {
         });
         cx.simulate_resize(size(px(1360.), px(860.)));
         cx.run_until_parked();
-        assert!(jobs.is_empty());
-        spot.update(cx, |s, cx| {
-            s.live.as_mut().unwrap().panel = Some(super::Panel::Artist);
-            cx.notify();
-        });
-        cx.run_until_parked();
         let Request::Canvas(uri, stream) = jobs.try_recv().unwrap() else {
             panic!()
         };
@@ -2042,7 +2152,6 @@ mod tests {
             let mut s = Spot::new(w, cx, Player::empty());
             s.page = Page::Home;
             live.frame(snapshot(), &mut s.player);
-            live.panel = Some(super::Panel::Artist);
             live.card = Some(account::Card {
                 name: "Someone".into(),
                 bio: "Artist biography. 🎧\nMore text. ".repeat(120),
@@ -2075,7 +2184,7 @@ mod tests {
             assert_eq!(cx.debug_bounds("now-bio").unwrap().size.height, px(63.));
             assert!(hero.contains(&title.center()) && title.right() <= share.left());
             assert!(share.right() <= save.left() && save.right() < hero.right());
-            assert_eq!(card.top(), hero.bottom());
+            assert!(card.top() >= hero.bottom());
             assert_eq!(card.left(), hero.left() + px(16.));
         }
         let click = |cx: &mut VisualTestContext, id: &'static str| {
@@ -2083,6 +2192,7 @@ mod tests {
             cx.simulate_click(center, Modifiers::default());
             cx.run_until_parked();
         };
+        assert!(matches!(jobs.try_recv(), Ok(Request::Lyrics(_, true))));
         click(cx, "save-current");
         assert!(matches!(jobs.try_recv(), Ok(Request::Like(t,true)) if t.uri == URI));
         for saved in [true, false] {
@@ -2107,7 +2217,7 @@ mod tests {
         click(cx, "now-options");
         assert!(spot.read_with(cx, |s, _| matches!(s.popup, Some(super::Popup::Track(_)))));
         cx.simulate_keystrokes("escape");
-        let hide = cx.debug_bounds("hide-now").unwrap();
+        let options = cx.debug_bounds("now-options").unwrap();
         let top = cx.debug_bounds("now-artist-card").unwrap().top();
         let position = cx.debug_bounds("now-hero").unwrap().center();
         cx.simulate_event(ScrollWheelEvent {
@@ -2117,10 +2227,8 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("now-artist-card").unwrap().top() < top);
-        assert_eq!(cx.debug_bounds("hide-now").unwrap(), hide);
-        click(cx, "hide-now");
-        assert!(spot.read_with(cx, |s, _| s.now_track.is_none()
-            && s.live.as_ref().unwrap().panel.is_none()));
+        assert_eq!(cx.debug_bounds("now-options").unwrap(), options);
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_some()));
     }
 
     #[test]
@@ -2196,6 +2304,7 @@ mod tests {
             let mut s = Spot::new(w, cx, Player::empty());
             s.page = Page::Home;
             l.frame(snapshot(), &mut s.player);
+            s.player.prefs.settings.disable_now_playing = true;
             s.live = Some(l);
             s
         });
@@ -2323,7 +2432,14 @@ mod tests {
                 subtitle: String::new(),
                 image: String::new(),
             });
-            s.player.catalog.shelves[0].ids.push(n);
+            s.player.catalog.shortcuts.push(Page::Media(n));
+            s.player.catalog.sections.push((
+                "Spotify".into(),
+                crate::catalog::PageData {
+                    ids: vec![n],
+                    ..Default::default()
+                },
+            ));
             s.player.catalog.saved.ids.push(n);
             s.player.catalog.pinned.insert(crate::dj::DJ.into());
             l.frame(
@@ -2337,7 +2453,7 @@ mod tests {
         cx.simulate_resize(size(px(1360.), px(860.)));
         cx.run_until_parked();
         let lyrics_x = cx.debug_bounds("lyrics").unwrap().left();
-        let card = cx.debug_bounds("card-0-0").unwrap();
+        let card = cx.debug_bounds("card-10-0").unwrap();
         cx.simulate_click(card.center(), Modifiers::default());
         cx.run_until_parked();
         assert!(
@@ -2455,6 +2571,7 @@ mod tests {
             let mut music = snapshot();
             music["context"] = json!({"uri":crate::dj::DJ});
             l.frame(music, &mut s.player);
+            s.player.prefs.settings.disable_now_playing = true;
             s.live = Some(l);
             s
         });
@@ -2747,7 +2864,13 @@ mod tests {
                 art: 0,
             });
             c.saved.loaded = true;
-            c.shelves[0].ids.push(n);
+            c.sections.push((
+                "Spotify".into(),
+                crate::catalog::PageData {
+                    ids: vec![n],
+                    ..Default::default()
+                },
+            ));
             c.entries[n].data.loaded = true;
             s
         });
@@ -2759,7 +2882,7 @@ mod tests {
             cx.run_until_parked();
         };
         assert!(cx.debug_bounds("save-card-0").is_none());
-        click(cx, "card-0-0");
+        click(cx, "card-10-0");
         click(cx, "save-playlist");
         assert!(matches!(jobs.try_recv(),Ok(Request::SaveItem(0,item,true)) if item.uri==MIX));
         assert!(spot.read_with(cx, |s, _| s.page == Page::Media(0)
@@ -2811,6 +2934,7 @@ mod tests {
             s.page = Page::Home;
             l.frame(json!({"type":"auth_state","logged_in":true}), &mut s.player);
             l.frame(snapshot(), &mut s.player);
+            s.player.prefs.settings.disable_now_playing = true;
             s.live = Some(l);
             s
         });
@@ -2872,6 +2996,83 @@ mod tests {
         };
         assert_eq!(body, json!({"uris":[URI,other]}));
         assert!(commands.is_empty());
+    }
+    #[gpui::test]
+    fn preview_tracks_seeks_and_shares_lyrics_with_both_views(cx: &mut TestAppContext) {
+        let (mut live, _, jobs) = mock();
+        live.profile = "test".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.page = Page::Home;
+            live.frame(snapshot(), &mut s.player);
+            s.player.playing = false;
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        assert!(matches!(jobs.try_recv(), Ok(Request::Artist(..))));
+        assert!(matches!(jobs.try_recv(), Ok(Request::Lyrics(..))));
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let pos = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .center();
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked();
+        };
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::Lyrics(
+                    URI.into(),
+                    Ok(Some(account::Words {
+                        colors: None,
+                        lines: (0..12).map(|i| (i * 1000, i.to_string())).collect(),
+                        synced: true,
+                        provider: "test".into(),
+                    })),
+                ),
+                cx,
+            );
+            s.live.as_mut().unwrap().status.clock = Some((std::time::Instant::now(), 4.25, 1.));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            spot.read_with(cx, |s, _| s.live.as_ref().unwrap().last_line),
+            Some(4)
+        );
+        for id in ["preview-line-3", "preview-line-4", "preview-line-5"] {
+            assert!(cx.debug_bounds(id).is_some());
+        }
+        assert!(cx.debug_bounds("preview-line-6").is_none());
+        spot.update(cx, |s, cx| {
+            s.live.as_mut().unwrap().status.clock = Some((std::time::Instant::now(), 8.2, 1.));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preview-line-8").is_some());
+        click(cx, "expand-preview");
+        assert!(
+            cx.debug_bounds("lyrics-panel").is_some() && cx.debug_bounds("home-feed").is_some()
+        );
+        click(cx, "full-lyrics");
+        assert!(
+            cx.debug_bounds("lyrics-full").unwrap().size.width
+                > cx.debug_bounds("lyrics-panel").unwrap().size.width
+        );
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_none()
+            && s.live.as_ref().unwrap().full_lyrics));
+        click(cx, "close-lyrics");
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_some()
+            && s.live.as_ref().unwrap().side_lyrics));
+        click(cx, "close-lyrics");
+        click(cx, "preview-text");
+        assert!(spot.read_with(cx, |s, _| s.now_track.is_none()
+            && s.live.as_ref().unwrap().full_lyrics));
+        click(cx, "close-lyrics");
+        assert!(cx.debug_bounds("preview-line-8").is_some());
+        assert!(jobs.is_empty());
     }
     #[gpui::test]
     fn live_controls_and_stale_details(cx: &mut TestAppContext) {
@@ -3008,6 +3209,52 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("queued-99999").is_some());
         assert!(cx.debug_bounds("queued-50000").is_none());
+    }
+    #[gpui::test]
+    fn language_switch_updates_login_and_refetches_only_home(cx: &mut TestAppContext) {
+        use crate::{Target, i18n::Language::*};
+        let (live, _, jobs) = mock();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.live = Some(live);
+            s.page = Page::Home;
+            s.web.stage = super::Setup::Account;
+            s
+        });
+        cx.simulate_resize(size(px(760.), px(490.)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let pos = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked()
+        };
+        click(cx, "language-en");
+        assert_eq!(
+            spot.read_with(cx, |s, _| s.page_title(Page::Home).to_owned()),
+            "Home"
+        );
+        assert!(jobs.is_empty());
+        cx.simulate_resize(size(px(1360.), px(910.)));
+        spot.update(cx, |s, cx| {
+            let l = s.live.as_mut().unwrap();
+            l.metadata_ready = true;
+            l.profile = "Test".into();
+            s.web.stage = super::Setup::Player;
+            s.change(Page::Settings, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "language-uk");
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Request::Discover(Target::Home(Uk), 0, None))
+        ));
+        assert!(jobs.is_empty());
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.page_title(Page::Home), "Головна");
+            assert!(!s.player.catalog.current(Target::Home(En)));
+            assert_eq!(s.player.prefs.settings.language, Uk);
+        });
     }
     #[gpui::test]
     fn standalone_login(cx: &mut TestAppContext) {
@@ -3227,7 +3474,7 @@ mod tests {
     fn column_headers_scroll_and_sort_across_the_whole_cell(cx: &mut TestAppContext) {
         use crate::model::Sort;
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
-        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.simulate_resize(size(px(1840.), px(860.)));
         cx.run_until_parked();
         for (column, sort) in [
             ("column-Title", Sort::Title),
@@ -3366,6 +3613,7 @@ mod tests {
                 "device_name":"Spotvoreny","is_active":true});
             l.frame(auth, &mut p);
             let mut s = Spot::new(w, cx, p);
+            s.player.prefs.settings.disable_now_playing = true;
             s.live = Some(l);
             s
         });

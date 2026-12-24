@@ -22,7 +22,7 @@ pub(super) fn bio_preview(text: &str, size: f32, line_height: f32, color: u32) -
 }
 
 pub(super) fn rank_badge(rank: u32) -> Div {
-    bold(format!("№ {rank} у світі"), 13., INK)
+    bold(tr::world_rank(rank), 13., INK)
         .bg(rgb(0x125db2))
         .rounded_full()
         .px(px(11.))
@@ -43,7 +43,7 @@ fn photo(url: &str, w: f32, h: f32) -> Stateful<Img> {
                 .justify_center()
                 .w(px(w))
                 .h(px(h))
-                .child(label("Фото недоступне", 15., SUB))
+                .child(label(tr::photo_unavailable(), 15., SUB))
                 .into_any_element()
         })
 }
@@ -140,7 +140,7 @@ impl Spot {
             .child(
                 row()
                     .gap(px(12.))
-                    .child(bold("Про виконавця", 15., SUB))
+                    .child(bold(tr::about_artist(), 15., SUB))
                     .when_some(d.world_rank, |el, rank| el.child(rank_badge(rank))),
             )
             .child(
@@ -148,10 +148,9 @@ impl Spot {
                     .whitespace_normal()
                     .line_clamp(3),
             )
-            .when(
-                !item.subtitle.is_empty() && item.subtitle != item.kind.title(),
-                |el| el.child(label(item.subtitle.clone(), 15., SUB)),
-            )
+            .when(item.has_subtitle(), |el| {
+                el.child(label(item.subtitle_text(), 15., SUB))
+            })
             .when(!d.bio.is_empty(), |el| {
                 el.child(
                     div()
@@ -177,7 +176,7 @@ impl Spot {
                         .flex_none()
                         .gap(px(10.))
                         .child(icon("left", 15., SUB))
-                        .child(bold("До виконавця", 14., SUB).hover_underline(Some(INK))),
+                        .child(bold(tr::view_artist(), 14., SUB).hover_underline(Some(INK))),
                 )
                 .child(
                     div()

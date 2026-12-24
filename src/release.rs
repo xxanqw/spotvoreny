@@ -1,5 +1,6 @@
 //! Spotify release metadata, shared by discography cards and album pages.
 use crate::account::{items, string};
+use crate::i18n as tr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,10 +34,10 @@ pub enum Format {
 impl Format {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Album => "Альбом",
-            Self::Single => "Сингл",
+            Self::Album => tr::album(),
+            Self::Single => tr::single(),
             Self::Ep => "EP",
-            Self::Compilation => "Збірка",
+            Self::Compilation => tr::compilation(),
         }
     }
 }
@@ -170,35 +171,7 @@ impl Release {
     }
 
     pub fn date_text(&self) -> String {
-        const MONTHS: [(&str, &str); 12] = [
-            ("січень", "січня"),
-            ("лютий", "лютого"),
-            ("березень", "березня"),
-            ("квітень", "квітня"),
-            ("травень", "травня"),
-            ("червень", "червня"),
-            ("липень", "липня"),
-            ("серпень", "серпня"),
-            ("вересень", "вересня"),
-            ("жовтень", "жовтня"),
-            ("листопад", "листопада"),
-            ("грудень", "грудня"),
-        ];
-        let mut parts = self.date.split('-');
-        let year = parts.next().unwrap_or_default();
-        let Some(month) = parts
-            .next()
-            .and_then(|v| v.parse::<usize>().ok())
-            .and_then(|v| v.checked_sub(1))
-            .and_then(|i| MONTHS.get(i))
-        else {
-            return year.to_owned();
-        };
-        if let Some(day @ 1..=31) = parts.next().and_then(|v| v.parse::<u8>().ok()) {
-            format!("{day} {} {year} р.", month.1)
-        } else {
-            format!("{} {year} р.", month.0)
-        }
+        tr::date(&self.date)
     }
 }
 

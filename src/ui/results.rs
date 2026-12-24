@@ -43,7 +43,7 @@ impl Spot {
                     .when(self.find.term.chars().count() <= 250, |el| {
                         el.child(pill(
                             "retry-search",
-                            "Повторити",
+                            tr::retry(),
                             false,
                             Cmd::SearchMore,
                             cx,
@@ -53,19 +53,8 @@ impl Spot {
                 body = body
                     .items_center()
                     .justify_center()
-                    .child(
-                        bold(
-                            format!("Нічого не знайдено за запитом «{}»", self.find.term),
-                            22.,
-                            INK,
-                        )
-                        .max_w_full(),
-                    )
-                    .child(label(
-                        "Перевір написання або спробуй інший запит.",
-                        14.,
-                        SUB,
-                    ));
+                    .child(bold(tr::nothing_found(&self.find.term), 22., INK).max_w_full())
+                    .child(label(tr::check_spelling(), 14., SUB));
             }
             return panel(width).child(body);
         };
@@ -148,9 +137,9 @@ impl Spot {
                         pill(
                             "search-more",
                             if self.find.error.is_some() {
-                                "Повторити"
+                                tr::retry()
                             } else {
-                                "Показати ще"
+                                tr::show_more()
                             },
                             false,
                             Cmd::SearchMore,
@@ -167,7 +156,7 @@ impl Spot {
             .child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))
     }
 
-    fn search_landing(&mut self, g: &Grid, h: f32, cx: &Cx) -> Div {
+    fn search_landing(&mut self, g: &Grid, h: f32, cx: &mut Cx) -> Div {
         let terms = &self.find.recent;
         let top = if terms.is_empty() {
             0.
@@ -183,7 +172,7 @@ impl Spot {
             v = v.child(
                 at(16. - y, 38.)
                     .px(px(24.))
-                    .child(bold("Нещодавні пошуки", 23., INK)),
+                    .child(bold(tr::recent_searches(), 23., INK)),
             );
             for (i, q) in terms.iter().enumerate() {
                 v = v.child(
@@ -207,7 +196,7 @@ impl Spot {
             }
         }
         if recent {
-            v = v.child(self.shelf(g, top + 12. - y, 3, &self.player.catalog.shelves[3], cx));
+            v = v.child(self.shelf(g, top + 12. - y, 3, &self.player.catalog.recent, h, cx));
         } else if terms.is_empty() {
             v = v.child(
                 col()
@@ -216,12 +205,8 @@ impl Spot {
                     .items_center()
                     .justify_center()
                     .child(icon("search", 48., INK))
-                    .child(bold("Що хочеш послухати?", 24., INK))
-                    .child(label(
-                        "Знайди трек, виконавця, альбом або подкаст.",
-                        14.,
-                        SUB,
-                    )),
+                    .child(bold(tr::search_prompt(), 24., INK))
+                    .child(label(tr::search_help(), 14., SUB)),
             );
         }
         v.child(thumb(&self.motion[0], h, Pane::Main, cx))
@@ -249,7 +234,7 @@ impl Spot {
         best: (Tab, Id),
         width: f32,
         h: f32,
-        cx: &Cx,
+        cx: &mut Cx,
     ) -> Div {
         let has_tracks = !self.rows.is_empty();
         let split = has_tracks && width >= 700.;
@@ -287,7 +272,7 @@ impl Spot {
                     .left(px(24.))
                     .w(px(left))
                     .child(bold(
-                        "Найкращий результат",
+                        tr::top_result(),
                         if left < 282. { 20. } else { 23. },
                         INK,
                     ))
@@ -315,8 +300,45 @@ impl Spot {
                         .child(self.song_preview(tab, cx)),
                 )
             } else {
-                v.child(at(start, 36.).px(px(24.)).child(section_heading(tab, cx)))
-                    .child(self.search_cards(g, tab, 0, start + 36., cx))
+                let ids = self.find.ids(tab);
+                let strip = strip::CardStrip::new(
+                    &self.find.strips[tab as usize],
+                    g,
+                    8 + tab as usize,
+                    ids.len(),
+                );
+                if start + 36. + g.d / 2. < h
+                    && strip.near_end()
+                    && self.find.has_more(tab)
+                    && self.find.pending.is_none()
+                    && self.find.error.is_none()
+                    && self.live.is_some()
+                {
+                    let weak = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |s, cx| {
+                            if s.page == Page::Search
+                                && s.find.tab == Tab::All
+                                && s.find.has_more(tab)
+                                && s.find.pending.is_none()
+                                && s.find.error.is_none()
+                            {
+                                s.load_search_tab(tab);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+                let mut head = strip.controls(section_heading(tab, cx).gap(px(5.)), cx);
+                if self.find.pending.as_ref().is_some_and(|q| q.tab == tab) {
+                    head = head.child(skeleton::block(12.).size(px(24.)));
+                }
+                v.child(
+                    at(start, g.height)
+                        .child(at(0., 36.).px(px(24.)).child(head))
+                        .child(strip.cards(self, ids, 36., cx))
+                        .when(ids.len() > g.columns, |el| el.child(strip.gestures(cx))),
+                )
             };
         }
         v
@@ -342,7 +364,7 @@ impl Spot {
             let t = &p.tracks[id];
             let cmd = self.search_play(tab, id);
             let caption = if tab == Tab::Tracks {
-                format!("Трек • {}", t.artist)
+                tr::track_by(&t.artist)
             } else {
                 t.artist.clone()
             };
@@ -358,7 +380,7 @@ impl Spot {
             let play = (m.kind.context() || matches!(m.kind, Kind::Artist | Kind::Dj))
                 .then_some(Cmd::PlayFrom(Page::Media(id), None));
             let caption = if m.kind == Kind::Audiobook {
-                "Аудіокнига • Відкрити в Spotify"
+                tr::audiobook_spotify()
             } else {
                 m.kind.title()
             };
@@ -493,6 +515,6 @@ fn section_heading(tab: Tab, cx: &Cx) -> Div {
         .child(space())
         .child(
             clickable(("see-all", tab as usize), Cmd::SearchTab(tab), cx)
-                .child(bold("Показати все", 13., SUB).hover_underline(None)),
+                .child(bold(tr::show_all(), 13., SUB).hover_underline(None)),
         )
 }

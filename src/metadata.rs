@@ -2,6 +2,7 @@
 //! on an unsupported account. Its lifetime must not control the Web API session.
 use crate::account::{Card, Words, track_id, valid};
 use crate::catalog::Batch;
+use crate::i18n as tr;
 use anyhow::{Context, Result, ensure};
 use librespot_core::{Session, SpotifyUri, authentication::Credentials, config::SessionConfig};
 use librespot_metadata::{Artist, Metadata};
@@ -23,11 +24,11 @@ use tokio::{
 
 #[derive(Serialize, Deserialize)]
 enum Query {
-    Artist(String, String),
+    Artist(String, String, tr::Language),
     Canvas(String),
     Lyrics(String, Option<String>),
     Dj(String, crate::dj::Action),
-    Catalog(u64, Option<usize>, String, usize, String),
+    Catalog(u64, crate::i18n::Language, String, usize, String),
 }
 pub struct Worker {
     child: Child,
@@ -75,7 +76,8 @@ impl Worker {
         result?
     }
     pub async fn artist(&mut self, uri: &str, id: &str) -> Result<Card> {
-        self.exchange(&Query::Artist(uri.into(), id.into())).await
+        self.exchange(&Query::Artist(uri.into(), id.into(), tr::current()))
+            .await
     }
     pub async fn canvas(&mut self, uri: &str) -> Result<Option<String>> {
         self.exchange(&Query::Canvas(uri.into())).await
@@ -100,7 +102,7 @@ impl Worker {
 // carries request IDs because a later page may finish before an earlier one.
 type CatalogReply = oneshot::Sender<Option<Batch>>;
 struct Lookup {
-    section: Option<usize>,
+    language: crate::i18n::Language,
     uri: String,
     offset: usize,
     token: String,
@@ -127,7 +129,7 @@ impl CatalogClient {
     pub async fn load(
         &self,
         credentials: &Credentials,
-        section: Option<usize>,
+        language: crate::i18n::Language,
         uri: &str,
         offset: usize,
         token: &str,
@@ -144,7 +146,7 @@ impl CatalogClient {
         };
         let (reply, result) = oneshot::channel();
         tx.send(Lookup {
-            section,
+            language,
             uri: uri.into(),
             offset,
             token: token.into(),
@@ -169,7 +171,7 @@ async fn route_catalog(
                 let Some(job) = job else { return Ok(()) };
                 if job.reply.is_closed() { continue; }
                 id += 1;
-                let query = Query::Catalog(id, job.section, job.uri, job.offset, job.token);
+                let query = Query::Catalog(id, job.language, job.uri, job.offset, job.token);
                 let mut bytes = serde_json::to_vec(&query)?;
                 bytes.push(b'\n');
                 timeout(Duration::from_secs(3), writer.write_all(&bytes)).await??;
@@ -227,18 +229,20 @@ pub fn run() -> Result<()> {
                 let clip = rt.block_on(canvas(&session, &uri)).unwrap_or_default();
                 serde_json::to_writer(&mut output, &clip)?
             }
-            Query::Artist(uri, id) => {
-                serde_json::to_writer(&mut output, &rt.block_on(artist(&session, &uri, &id)))?
-            }
-            Query::Catalog(id, section, uri, offset, access) => {
+            Query::Artist(uri, id, language) => serde_json::to_writer(
+                &mut output,
+                &rt.block_on(tr::REQUEST_LANGUAGE.scope(language, artist(&session, &uri, &id))),
+            )?,
+            Query::Catalog(id, language, uri, offset, access) => {
                 let session = session.clone();
                 rt.spawn(async move {
-                    let result = timeout(Duration::from_secs(16), async {
-                        match section {
-                            Some(n) => crate::discovery::shelf(&session, n, offset, &access).await,
-                            None => crate::discovery::metadata(&session, &uri, offset).await,
-                        }
-                    })
+                    let result = timeout(
+                        Duration::from_secs(16),
+                        crate::i18n::REQUEST_LANGUAGE.scope(
+                            language,
+                            crate::discovery::metadata(&session, &uri, offset, &access),
+                        ),
+                    )
                     .await
                     .ok()
                     .and_then(Result::ok);
@@ -401,14 +405,14 @@ async fn track_credits(session: &Session, uri: &str) -> Card {
         }
         for a in meta.artists_with_role.iter() {
             let role = match a.role as i32 {
-                1 => "Виконавець",
-                2 => "За участі",
-                3 => "Ремікс",
-                4 => "Актор",
-                5 => "Композитор",
-                6 => "Диригент",
-                7 => "Оркестр",
-                _ => "Учасник",
+                1 => tr::artist(),
+                2 => tr::featuring(),
+                3 => tr::remix(),
+                4 => tr::actor(),
+                5 => tr::composer(),
+                6 => tr::conductor(),
+                7 => tr::orchestra(),
+                _ => tr::contributor(),
             };
             card.credits.push((a.name.clone(), role.into()))
         }
@@ -606,7 +610,7 @@ async fn catalog_routes_out_of_order_replies_and_skips_cancelled_pages() {
         results.push(Some(result));
         assert!(
             tx.send(Lookup {
-                section: None,
+                language: Default::default(),
                 uri: "test".into(),
                 offset,
                 token: String::new(),

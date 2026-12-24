@@ -51,7 +51,7 @@ impl Spot {
                                 .min_w_0()
                                 .gap(px(2.))
                                 .child(bold(l.profile.clone(), 15., INK))
-                                .child(label("Переглянути профіль", 12., SUB)),
+                                .child(label(tr::view_profile(), 12., SUB)),
                         )
                         .child(icon("right", 15., SUB)),
                 )
@@ -65,7 +65,7 @@ impl Spot {
                     "option-0"
                 },
                 "settings",
-                "Налаштування",
+                tr::settings(),
                 Cmd::Go(Page::Settings),
                 cx,
             )
@@ -76,7 +76,7 @@ impl Spot {
                 menu = menu.child(entry(
                     "profile-web",
                     "external",
-                    "Відкрити у Spotify",
+                    tr::open_spotify(),
                     Cmd::OpenProfile,
                     cx,
                 ));
@@ -84,7 +84,7 @@ impl Spot {
             menu = menu.child(settings::divider().my(px(4.))).child(entry(
                 "profile-logout",
                 "logout",
-                "Вийти з акаунта",
+                tr::sign_out(),
                 Cmd::Logout,
                 cx,
             ));
@@ -115,7 +115,7 @@ impl Spot {
                                 cx,
                             )
                             .debug_selector(|| "refresh-devices".into())
-                            .tooltip(|_, cx| cx.new(|_| Tip("Оновити список")).into()),
+                            .tooltip(|_, cx| cx.new(|_| Tip(tr::refresh())).into()),
                         )
                     })
                     .child(button("close-connect", "close", 16., SUB, Cmd::Close, cx)),
@@ -140,7 +140,7 @@ impl Spot {
             if let Some(error) = devices.error {
                 list = list.child(settings::note(error).p(px(12.)).text_color(rgb(0xffbb95)));
             } else if devices.list.is_empty() {
-                list=list.child(settings::note("Немає доступних пристроїв. Відкрий Spotify на іншому пристрої та онови список.").p(px(12.)));
+                list = list.child(settings::note(tr::no_devices()).p(px(12.)));
             }
             for (i, d) in devices.list.iter().enumerate() {
                 let pending = devices.pending.as_ref() == Some(&d.id);
@@ -152,18 +152,18 @@ impl Spot {
                     INK
                 };
                 let status = if pending {
-                    "Перемикання…"
+                    tr::switching()
                 } else if d.restricted {
-                    "Керування недоступне"
+                    tr::no_control()
                 } else if d.active {
-                    "Активний пристрій"
+                    tr::active_device()
                 } else {
                     match d.kind.as_str() {
-                        "computer" => "Комп’ютер",
-                        "smartphone" => "Телефон",
-                        "speaker" => "Колонка",
-                        "tv" => "Телевізор",
-                        "tablet" => "Планшет",
+                        "computer" => tr::computer(),
+                        "smartphone" => tr::phone(),
+                        "speaker" => tr::speaker(),
+                        "tv" => tr::tv(),
+                        "tablet" => tr::tablet(),
                         _ => "Spotify Connect",
                     }
                 };

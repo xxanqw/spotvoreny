@@ -1,5 +1,6 @@
 //! Manage only our private Soloist install. An external daemon is never stopped or updated.
 use super::soloist::{Control, Event};
+use crate::i18n as tr;
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use std::{
@@ -228,7 +229,7 @@ pub async fn run(
                         version(&dir.join("soloist")).await.unwrap_or_default(),
                     ));
                 }
-                Err(_) => note("Не вдалося запустити Soloist"),
+                Err(_) => note(tr::soloist_failed()),
             }
         }
         if visualize && playing && (child.is_some() || !managed) {
@@ -255,7 +256,7 @@ pub async fn run(
                 }
                 Ok(Control::Update)=>{user_check=true;check=true;}
                 Ok(Control::Key(key))=>{
-                    if !valid_key(key.trim()) {key_result(Err("Перевір API-ключ Soloist"));continue}
+                    if !valid_key(key.trim()) {key_result(Err(tr::check_key()));continue}
                     pending_key=Some(key);user_check=true;check=true;
                 }
                 Ok(Control::Restart)=>{playing=false;restart=true;}
@@ -266,14 +267,14 @@ pub async fn run(
                     child=None;playing=false;
                     if status.code()==Some(10){
                         if !expired{check=true;expired=true;}
-                        note("Версія Soloist застаріла. Потрібне оновлення.");
+                        note(tr::outdated());
                     }else if staged&&!status.success()&&dir.join("previous").is_file(){
                         staged=false;
                         if fs::rename(dir.join("previous"),dir.join("soloist")).is_ok(){
                             let _=fs::remove_file(dir.join("etag"));restart=true;
-                            note("Відновлено попередню версію Soloist");
+                            note(tr::rollback());
                         }
-                    }else{note("Soloist зупинено. Перевір ключ або перезапусти рушій.")}
+                    }else{note(tr::soloist_stopped())}
                 }
             },
             _=checks.tick()=>{check=managed||child.is_some();}
@@ -284,17 +285,17 @@ pub async fn run(
                         expired=false;
                         staged=true;
                         if marker.exists(){restart=true;}
-                        note(&format!("Soloist {v} встановлено{}",if playing{" · перезапуск після паузи"}else{""}));
+                        note(&tr::installed(v,if playing{tr::restart_on_pause()}else{""}));
                     }
-                    Ok(Ok(None))=>if user_check{note("Soloist актуальний")},
-                    _=>note("Не вдалося перевірити оновлення Soloist")
+                    Ok(Ok(None))=>if user_check{note(tr::up_to_date())},
+                    _=>note(tr::update_failed())
                 }
                 user_check=false;
                 if let Some(key)=pending_key.take(){
-                    if !dir.join("soloist").exists(){key_result(Err("Не вдалося завантажити Soloist. Перевір з’єднання."));continue}
+                    if !dir.join("soloist").exists(){key_result(Err(tr::download_failed()));continue}
                     if let Some(mut c)=child.take(){let _=c.kill().await;}
                     playing=false;
-                    key_result(setup(&dir,&key).await.map_err(|_| "Soloist не прийняв ключ. Перевір його та спробуй ще раз."));
+                    key_result(setup(&dir,&key).await.map_err(|_| tr::invalid_key()));
                     restart=marker.exists();
                 }
             }

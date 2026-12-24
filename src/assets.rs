@@ -14,6 +14,8 @@ impl Assets {
         embed!(
             "Spotvoreny.svg",
             "Spotvoreny-Mark-White.svg",
+            "vinyl-light.svg",
+            "vinyl-grooves.svg",
             "drive.webp",
             "c0.webp",
             "c1.webp",
@@ -207,8 +209,60 @@ fn crop<const W: u32, const H: u32>(
     std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(cropped)]))
 }
 
-// Share the decoded cover with the image view. GPUI caches the resulting
-// swatch by resource, so scrolling never re-samples pixels or fetches a URL.
+// Use the same decoded square for the full cover, thumbnails and swatch.
+fn square(
+    source: gpui::Resource,
+    cx: &mut gpui::App,
+) -> impl Future<Output = <SquareArt as gpui::Asset>::Output> + Send + 'static {
+    match &source {
+        gpui::Resource::Embedded(path) if path.starts_with("art/") => {
+            cx.fetch_asset::<SquareArt>(&source).0
+        }
+        _ => cx.fetch_asset::<gpui::ImgResourceLoader>(&source).0,
+    }
+}
+
+// A single GPU texture sample per pixel loses thin details on small covers.
+// Pre-filter on GPUI's asset executor, caching by resource and physical size.
+pub struct Thumbnail;
+impl gpui::Asset for Thumbnail {
+    type Source = (gpui::Resource, u32);
+    type Output = <SquareArt as gpui::Asset>::Output;
+
+    fn load(
+        (source, edge): Self::Source,
+        cx: &mut gpui::App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let photo = square(source, cx);
+        async move { Ok(resample(photo.await?, edge)) }
+    }
+}
+
+fn resample(
+    photo: std::sync::Arc<gpui::RenderImage>,
+    edge: u32,
+) -> std::sync::Arc<gpui::RenderImage> {
+    use image::imageops::{FilterType, resize};
+    let size = photo.size(0);
+    let w = u32::from(size.width);
+    if w == edge || size.width != size.height {
+        return photo;
+    }
+    let pixels = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        w,
+        w,
+        photo.as_bytes(0).expect("decoded frame"),
+    )
+    .expect("BGRA buffer");
+    let filter = if w > edge * 3 {
+        FilterType::Triangle
+    } else {
+        FilterType::CatmullRom
+    };
+    let scaled = resize(&pixels, edge, edge, filter);
+    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(scaled)]))
+}
+
 pub struct CoverTone;
 impl gpui::Asset for CoverTone {
     type Source = gpui::Resource;
@@ -218,12 +272,7 @@ impl gpui::Asset for CoverTone {
         source: Self::Source,
         cx: &mut gpui::App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let photo = match &source {
-            gpui::Resource::Embedded(path) if path.starts_with("art/") => {
-                cx.fetch_asset::<SquareArt>(&source).0
-            }
-            _ => cx.fetch_asset::<gpui::ImgResourceLoader>(&source).0,
-        };
+        let photo = square(source, cx);
         async move { dominant(photo.await.ok()?.as_ref()) }
     }
 }
@@ -282,6 +331,25 @@ mod tests {
             super::dominant(&gpui::RenderImage::new([image::Frame::new(empty)])),
             None
         );
+    }
+
+    #[test]
+    fn small_artwork_filters_fine_detail_without_changing_original() {
+        let stripes = image::RgbaImage::from_fn(160, 160, |x, _| {
+            image::Rgba([if x % 2 == 0 { 255 } else { 0 }, 0, 10, 255])
+        });
+        let original = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(stripes)]));
+        let small = super::resample(original.clone(), 32);
+        assert_eq!(u32::from(small.size(0).width), 32);
+        for p in small.as_bytes(0).unwrap().as_chunks::<4>().0 {
+            assert!((110..=145).contains(&p[0]));
+            assert_eq!(p[1..], [0, 10, 255]);
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &original,
+            &super::resample(original.clone(), 160)
+        ));
+        assert_eq!(u32::from(super::resample(small, 56).size(0).width), 56);
     }
 
     #[test]

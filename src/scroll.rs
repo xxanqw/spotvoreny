@@ -13,6 +13,9 @@ pub enum Pane {
     Now,
 }
 
+// The row and its input handlers share a position, independent of the page's vertical scroll.
+pub type Strip = std::rc::Rc<std::cell::RefCell<Motion>>;
+
 #[derive(Default)]
 pub struct Motion {
     pub y: f32,

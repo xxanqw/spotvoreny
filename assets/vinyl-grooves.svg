@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="-192 -192 384 384">
+  <!-- The tracks share a groove every three units and a smooth lead-out. -->
+  <defs>
+    <radialGradient id="groove" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="3" spreadMethod="repeat">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".34" stop-color="white"/>
+      <stop offset=".7" stop-color="white" stop-opacity="0"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <circle r="183" fill="url(#groove)"/>
+  <g stroke="white" fill="none" stroke-width="2">
+    <circle r="91"/>
+    <circle r="112"/>
+    <circle r="136"/>
+    <circle r="160"/>
+  </g>
+</svg>

@@ -1,19 +1,10 @@
 //! Stable page handles for Spotify entities. Only the offline demo creates sample shelves.
+use crate::i18n as tr;
 use crate::model::{Id, Page, Playlist, Track};
 use crate::release::{Format, Group, Release};
 use serde::{Deserialize, Serialize};
 
 pub const LIKED_URI: &str = "spotify:collection:tracks";
-pub const HEADINGS: [&str; 6] = [
-    "Зроблено для тебе",
-    "Твої найкращі мікси",
-    "Нові релізи",
-    "Нещодавно прослухане",
-    "Твої подкасти",
-    "Твої топвиконавці",
-];
-pub const PERIODS: [&str; 3] = ["short_term", "medium_term", "long_term"];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Playlist,
@@ -28,12 +19,12 @@ impl Kind {
     pub fn title(self) -> &'static str {
         match self {
             Self::Dj => "DJ Mix",
-            Self::Radio => "Радіо треку",
-            Self::Playlist => "Плейліст",
-            Self::Album => "Альбом",
-            Self::Artist => "Виконавець",
-            Self::Show => "Подкаст",
-            Self::Audiobook => "Аудіокнига",
+            Self::Radio => tr::track_radio(),
+            Self::Playlist => tr::playlist(),
+            Self::Album => tr::album(),
+            Self::Artist => tr::artist(),
+            Self::Show => tr::podcast(),
+            Self::Audiobook => tr::audiobook(),
         }
     }
     pub fn context(self) -> bool {
@@ -51,6 +42,24 @@ pub struct Item {
     pub art: usize,
 }
 
+impl Item {
+    pub fn subtitle_text(&self) -> String {
+        if self.kind == Kind::Artist {
+            tr::artist_stats(&self.subtitle)
+        } else {
+            self.subtitle.clone()
+        }
+    }
+    pub fn has_subtitle(&self) -> bool {
+        !self.subtitle.is_empty()
+            && if self.kind == Kind::Artist {
+                tr::credit(&self.subtitle) != tr::artist()
+            } else {
+                self.subtitle != self.kind.title()
+            }
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PublicProfile {
     pub name: String,
@@ -59,8 +68,21 @@ pub struct PublicProfile {
     pub following: Option<u64>,
     pub total: u64,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HomeSection {
+    #[serde(default)]
+    pub section_id: Option<SectionId>,
+    #[serde(default)]
+    pub next: Option<usize>,
+    pub title: String,
+    pub shortcuts: bool,
+    pub cards: Vec<Item>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home: Vec<HomeSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub playlist_uris: Vec<String>,
     #[serde(default)]
@@ -83,14 +105,26 @@ pub struct Batch {
     pub follow: Option<bool>,
     pub next: Option<usize>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SectionId([u8; 22]);
+impl SectionId {
+    pub fn parse(uri: &str) -> Option<Self> {
+        let id = uri.strip_prefix("spotify:section:")?;
+        crate::account::valid(id).then_some(Self(id.as_bytes().try_into().ok()?))
+    }
+
+    pub fn uri(self) -> String {
+        format!("spotify:section:{}", String::from_utf8_lossy(&self.0))
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
+    Home(crate::i18n::Language),
+    Section(usize, SectionId, crate::i18n::Language),
     Profile,
     Library,
     SavedAlbums,
     FollowedArtists,
-    Shelf(usize),
-    Top(usize),
     Detail(usize),
     Releases(usize, Group),
 }
@@ -107,7 +141,9 @@ pub struct PageData {
     pub busy: bool,
     pub error: Option<LoadError>,
     pub loaded: bool,
-    pub first: usize,
+    pub section_id: Option<SectionId>,
+    pub stalled: bool,
+    pub strip: std::cell::OnceCell<crate::scroll::Strip>,
 }
 #[derive(Default)]
 pub struct Details {
@@ -140,11 +176,11 @@ pub enum LibraryFilter {
 impl LibraryFilter {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "Медіатека",
-            Self::Playlists => "Плейлісти",
-            Self::Albums => "Альбоми",
-            Self::Singles => "Сингли й EP",
-            Self::Artists => "Виконавці",
+            Self::All => tr::library(),
+            Self::Playlists => tr::playlists(),
+            Self::Albums => tr::albums(),
+            Self::Singles => tr::singles(),
+            Self::Artists => tr::artists(),
         }
     }
 
@@ -173,6 +209,10 @@ impl LibraryFilter {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub home: PageData,
+    pub sections: Vec<(String, PageData)>,
+    pub features: Vec<(String, Id)>,
+    pub shortcuts: Vec<Page>,
     pub profile_url: Option<reqwest::Url>,
     pub profile: PageData,
     pub profile_info: Option<PublicProfile>,
@@ -182,19 +222,29 @@ pub struct Catalog {
     pub pinned: std::collections::HashSet<String>,
     pub owners: std::collections::HashMap<usize, String>,
     pub entries: Vec<Entry>,
-    pub shelves: [PageData; 6],
-    pub top: [PageData; 3],
-    pub period: usize,
+    pub recent: PageData,
 }
 impl Catalog {
+    pub fn current(&self, target: Target) -> bool {
+        match target {
+            Target::Detail(n) | Target::Releases(n, _) => n < self.entries.len(),
+            Target::Home(language) => language == crate::i18n::current(),
+            Target::Section(i, id, language) => {
+                language == crate::i18n::current()
+                    && self.sections.get(i).and_then(|(_, data)| data.section_id) == Some(id)
+            }
+            _ => true,
+        }
+    }
+
     pub fn data(&mut self, target: Target) -> &mut PageData {
         match target {
+            Target::Home(_) => &mut self.home,
+            Target::Section(i, ..) => &mut self.sections[i].1,
             Target::Library => &mut self.saved,
             Target::SavedAlbums => &mut self.albums,
             Target::FollowedArtists => &mut self.artists,
             Target::Profile => &mut self.profile,
-            Target::Shelf(n) => &mut self.shelves[n],
-            Target::Top(n) => &mut self.top[n],
             Target::Detail(n) => &mut self.entries[n].data,
             Target::Releases(n, group) => &mut self.entries[n].details.discography[group as usize],
         }
@@ -210,6 +260,9 @@ impl Catalog {
             // Preserve the entry ID and any richer details from an open page.
             if !item.name.is_empty() {
                 entry.item.name = item.name;
+            }
+            if entry.item.subtitle.is_empty() {
+                entry.item.subtitle = item.subtitle;
             }
             if !item.image.is_empty()
                 && (!entry.data.loaded
@@ -228,7 +281,60 @@ impl Catalog {
         });
         i
     }
+    pub fn clear_home(&mut self) {
+        self.home = PageData::default();
+        self.sections.clear();
+        self.features.clear();
+        self.shortcuts.clear();
+    }
     pub fn apply(&mut self, target: Target, offset: usize, mut batch: Batch, tracks: Vec<Id>) {
+        if matches!(target, Target::Home(_)) {
+            self.clear_home();
+            let mut featured = std::collections::HashSet::new();
+            for section in batch.home {
+                let mut ids = Vec::new();
+                for card in section.cards {
+                    let release = batch.releases.remove(&card.uri);
+                    let i = self.add(card);
+                    let entry = &mut self.entries[i];
+                    if let Some(release) = release
+                        && entry.details.release.is_none()
+                    {
+                        entry.details.release = Some(Box::new(release));
+                    }
+                    if !ids.contains(&i) {
+                        ids.push(i)
+                    }
+                }
+                if section.shortcuts {
+                    self.shortcuts.extend(ids.into_iter().map(Page::Media));
+                } else if let [id] = ids.as_slice()
+                    && section.next.is_none()
+                {
+                    // Spotify sends each discovery card as its own section.
+                    // Classify before the UI filters a mixed shelf down to one item.
+                    if featured.insert(*id) {
+                        self.features.push((section.title, *id));
+                    }
+                } else if !ids.is_empty() {
+                    self.sections.push((
+                        section.title,
+                        PageData {
+                            ids,
+                            section_id: section.section_id,
+                            next: section.next,
+                            loaded: true,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            self.home = PageData {
+                loaded: true,
+                ..Default::default()
+            };
+            return;
+        }
         let ids: Vec<_> = batch
             .items
             .into_iter()
@@ -237,7 +343,7 @@ impl Catalog {
                     && item.kind == Kind::Playlist
                     && !item.subtitle.is_empty())
                 .then(|| item.subtitle.clone());
-                let description = (matches!(target, Target::Shelf(_))
+                let description = (matches!(target, Target::Section(..))
                     && item.kind == Kind::Playlist)
                     .then(|| item.subtitle.clone());
                 let release = batch.releases.remove(&item.uri);
@@ -319,18 +425,23 @@ impl Catalog {
         }
         if matches!(
             target,
-            Target::Shelf(_)
+            Target::Section(..)
                 | Target::Library
                 | Target::SavedAlbums
                 | Target::FollowedArtists
                 | Target::Profile
                 | Target::Releases(..)
         ) {
+            let previous = data.ids.len();
             for id in ids {
                 if !data.ids.contains(&id) {
                     data.ids.push(id)
                 }
             }
+            // A duplicate-only page can still have a valid continuation.
+            // Keep manual paging available without starting a request loop.
+            data.stalled = offset > 0 && data.ids.len() == previous;
+            data.next = data.next.filter(|&n| n > offset);
             return;
         }
         data.ids.extend(tracks);
@@ -431,14 +542,51 @@ impl Catalog {
         }
         order
     }
+    fn demo_sections() -> [(usize, &'static str); 4] {
+        [
+            (0, tr::made_for_you()),
+            (1, tr::top_mixes()),
+            (2, tr::new_releases()),
+            (3, tr::top_artists()),
+        ]
+    }
+    pub fn localize_demo(&mut self, tracks: &[Track]) {
+        for entry in &mut self.entries {
+            let item = &mut entry.item;
+            if item.uri.starts_with("demo:playlist:0:") {
+                item.subtitle = tr::demo_playlist().into();
+            } else if let Some(i) = item
+                .uri
+                .strip_prefix("demo:playlist:1:")
+                .and_then(|i| i.parse::<usize>().ok())
+            {
+                item.name = tr::mix(i + 1);
+            } else if item.kind == Kind::Artist
+                && let Some(&id) = entry.data.ids.last()
+            {
+                let t = &tracks[id];
+                entry.details.bio = tr::demo_bio(&t.artist, &t.album);
+            }
+        }
+
+        for ((title, _), (_, label)) in self.sections.iter_mut().zip(Self::demo_sections()) {
+            *title = label.into();
+        }
+        for (title, _) in &mut self.features {
+            *title = tr::for_you().into();
+        }
+    }
     pub fn demo(tracks: &[Track], lists: &[Playlist]) -> Self {
         let mut c = Self::default();
+        c.shortcuts.push(Page::Liked);
+        c.shortcuts.extend((0..lists.len()).map(Page::List));
+        let mut shelves: [PageData; 4] = Default::default();
         for (i, t) in tracks.iter().enumerate() {
             let artist = c.add(Item {
                 kind: Kind::Artist,
                 uri: format!("demo:artist:{}", t.artist),
                 name: t.artist.clone(),
-                subtitle: "Виконавець".into(),
+                subtitle: tr::artist().into(),
                 image: String::new(),
                 art: t.art,
             });
@@ -452,25 +600,22 @@ impl Catalog {
             });
             c.entries[artist].data.ids.push(i);
             c.entries[artist].details.follow = Some(false);
-            c.entries[artist].details.bio = format!(
-                "{} • {}. 🎧 У деморежимі доступні тільки треки з локальної колекції.",
-                t.artist, t.album
-            );
+            c.entries[artist].details.bio = tr::demo_bio(&t.artist, &t.album);
             for group in [Group::All, Group::Albums] {
                 c.entries[artist].details.discography[group as usize]
                     .ids
                     .push(album);
             }
             c.entries[album].data.ids.push(i);
-            if !c.shelves[5].ids.contains(&artist) {
-                c.shelves[5].ids.push(artist)
+            if !shelves[3].ids.contains(&artist) {
+                shelves[3].ids.push(artist)
             }
-            if !c.shelves[2].ids.contains(&album) {
-                c.shelves[2].ids.push(album)
+            if !shelves[2].ids.contains(&album) {
+                shelves[2].ids.push(album)
             }
         }
-        for &a in &c.shelves[5].ids {
-            c.entries[a].details.related.ids = c.shelves[5]
+        for &a in &shelves[3].ids {
+            c.entries[a].details.related.ids = shelves[3]
                 .ids
                 .iter()
                 .copied()
@@ -478,13 +623,13 @@ impl Catalog {
                 .take(6)
                 .collect();
         }
-        for r in 0..2 {
+        for (r, shelf) in shelves.iter_mut().enumerate().take(2) {
             for (i, list) in lists.iter().enumerate() {
                 let t = &tracks[(i + 5 * r) % tracks.len()];
                 let (name, subtitle, art) = if r == 0 {
-                    (list.title.clone(), "Демоплейліст".into(), list.art)
+                    (list.title.clone(), tr::demo_playlist().into(), list.art)
                 } else {
-                    (format!("Мікс {}", i + 1), t.artist.clone(), t.art)
+                    (tr::mix(i + 1), t.artist.clone(), t.art)
                 };
                 let n = c.add(Item {
                     kind: Kind::Playlist,
@@ -495,21 +640,22 @@ impl Catalog {
                     art,
                 });
                 c.entries[n].data.ids = list.tracks.clone();
-                c.shelves[r].ids.push(n);
+                shelf.ids.push(n);
             }
         }
-        for (i, d) in c.top.iter_mut().enumerate() {
-            d.ids = (0..tracks.len().min(10))
-                .map(|j| (j + i * 3) % tracks.len())
-                .collect();
-            d.next = Some(d.ids.len()).filter(|&n| n < tracks.len());
-            d.loaded = true;
-        }
+        c.features = shelves[1]
+            .ids
+            .iter()
+            .take(6)
+            .map(|&id| (tr::for_you().into(), id))
+            .collect();
         for e in &mut c.entries {
             e.data.loaded = true;
         }
-        for s in &mut c.shelves {
-            s.loaded = true;
+        for (i, title) in Self::demo_sections() {
+            let mut data = std::mem::take(&mut shelves[i]);
+            data.loaded = true;
+            c.sections.push((title.into(), data));
         }
         c
     }

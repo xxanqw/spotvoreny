@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n as tr;
 
 pub enum AddItems {
     Track(String),
@@ -70,7 +71,7 @@ impl Api {
                 if let Some(credentials) = &self.credentials
                     && let Ok(batch) = self
                         .catalog
-                        .load(credentials, None, &key, 0, &self.access)
+                        .load(credentials, crate::i18n::current(), &key, 0, &self.access)
                         .await
                 {
                     return Ok(batch.playlist_uris);
@@ -100,12 +101,12 @@ impl Api {
         uris.retain(|uri| matches!(crate::share::parts(uri), Some(("track" | "episode", _))));
         let skipped = original - uris.len();
         if uris.is_empty() && skipped > 0 {
-            return Ok(Reply::AddFailed("У плейлісті немає доступних треків"));
+            return Ok(Reply::AddFailed(tr::no_available_tracks()));
         }
         let (id, created) = match destination {
             AddTo::Existing(id) => {
                 if uris.is_empty() {
-                    return Ok(Reply::AddFailed("Плейліст порожній"));
+                    return Ok(Reply::AddFailed(tr::empty_playlist()));
                 }
                 (id, None)
             }
