@@ -23,6 +23,8 @@ pub struct Live {
     api: flume::Sender<Request>,
     index: HashMap<String, Id>,
     pub profile: String,
+    pub user_id: String,
+    adding: bool,
     pub avatar: String,
     pub metadata_ready: bool,
     dj_pending: Option<DjStart>,
@@ -102,6 +104,8 @@ impl Live {
             api,
             index: HashMap::new(),
             profile: String::new(),
+            user_id: String::new(),
+            adding: false,
             avatar: String::new(),
             metadata_ready: false,
             dj_pending: None,
@@ -135,6 +139,37 @@ impl Live {
     }
     pub fn request(&self, job: Request) {
         let _ = self.api.send(job);
+    }
+    pub fn add_items(
+        &mut self,
+        p: &Player,
+        source: AddSource,
+        target: account::AddTo,
+    ) -> &'static str {
+        if self.adding {
+            return "Попереднє додавання ще триває";
+        }
+        let items = match source {
+            AddSource::Track(id) => account::AddItems::Track(p.tracks[id].uri.clone()),
+            AddSource::Playlist(Page::Liked) => account::AddItems::Liked,
+            AddSource::Playlist(page) if p.can_add_playlist(page) => {
+                let uri = match page {
+                    Page::List(i) => &p.prefs.playlists[i].uri,
+                    Page::Media(i) => &p.catalog.entries[i].item.uri,
+                    _ => unreachable!(),
+                };
+                let Some(("playlist", id)) = crate::share::parts(uri) else {
+                    return "Немає доступу до плейліста";
+                };
+                account::AddItems::Playlist(id.into())
+            }
+            _ => return "Немає доступу до плейліста",
+        };
+        if self.api.send(Request::Add(items, target)).is_err() {
+            return "Немає з’єднання зі Spotify";
+        }
+        self.adding = true;
+        "Додаємо до плейліста…"
     }
     pub fn list_id(&self, p: &Player, i: usize) -> String {
         p.prefs.playlists[i]
@@ -725,6 +760,8 @@ impl Spot {
                         }
                     }
                 }
+                l.user_id = identity.id;
+                l.adding = false;
                 l.profile = identity.name;
                 l.avatar = identity.avatar;
                 p.catalog.profile_url = identity.url;
@@ -777,6 +814,8 @@ impl Spot {
                 self.web.clear_secret(cx);
                 self.web.soloist.update(cx, |field, _| field.reset());
                 l.dj_pending = None;
+                l.user_id.clear();
+                l.adding = false;
                 l.profile.clear();
                 l.avatar.clear();
                 l.metadata_ready = false;
@@ -847,6 +886,25 @@ impl Spot {
             Reply::Lists(offset, lists) => {
                 l.loading_library = false;
                 if offset == 0 {
+                    // A library refresh may reassign the indices held by an open menu.
+                    if matches!(
+                        self.popup,
+                        Some(
+                            Popup::Media(Page::List(_))
+                                | Popup::List
+                                | Popup::Edit(Some(_))
+                                | Popup::Add(_)
+                                | Popup::New(AddSource::Playlist(Page::List(_)))
+                        )
+                    ) && !p
+                        .prefs
+                        .playlists
+                        .iter()
+                        .map(|pl| &pl.uri)
+                        .eq(lists.iter().map(|pl| &pl.uri))
+                    {
+                        self.popup = None;
+                    }
                     p.prefs.playlists.clear()
                 }
                 for pl in lists.iter().filter(|pl| crate::dj::is_dj(&pl.uri)) {
@@ -965,6 +1023,46 @@ impl Spot {
                     }
                     self.dirty = true;
                 }
+            }
+            Reply::AddFailed(msg) => {
+                l.adding = false;
+                self.message(msg);
+            }
+            Reply::Added {
+                created,
+                id,
+                added,
+                total,
+                skipped,
+            } => {
+                l.adding = false;
+                if let Some(mut list) = created {
+                    list.owner_id.clone_from(&l.user_id);
+                    self.reply(Reply::Edited(list), cx);
+                } else {
+                    p.catalog.profile = Default::default();
+                    p.catalog.profile_info = None;
+                    if let Some(i) = p
+                        .prefs
+                        .playlists
+                        .iter()
+                        .position(|pl| pl.uri.ends_with(&id))
+                        && (self.page == Page::List(i) || !p.prefs.playlists[i].tracks.is_empty())
+                    {
+                        l.request(Request::Load(Collection::List(id), 0));
+                    }
+                }
+                let mut message = if added < total {
+                    format!("Spotify підтвердив лише {added} з {total}. Перевір плейліст")
+                } else if total == 0 {
+                    "Створено порожній плейліст".into()
+                } else {
+                    format!("Додано до плейліста · {added}")
+                };
+                if skipped > 0 {
+                    message.push_str(&format!(" · Пропущено {skipped} недоступних"));
+                }
+                self.message(&message);
             }
             Reply::Edited(list) => {
                 p.catalog.profile = Default::default();
@@ -1102,13 +1200,7 @@ impl Spot {
         }
         self.player.volume = value
     }
-    pub fn live_command(
-        &mut self,
-        cmd: Command,
-        popup: Option<Popup>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn live_command(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) -> bool {
         use Command::*;
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
@@ -1344,7 +1436,11 @@ impl Spot {
                     l.loading = false
                 }
             }
-            Open(Popup::Edit(_) | Popup::Add(_)) | Like(_) | Remove(_) | AddTo(_, _) | Submit
+            Open(Popup::Edit(_) | Popup::Add(_) | Popup::New(_))
+            | Like(_)
+            | Remove(_)
+            | AddTo(_, _)
+            | Submit
                 if l.profile.is_empty() =>
             {
                 self.go(Page::Settings, cx)
@@ -1353,28 +1449,9 @@ impl Spot {
                 Box::new(p.tracks[i].clone()),
                 !self.likes.contains(&i),
             )),
-            AddTo(i, list) => l.request(Request::Change(l.list_id(p, list), uri(i), true)),
             Remove(i) => {
                 if let Page::List(index) = self.page {
                     l.request(Request::Change(l.list_id(p, index), uri(i), false))
-                }
-            }
-            Submit => {
-                if let Some(Popup::Edit(index)) = popup {
-                    let title: String = self
-                        .editor
-                        .read(cx)
-                        .content
-                        .trim()
-                        .chars()
-                        .take(100)
-                        .collect();
-                    if title.is_empty() {
-                        self.popup = popup;
-                        self.editor.focus_handle(cx).focus(w);
-                        return true;
-                    }
-                    l.request(Request::Edit(index.map(|i| l.list_id(p, i)), title))
                 }
             }
             Toggle | Start | PlayEpisode(_) | Choose(_) | PlayFrom(..) | Next | Prev
@@ -2558,6 +2635,99 @@ mod tests {
         assert!(jobs.is_empty() && commands.is_empty());
     }
     #[gpui::test]
+    fn playlist_menu_adds_full_source_to_new_or_writable_destination(cx: &mut TestAppContext) {
+        use account::{AddItems, AddTo};
+        let (mut l, _, jobs) = mock();
+        l.profile = "Test".into();
+        l.user_id = "me".into();
+        let from = "a".repeat(22);
+        let to = "b".repeat(22);
+        let playlist = |id: &str, owner: &str, collaborative| {
+            account::playlist(
+                &json!({"id":id,"name":"Mix","owner":{"id":owner},"collaborative":collaborative}),
+            )
+            .unwrap()
+        };
+        let mut player = Player::empty();
+        player.prefs.playlists = vec![
+            playlist(&from, "me", false),
+            playlist(&to, "me", false),
+            playlist(&"c".repeat(22), "spotify", false),
+            playlist(&"d".repeat(22), "other", true),
+        ];
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, player);
+            s.live = Some(l);
+            s.page = Page::Home;
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, name: &'static str| {
+            let center = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_click(center, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let open = |cx: &mut VisualTestContext| {
+            let position = cx.debug_bounds("side-0").unwrap().center();
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Right,
+                position,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            click(cx, "option-0");
+        };
+        open(cx);
+        assert!(
+            cx.debug_bounds("new-playlist").unwrap().bottom()
+                <= cx.debug_bounds("add-to-1").unwrap().top()
+        );
+        assert!(cx.debug_bounds("add-to-0").is_none());
+        assert!(cx.debug_bounds("add-to-2").is_none());
+        assert!(cx.debug_bounds("add-to-3").is_some());
+        click(cx, "add-to-1");
+        assert!(
+            matches!(jobs.try_recv(), Ok(Request::Add(AddItems::Playlist(id), AddTo::Existing(target))) if id == from && target == to)
+        );
+        spot.update(cx, |s, cx| s.reply(Reply::AddFailed("Test"), cx));
+        open(cx);
+        click(cx, "new-playlist");
+        assert!(jobs.is_empty());
+        assert_eq!(
+            spot.read_with(cx, |s, cx| s.editor.read(cx).content.to_string()),
+            "Копія · Mix"
+        );
+        click(cx, "submit");
+        assert!(
+            matches!(jobs.try_recv(), Ok(Request::Add(AddItems::Playlist(id), AddTo::New(title))) if id == from && title == "Копія · Mix")
+        );
+        let id = "e".repeat(22);
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::Added {
+                    created: Some(playlist(&id, "me", false)),
+                    id: id.clone(),
+                    added: 100,
+                    total: 110,
+                    skipped: 0,
+                },
+                cx,
+            )
+        });
+        assert!(spot.read_with(cx, |s, _| s.page == Page::List(4)
+            && s.notice.as_ref().unwrap().0.contains("100 з 110")));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Request::Load(account::Collection::List(list), 0)) if list == id)
+        );
+    }
+
+    #[gpui::test]
     fn save_and_share_spotify_playlist(cx: &mut TestAppContext) {
         let (mut l, commands, jobs) = mock();
         l.profile = "Test".into();
@@ -2888,6 +3058,7 @@ mod tests {
     }
     fn identity() -> account::Identity {
         account::Identity {
+            id: "test".into(),
             name: "Test".into(),
             avatar: String::new(),
             url: None,

@@ -61,6 +61,8 @@ pub struct PublicProfile {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlist_uris: Vec<String>,
     #[serde(default)]
     pub releases: std::collections::HashMap<String, Release>,
     #[serde(default)]

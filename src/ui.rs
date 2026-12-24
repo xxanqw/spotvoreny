@@ -23,6 +23,7 @@ use std::rc::Rc;
 pub(crate) use visual::{Edit, PlayerWindow, Preview};
 type Cx<'a> = Context<'a, Spot>;
 const BG: u32 = 0x121212;
+const PANEL_RADIUS: f32 = 8.;
 const INK: u32 = 0xffffff;
 const SUB: u32 = 0xb3b3b3;
 const GREEN: u32 = 0x1ed760;
@@ -343,7 +344,7 @@ fn track_menu(el: Stateful<Div>, id: Id, cx: &Cx) -> Stateful<Div> {
     context_menu(el, Popup::Track(id), cx)
 }
 fn page_menu(el: Stateful<Div>, p: &Player, page: Page, cx: &Cx) -> Stateful<Div> {
-    if Link::Page(page).available(p) {
+    if p.can_add_playlist(page) || Link::Page(page).available(p) {
         context_menu(el, Popup::Media(page), cx)
     } else {
         el
@@ -831,8 +832,38 @@ fn panel(width: f32) -> Div {
         .h_full()
         .flex_none()
         .bg(rgb(BG))
-        .rounded(px(8.))
+        .rounded(px(PANEL_RADIUS))
         .overflow_hidden()
+}
+
+// GPUI clips children to a rectangle, even on a rounded div. Paint only the
+// four outside corners after the scrolling content, video and fixed overlays.
+fn panel_corners() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let r = px(PANEL_RADIUS);
+            let centers = bounds.inset(r);
+            use Corner::*;
+            for corner in [TopLeft, TopRight, BottomLeft, BottomRight] {
+                let clip = Bounds::from_corner_and_size(corner, bounds.corner(corner), size(r, r));
+                // The inner edge of the ring gives us an antialiased cutout.
+                let ring = Bounds::centered_at(centers.corner(corner), size(r * 4., r * 4.));
+                window.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
+                    w.paint_quad(quad(
+                        ring,
+                        r * 2.,
+                        transparent_black(),
+                        r,
+                        rgb(SIDE),
+                        BorderStyle::Solid,
+                    ));
+                });
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 fn viewport(pane: Pane, h: f32, cx: &Cx) -> Div {
     div()
@@ -1817,7 +1848,15 @@ impl Spot {
         let mut v = viewport(Pane::Main, h, cx);
         if y < header {
             v = v
-                .child(at(-y, hero).child(self.hero(width, hero, window, cx)))
+                .child(
+                    page_menu(
+                        at(-y, hero).id("playlist-header"),
+                        &self.player,
+                        self.page,
+                        cx,
+                    )
+                    .child(self.hero(width, hero, window, cx)),
+                )
                 .child(at(hero - y, 82.).child(self.toolbar(width, cx)))
         }
         panel(width).child(
@@ -2580,7 +2619,7 @@ impl Spot {
             .bg(rgb(SIDE))
             .items_center()
             .justify_center()
-            .child(gradient(180., 0x273446ff, 0x080809ff))
+            .child(gradient(180., 0x273446ff, 0x080809ff).rounded(px(PANEL_RADIUS)))
             .child(
                 button("collapse", "down", 25., INK, Cmd::Large, cx)
                     .absolute()
@@ -2604,9 +2643,17 @@ impl Spot {
 
     fn overlay(&mut self, menu: Popup, width: f32, height: f32, cx: &Cx) -> Div {
         let p = &self.player;
-        let modal = matches!(menu, Popup::Edit(_) | Popup::Description(_));
+        let modal = matches!(menu, Popup::Edit(_) | Popup::New(_) | Popup::Description(_));
         let mut lines: Vec<(&'static str, String, Cmd, bool)> = vec![];
         let mut note = None;
+        let add_option = |source| {
+            (
+                "plus",
+                "Додати до плейліста".into(),
+                Cmd::Open(Popup::Add(source)),
+                false,
+            )
+        };
         let mut custom_note = None;
         let title = match menu {
             Popup::Photo(n) => return self.photo_view(n, width, height, cx),
@@ -2655,12 +2702,7 @@ impl Spot {
             Popup::Track(id) => {
                 let song = !p.tracks[id].uri.starts_with("spotify:episode:");
                 if song {
-                    lines.push((
-                        "plus",
-                        "Додати до плейліста".into(),
-                        Cmd::Open(Popup::Add(id)),
-                        false,
-                    ));
+                    lines.push(add_option(AddSource::Track(id)));
                     let liked = self.likes.contains(&id);
                     lines.push((
                         if liked { "saved" } else { "save" },
@@ -2724,6 +2766,9 @@ impl Spot {
                 ""
             }
             Popup::Media(page) => {
+                if p.can_add_playlist(page) {
+                    lines.push(add_option(AddSource::Playlist(page)));
+                }
                 if let Page::Media(n) = page
                     && let Some(saved) = p.playlist_saved(n)
                 {
@@ -2739,15 +2784,20 @@ impl Spot {
                         saved,
                     ));
                 }
-                lines.push((
-                    "share",
-                    "Скопіювати посилання".into(),
-                    Cmd::CopyLink(Link::Page(page)),
-                    false,
-                ));
+                if Link::Page(page).available(p) {
+                    lines.push((
+                        "share",
+                        "Скопіювати посилання".into(),
+                        Cmd::CopyLink(Link::Page(page)),
+                        false,
+                    ));
+                }
                 ""
             }
             Popup::List => {
+                if p.can_add_playlist(self.page) {
+                    lines.push(add_option(AddSource::Playlist(self.page)));
+                }
                 if let Page::List(i) = self.page {
                     if Link::Page(self.page).available(p) {
                         lines.push((
@@ -2797,6 +2847,10 @@ impl Spot {
                 }
                 "Сортування"
             }
+            Popup::New(_) => {
+                note = Some("Створити приватний плейліст і додати до нього вибране.");
+                "Новий плейліст"
+            }
             Popup::Edit(i) => {
                 if i.is_some() {
                     "Перейменувати"
@@ -2813,17 +2867,21 @@ impl Spot {
                 Cmd::Visit(_, Destination::Radio) | Cmd::CopyLink(Link::Track(_))
             )
         };
-        let destinations: Vec<_> = if matches!(menu, Popup::Add(_)) {
+        let destinations: Vec<_> = if let Popup::Add(source) = menu {
             p.prefs
                 .playlists
                 .iter()
                 .enumerate()
-                .filter(|(_, pl)| !crate::dj::is_dj(&pl.uri))
+                .filter(|(i, _)| {
+                    source.accepts(p, *i, self.live.as_ref().map(|l| l.user_id.as_str()))
+                })
                 .collect()
         } else {
             Vec::new()
         };
-        let menu_h = 288_f32.min(destinations.len() as f32 * 32.);
+        let menu_h = 288_f32
+            .min((height - 110.).max(32.))
+            .min(destinations.len() as f32 * 32.);
         let mw = if matches!(menu, Popup::Description(_)) {
             (width - 72.).min(540.)
         } else if modal {
@@ -2834,7 +2892,7 @@ impl Spot {
             294.
         };
         let mh = if matches!(menu, Popup::Add(_)) {
-            menu_h.max(32.) + 40.
+            menu_h + 81.
         } else if compact {
             8. + lines.len() as f32 * 32.
                 + lines.iter().filter(|line| divider(line.2)).count() as f32 * 9.
@@ -2889,7 +2947,11 @@ impl Spot {
                         .child(button("close", "close", 17., SUB, Cmd::Close, cx)),
                 )
             });
-        if let Popup::Add(id) = menu {
+        if let Popup::Add(source) = menu {
+            let back = match source {
+                AddSource::Track(id) => Popup::Track(id),
+                AddSource::Playlist(page) => Popup::Media(page),
+            };
             let m = &mut self.motion[Pane::Menu as usize];
             let n = destinations.len();
             m.constrain(n as f32 * 32., menu_h);
@@ -2898,7 +2960,8 @@ impl Spot {
                 let (index, pl) = destinations[i];
                 list = list.child(
                     at(i as f32 * 32. - m.y, 32.).child(
-                        action(("add-to", index), Cmd::AddTo(id, index), cx)
+                        action(("add-to", index), Cmd::AddTo(source, index), cx)
+                            .debug_selector(|| format!("add-to-{index}"))
                             .size_full()
                             .px(px(9.))
                             .gap(px(10.))
@@ -2909,7 +2972,7 @@ impl Spot {
             }
             card = card
                 .child(
-                    action("back-to-track", Cmd::Open(Popup::Track(id)), cx)
+                    action("back-to-source", Cmd::Open(back), cx)
                         .debug_selector(|| "menu-back".into())
                         .h(px(32.))
                         .gap(px(10.))
@@ -2917,15 +2980,19 @@ impl Spot {
                         .child(icon("left", 15., SUB))
                         .child(bold("Додати до плейліста", 13., INK)),
                 )
-                .child(list.child(thumb(m, menu_h, Pane::Menu, cx)))
-                .when(n == 0, |s| {
-                    s.child(pill(
-                        "new",
-                        "Створити плейліст",
-                        true,
-                        Cmd::Open(Popup::Edit(None)),
-                        cx,
-                    ))
+                .child(
+                    action("new-playlist", Cmd::Open(Popup::New(source)), cx)
+                        .debug_selector(|| "new-playlist".into())
+                        .h(px(32.))
+                        .flex_none()
+                        .gap(px(10.))
+                        .px(px(9.))
+                        .child(icon("plus", 15., INK))
+                        .child(label("До нового", 13., INK)),
+                )
+                .when(n > 0, |s| {
+                    s.child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgba(0xffffff21)))
+                        .child(list.child(thumb(m, menu_h, Pane::Menu, cx)))
                 })
         }
         for (i, (name, title, cmd, on)) in lines.into_iter().enumerate() {
@@ -2988,7 +3055,7 @@ impl Spot {
                     .child(text),
             )
         }
-        if matches!(menu, Popup::Edit(_)) {
+        if matches!(menu, Popup::Edit(_) | Popup::New(_)) {
             card = card
                 .child(
                     div()
@@ -3001,11 +3068,20 @@ impl Spot {
                 )
                 .child(
                     clickable("submit", Cmd::Submit, cx)
+                        .debug_selector(|| "submit".into())
                         .justify_center()
                         .bg(rgb(GREEN))
                         .hover(|s| s.bg(rgb(0x3cea77)))
                         .h(px(40.))
-                        .child(bold("Зберегти", 15., SIDE)),
+                        .child(bold(
+                            if matches!(menu, Popup::New(_)) {
+                                "Створити"
+                            } else {
+                                "Зберегти"
+                            },
+                            15.,
+                            SIDE,
+                        )),
                 );
         }
         self.menu_overlay(card, modal, cx)
@@ -3148,12 +3224,25 @@ impl Render for Spot {
             .w_full()
             .px(px(8.))
             .gap(px(8.))
-            .child(self.sidebar(side, h, window, cx))
-            .child(if lyrics {
-                self.details(mid, h, window, cx)
-            } else {
-                self.content(mid, h, window, cx)
-            })
+            .child(self.sidebar(side, h, window, cx).child(panel_corners()))
+            .child(
+                (if lyrics {
+                    self.details(mid, h, window, cx)
+                } else {
+                    self.content(mid, h, window, cx)
+                })
+                .when(self.pending_link.is_some(), |s| {
+                    s.child(
+                        skeleton::block(2.)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .h(px(4.)),
+                    )
+                })
+                .child(panel_corners()),
+            )
             .when(self.queue || details, |s| {
                 s.child(
                     (if self.queue {
@@ -3161,6 +3250,7 @@ impl Render for Spot {
                     } else {
                         self.details(panel, h, window, cx)
                     })
+                    .child(panel_corners())
                     .when(float, |q| q.absolute().right(px(8.)).top_0().shadow_lg()),
                 )
             })
@@ -3218,16 +3308,6 @@ impl Render for Spot {
         .child(body)
         .when(splash.is_none(), |s| s.child(history_input(cx)))
         .child(self.footer(width, cx))
-        .when(self.pending_link.is_some(), |s| {
-            s.child(
-                skeleton::block(2.)
-                    .absolute()
-                    .top(px(BAR))
-                    .left(px(side + 16.))
-                    .w(px(mid))
-                    .h(px(4.)),
-            )
-        })
         .when_some(
             self.live
                 .as_ref()

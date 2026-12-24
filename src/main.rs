@@ -40,7 +40,43 @@ enum Popup {
     Media(Page),
     List,
     Edit(Option<usize>),
-    Add(Id),
+    Add(AddSource),
+    New(AddSource),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AddSource {
+    Track(Id),
+    Playlist(Page),
+}
+
+impl AddSource {
+    fn accepts(self, p: &Player, index: usize, user: Option<&str>) -> bool {
+        let Some(list) = p.prefs.playlists.get(index) else {
+            return false;
+        };
+        if crate::dj::is_dj(&list.uri)
+            || user.is_some_and(|id| !list.collaborative && (id.is_empty() || list.owner_id != id))
+        {
+            return false;
+        }
+        match self {
+            Self::Playlist(Page::List(i)) => i != index,
+            Self::Playlist(Page::Media(n)) => p
+                .catalog
+                .entries
+                .get(n)
+                .is_some_and(|e| e.item.uri != list.uri),
+            _ => true,
+        }
+    }
+
+    fn demo_tracks(self, p: &Player) -> Vec<Id> {
+        match self {
+            Self::Track(id) => vec![id],
+            Self::Playlist(page) => p.ids(page, "", Sort::Custom, false),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 enum Destination {
@@ -115,7 +151,7 @@ enum Command {
     QueueAdd(Id),
     QueueJump(usize),
     QueueRemove(usize),
-    AddTo(Id, usize),
+    AddTo(AddSource, usize),
     Remove(Id),
     Open(Popup),
     Close,
@@ -678,7 +714,7 @@ impl Spot {
             return;
         }
         if self.popup.is_some() {
-            if key == "enter" && matches!(self.popup, Some(Popup::Edit(_))) {
+            if key == "enter" && matches!(self.popup, Some(Popup::Edit(_) | Popup::New(_))) {
                 self.dispatch(Command::Submit, w, cx)
             }
             return;
@@ -965,7 +1001,7 @@ impl Spot {
         let popup = self.popup.take();
         self.focus.focus(w);
         cx.notify();
-        if self.live.is_some() && self.live_command(cmd, popup, w, cx) {
+        if self.live.is_some() && self.live_command(cmd, w, cx) {
             return;
         }
         if self.player.device == Device::Offline
@@ -1287,57 +1323,107 @@ impl Spot {
             Open(menu) => {
                 self.motion[Pane::Menu as usize].reset();
                 self.popup = Some(menu);
-                if let Popup::Edit(i) = menu {
-                    let title = i
-                        .map(|i| self.player.prefs.playlists[i].title.as_str())
-                        .unwrap_or_default();
-                    self.editor.update(cx, |f, cx| f.set(title, cx));
-                    self.editor.focus_handle(cx).focus(w)
-                }
+                let title = match menu {
+                    Popup::Edit(i) => i
+                        .map(|i| self.player.prefs.playlists[i].title.clone())
+                        .unwrap_or_default(),
+                    Popup::New(AddSource::Playlist(page)) => {
+                        format!("Копія · {}", self.page_title(page))
+                    }
+                    Popup::New(AddSource::Track(id)) => self.player.tracks[id].title.clone(),
+                    _ => return,
+                };
+                self.editor.update(cx, |f, cx| f.set(&title, cx));
+                self.editor.focus_handle(cx).focus(w)
             }
             Close => {}
             Submit => {
-                if let Some(Popup::Edit(index)) = popup {
-                    let title: String = self
-                        .editor
-                        .read(cx)
-                        .content
-                        .trim()
-                        .chars()
-                        .take(48)
-                        .collect();
-                    if title.is_empty() {
-                        self.popup = popup;
-                        self.editor.focus_handle(cx).focus(w);
+                let (index, source) = match popup {
+                    Some(Popup::Edit(index)) => (index, None),
+                    Some(Popup::New(source)) => (None, Some(source)),
+                    _ => return,
+                };
+                let title: String = self
+                    .editor
+                    .read(cx)
+                    .content
+                    .trim()
+                    .chars()
+                    .take(if self.live.is_some() { 100 } else { 48 })
+                    .collect();
+                if title.is_empty() {
+                    self.popup = popup;
+                    self.editor.focus_handle(cx).focus(w);
+                    return;
+                }
+                if let Some(l) = &mut self.live {
+                    if let Some(source) = source {
+                        let message = l.add_items(&self.player, source, account::AddTo::New(title));
+                        self.message(message);
+                    } else {
+                        l.request(account::Request::Edit(
+                            index.map(|i| l.list_id(&self.player, i)),
+                            title,
+                        ));
+                    }
+                    return;
+                }
+                let tracks = source
+                    .map(|s| s.demo_tracks(&self.player))
+                    .unwrap_or_default();
+                let lists = &mut self.player.prefs.playlists;
+                if let Some(i) = index {
+                    lists[i].title = title
+                } else {
+                    let i = lists.len();
+                    lists.push(Playlist {
+                        uri: String::new(),
+                        image: String::new(),
+                        owner: String::new(),
+                        owner_id: String::new(),
+                        collaborative: false,
+                        description: String::new(),
+                        title,
+                        art: 8,
+                        tracks,
+                    });
+                    self.go(Page::List(i), cx)
+                }
+                self.save()
+            }
+            AddTo(source, index) => {
+                if !source.accepts(
+                    &self.player,
+                    index,
+                    self.live.as_ref().map(|l| l.user_id.as_str()),
+                ) {
+                    return;
+                }
+                if let Some(l) = &mut self.live {
+                    let list = l.list_id(&self.player, index);
+                    if let AddSource::Track(id) = source {
+                        l.request(account::Request::Change(
+                            list,
+                            self.player.tracks[id].uri.clone(),
+                            true,
+                        ));
                         return;
                     }
-                    let lists = &mut self.player.prefs.playlists;
-                    if let Some(i) = index {
-                        lists[i].title = title
-                    } else {
-                        let i = lists.len();
-                        lists.push(Playlist {
-                            uri: String::new(),
-                            image: String::new(),
-                            owner: String::new(),
-                            description: String::new(),
-                            title,
-                            art: 8,
-                            tracks: vec![],
-                        });
-                        self.go(Page::List(i), cx)
-                    }
-                    self.save()
+                    let target = account::AddTo::Existing(list);
+                    let message = l.add_items(&self.player, source, target);
+                    self.message(message);
+                    return;
                 }
-            }
-            AddTo(id, index) => {
+                let tracks = source.demo_tracks(&self.player);
                 let ids = &mut self.player.prefs.playlists[index].tracks;
-                if !ids.contains(&id) {
-                    ids.push(id);
+                if matches!(source, AddSource::Track(id) if ids.contains(&id)) {
+                    self.message("Уже є в плейлісті")
+                } else if tracks.is_empty() {
+                    self.message("Плейліст порожній")
+                } else {
+                    ids.extend(tracks);
                     self.save();
                     self.message("Додано до плейліста")
-                } else {
-                    self.message("Уже є в плейлісті")
                 }
             }
             Remove(id) => {

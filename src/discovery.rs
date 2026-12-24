@@ -146,6 +146,7 @@ fn parse_shelf(data: &Value, releases: bool, offset: usize) -> Result<Batch> {
     }
     Ok(batch)
 }
+pub const PLAYLIST_ITEMS: &str = "playlist-items:";
 const PROFILE: &str = "spotify:collection:public-profile";
 const LIBRARY: &str = "spotify:collection:your-library";
 fn saved_release(obj: &Value, uri: &str, b: &mut Batch) -> Option<Item> {
@@ -613,6 +614,20 @@ fn public_profile(data: &Value, offset: usize) -> Result<Batch> {
 }
 
 pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Batch> {
+    if let Some(id) = uri.strip_prefix(PLAYLIST_ITEMS) {
+        ensure!(valid(id));
+        let key = SpotifyUri::from_uri(&format!("spotify:playlist:{id}"))?;
+        let list = Playlist::get(session, &key).await?;
+        // Never copy a truncated snapshot. No per-track metadata is needed here.
+        ensure!(list.tracks().len() == list.length as usize);
+        return Ok(Batch {
+            playlist_uris: list
+                .tracks()
+                .map(|t| t.to_uri().unwrap_or_default())
+                .collect(),
+            ..Default::default()
+        });
+    }
     if uri == PROFILE {
         let url = crate::account::profile_url(&session.username()).context("profile ID")?;
         let id = url.path().strip_prefix("/user/").context("profile path")?;

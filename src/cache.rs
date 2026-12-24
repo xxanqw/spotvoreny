@@ -196,7 +196,7 @@ impl Collection {
     fn key(&self) -> String {
         match self {
             Self::Liked => "liked".into(),
-            Self::Library => "playlists".into(),
+            Self::Library => "playlists-v2".into(), // includes owner IDs and collaboration flags
             Self::Recent => "recent".into(),
             Self::List(id) => format!("list-{id}"),
         }

@@ -30,6 +30,10 @@ pub struct Playlist {
     #[serde(default)]
     pub owner: String,
     #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub collaborative: bool,
+    #[serde(default)]
     pub description: String,
     pub title: String,
     pub art: usize,
@@ -187,6 +191,19 @@ pub struct Player {
     resume: bool,
 }
 impl Player {
+    pub fn can_add_playlist(&self, page: Page) -> bool {
+        self.dj_uri(page).is_none()
+            && match page {
+                Page::Liked => true,
+                Page::List(i) => i < self.prefs.playlists.len(),
+                Page::Media(i) => self
+                    .catalog
+                    .entries
+                    .get(i)
+                    .is_some_and(|e| e.item.kind == crate::Kind::Playlist),
+                _ => false,
+            }
+    }
     pub fn playlist_saved(&self, n: usize) -> Option<bool> {
         let e = self.catalog.entries.get(n)?;
         if !matches!(e.item.kind, crate::Kind::Playlist | crate::Kind::Dj)

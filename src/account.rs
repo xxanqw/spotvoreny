@@ -1,10 +1,12 @@
 //! OAuth, library mutations and metadata. No audio backend or Connect player here.
+mod playlists;
 use crate::auth::{Login, SessionIssue};
 use crate::cache::{self, Cache, Store};
 use crate::catalog::{Batch, Item, LoadError, Target};
 use crate::model::{Page, Playlist, Track};
 use anyhow::{Context, Result, ensure};
 use oauth2::TokenResponse;
+pub use playlists::{AddItems, AddTo};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +39,7 @@ pub enum Request {
     Resolve(String),
     Like(Box<Track>, bool),
     Edit(Option<String>, String),
+    Add(AddItems, AddTo),
     Change(String, String, bool),
     Artist(String, String),
     Canvas(String, crate::canvas_video::Stream),
@@ -71,6 +74,7 @@ pub struct Words {
     pub provider: String,
 }
 pub struct Identity {
+    pub id: String,
     pub name: String,
     pub avatar: String,
     pub url: Option<reqwest::Url>,
@@ -79,6 +83,7 @@ pub struct Identity {
 impl Identity {
     fn parse(me: &Value) -> Option<Self> {
         Some(Self {
+            id: string(&me["id"]),
             name: profile_name(me)?,
             avatar: items(&me["images"])
                 .filter_map(|image| {
@@ -122,6 +127,14 @@ pub enum Reply {
     SearchFailed(crate::search::Query, &'static str),
     Liked(String, bool),
     Edited(Playlist),
+    Added {
+        created: Option<Playlist>,
+        id: String,
+        added: usize,
+        total: usize,
+        skipped: usize,
+    },
+    AddFailed(&'static str),
     Changed(String, String, bool),
     Artist(String, Card),
     ArtistHeader(usize, String, String, String),
@@ -212,6 +225,8 @@ pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
         title: string(&v["name"]),
         uri: format!("spotify:playlist:{id}"),
         owner: string(&v["owner"]["display_name"]),
+        owner_id: string(&v["owner"]["id"]),
+        collaborative: v["collaborative"].as_bool().unwrap_or_default(),
         description: crate::metadata::plain_text(v["description"].as_str().unwrap_or_default()),
         image: art(&v["images"]),
         art: 0,
@@ -256,7 +271,8 @@ impl Request {
             Play(..) | PlayDj(..) | JumpDj(..) | Connect(_) => Lane::Player,
             Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
             Like(..) => Lane::Collection(Collection::Liked),
-            Edit(..) => Lane::Collection(Collection::Library),
+            Edit(..) | Add(_, AddTo::New(_)) => Lane::Collection(Collection::Library),
+            Add(_, AddTo::Existing(id)) => Lane::Collection(Collection::List(id.clone())),
             Change(id, ..) => Lane::Collection(Collection::List(id.clone())),
             SaveItem(_, item, _) => Lane::Save(item.uri.clone()),
             _ => return None,
@@ -639,6 +655,7 @@ impl Api {
             Request::Search(q) => Some(q.clone()),
             _ => None,
         };
+        let adding = matches!(job, Request::Add(..));
         let playback = matches!(job, Request::Play(..) | Request::PlayDj(..));
         let collection = match &job {
             Request::Load(c, _) | Request::Refresh(c) => Some(c.clone()),
@@ -667,6 +684,8 @@ impl Api {
                 };
                 let reply = if let Some(q) = search {
                     Reply::SearchFailed(q, msg)
+                } else if adding {
+                    Reply::AddFailed(msg)
                 } else if playback {
                     Reply::PlaybackError(if status.is_some_and(|s| s == 403) {
                         "Немає доступу до керування. Онови доступ у налаштуваннях"
@@ -925,21 +944,27 @@ impl Api {
                 Reply::Edited(playlist(&json!({"id":id,"name":name})).context("playlist")?)
             }
             Edit(None, name) => {
-                let v = self
-                    .http
-                    .post(format!("{API}/me/playlists"))
-                    .json(&json!({"name":name,"public":false}))
-                    .bearer_auth(&self.access)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                let list = self.create_playlist(&name).await?;
                 self.cache().change_list(None);
                 if self.cache().cancel(&Collection::Library) {
                     next = Some(Load(Collection::Library, 0));
                 }
-                Reply::Edited(playlist(&v).context("playlist")?)
+                Reply::Edited(list)
+            }
+            Add(source, destination) => {
+                let reply = self.add_items(source, destination).await?;
+                if let Reply::Added { id, created, .. } = &reply {
+                    self.cache().change_list(Some(id));
+                    let collection = if created.is_some() {
+                        Collection::Library
+                    } else {
+                        Collection::List(id.clone())
+                    };
+                    if self.cache().cancel(&collection) {
+                        next = Some(Load(collection, 0));
+                    }
+                }
+                reply
             }
             Change(id, uri, add) => {
                 ensure!(valid(&id) && track_id(&uri).is_some());

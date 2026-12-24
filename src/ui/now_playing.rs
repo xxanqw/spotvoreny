@@ -77,8 +77,12 @@ impl Render for CanvasView {
             .size_full()
             .overflow_hidden()
             .when_some(self.picture.clone(), |el, picture| {
-                el.debug_selector(|| "canvas-video".into())
-                    .child(img(picture).size_full().object_fit(ObjectFit::Cover))
+                el.debug_selector(|| "canvas-video".into()).child(
+                    img(picture)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(px(PANEL_RADIUS)),
+                )
             })
     }
 }
