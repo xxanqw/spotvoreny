@@ -94,12 +94,20 @@ pub struct Batch {
     pub tracks: Vec<Track>,
     pub items: Vec<Item>,
     pub related: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appears_on: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_on: Vec<Item>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub plays: std::collections::HashMap<String, u64>,
     #[serde(default)]
     pub description: String,
     pub bio: String,
     pub banner: String,
     pub photo: String,
     pub stats: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_artist: Option<String>,
     pub world_rank: Option<u32>,
     pub gallery: Vec<String>,
     pub follow: Option<bool>,
@@ -145,15 +153,38 @@ pub struct PageData {
     pub stalled: bool,
     pub strip: std::cell::OnceCell<crate::scroll::Strip>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ArtistTab {
+    #[default]
+    AppearsOn,
+    Related,
+    DiscoveredOn,
+}
+
+impl ArtistTab {
+    pub const ALL: [Self; 3] = [Self::AppearsOn, Self::Related, Self::DiscoveredOn];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::AppearsOn => tr::appears_on(),
+            Self::Related => tr::related(),
+            Self::DiscoveredOn => tr::discovered_on(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Details {
+    pub verified: bool,
     pub world_rank: Option<u32>,
     pub gallery: Vec<String>,
     pub photo_index: usize,
     pub release: Option<Box<Release>>,
     pub group: Group,
     pub discography: [PageData; 3],
-    pub related: PageData,
+    pub popular_expanded: bool,
+    pub artist_tab: ArtistTab,
+    pub artist_pages: [PageData; 3],
     pub bio: String,
     pub banner: String,
     pub follow: Option<bool>,
@@ -209,6 +240,7 @@ impl LibraryFilter {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub plays: std::collections::HashMap<String, u64>,
     pub home: PageData,
     pub sections: Vec<(String, PageData)>,
     pub features: Vec<(String, Id)>,
@@ -365,11 +397,22 @@ impl Catalog {
                 i
             })
             .collect();
-        let related = batch
-            .related
-            .into_iter()
-            .map(|item| self.add(item))
-            .collect();
+        self.plays.extend(batch.plays);
+        let artist_pages = [batch.appears_on, batch.related, batch.discovered_on].map(|cards| {
+            cards
+                .into_iter()
+                .map(|card| {
+                    let release = batch.releases.remove(&card.uri);
+                    let i = self.add(card);
+                    if let Some(release) = release
+                        && !self.entries[i].data.loaded
+                    {
+                        self.entries[i].details.release = Some(Box::new(release));
+                    }
+                    i
+                })
+                .collect::<Vec<_>>()
+        });
         if target == Target::Library {
             self.pinned = batch.pinned.into_iter().collect();
             // The streaming grant can arrive after the Web API fallback.
@@ -461,6 +504,8 @@ impl Catalog {
                     entry.item.subtitle = batch.stats;
                 }
                 if entry.item.kind == Kind::Artist {
+                    entry.details.verified =
+                        batch.verified_artist.as_deref() == Some(entry.item.uri.as_str());
                     entry.details.world_rank = batch.world_rank;
                     entry.details.gallery = batch.gallery;
                     if entry.details.gallery.is_empty() {
@@ -475,7 +520,21 @@ impl Catalog {
                 entry.details.bio = batch.bio;
                 entry.details.banner = batch.banner;
                 entry.details.follow = batch.follow;
-                entry.details.related.ids = related;
+                if entry.item.kind == Kind::Artist {
+                    let detail = &mut entry.details;
+                    for (page, ids) in detail.artist_pages.iter_mut().zip(artist_pages) {
+                        page.ids = ids;
+                    }
+                    if detail.artist_pages[detail.artist_tab as usize]
+                        .ids
+                        .is_empty()
+                        && let Some(tab) = ArtistTab::ALL
+                            .into_iter()
+                            .find(|tab| !detail.artist_pages[*tab as usize].ids.is_empty())
+                    {
+                        detail.artist_tab = tab;
+                    }
+                }
             }
         }
     }
@@ -615,7 +674,8 @@ impl Catalog {
             }
         }
         for &a in &shelves[3].ids {
-            c.entries[a].details.related.ids = shelves[3]
+            c.entries[a].details.artist_tab = ArtistTab::Related;
+            c.entries[a].details.artist_pages[ArtistTab::Related as usize].ids = shelves[3]
                 .ids
                 .iter()
                 .copied()

@@ -33,6 +33,7 @@ const GREEN: u32 = 0x1ed760;
 const SIDE: u32 = 0x000000;
 const LINE: u32 = 0x2a2a2a;
 const PAD: f32 = 26.;
+const POPULAR_PREVIEW: usize = 5;
 const FOOT: f32 = 82.;
 const BAR: f32 = 64.;
 
@@ -443,6 +444,7 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
         Slider::Seek => "seek",
         Slider::Volume => "volume",
         Slider::Fps => "vis-fps",
+        Slider::Bars => "vis-bars-slider",
     };
     row()
         .on_children_prepainted(move |children, _, _| {
@@ -494,11 +496,13 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
                                 .size(px(12.))
                                 .rounded_full()
                                 .bg(rgb(INK))
-                                .opacity(if dragging || kind == Slider::Fps {
-                                    1.
-                                } else {
-                                    0.
-                                })
+                                .opacity(
+                                    if dragging || matches!(kind, Slider::Fps | Slider::Bars) {
+                                        1.
+                                    } else {
+                                        0.
+                                    },
+                                )
                                 .group_hover(id, |s| s.opacity(1.)),
                         ),
                 ),
@@ -1902,9 +1906,21 @@ impl Spot {
         )
     }
 
+    fn popular_artist(&self) -> Option<&catalog::Details> {
+        let Page::Media(n) = self.page else {
+            return None;
+        };
+        let entry = &self.player.catalog.entries[n];
+        (entry.item.kind == Kind::Artist).then_some(&entry.details)
+    }
+
     fn table_len(&self) -> usize {
+        // Only limit the rows we paint. Playback still gets the entire top ten.
         if !self.rows.is_empty() {
-            return self.rows.len();
+            return match self.popular_artist() {
+                Some(detail) if !detail.popular_expanded => self.rows.len().min(POPULAR_PREVIEW),
+                _ => self.rows.len(),
+            };
         }
         let p = &self.player;
         let loading = match self.page {
@@ -1925,7 +1941,7 @@ impl Spot {
             return 0;
         }
         // Artist releases can arrive before tracks. Keep their tabs visible.
-        if matches!(self.page,Page::Media(n) if p.catalog.entries[n].item.kind == Kind::Artist) {
+        if self.popular_artist().is_some() {
             2
         } else {
             6
@@ -1944,65 +1960,35 @@ impl Spot {
         let dense = p.prefs.settings.dense;
         let episodes = (self.page == Page::Search && self.find.tab == search::Tab::Episodes)
             || matches!(self.page,Page::Media(n) if p.catalog.entries[n].item.kind==Kind::Show);
-        let album = width > 720.
-            && !matches!(self.page, Page::Media(i) if p.catalog.entries[i].item.kind == Kind::Album);
+        let popular = self.popular_artist().is_some();
+        let rows_start = start + if popular { 0. } else { 51. };
+        let plays = popular
+            || matches!(self.page, Page::Media(i) if p.catalog.entries[i].item.kind == Kind::Album);
+        let compact = plays && width < 565.;
+        let plays_width = if compact {
+            112.
+        } else if popular {
+            // Keep plays near 62% after reserving save, duration and menu.
+            (width * 0.38 - PAD - 2. * 32. - 45. - 3. * 14.).max(112.)
+        } else {
+            136.
+        };
+        let duration_width = if compact { plays_width } else { 45. };
+        let album = width > 720. && !plays;
         let dates =
             width > 940. && !matches!(self.page, Page::Search | Page::Home | Page::Media(_));
         let album_width = width * 0.24;
-        let base = || row().w_full().px(px(10.)).gap(px(14.)).flex_none();
-        let heading = |sort: Sort| {
-            let duration = sort == Sort::Duration;
-            let name = if episodes && sort == Sort::Album {
-                tr::release_date()
-            } else {
-                sort.name()
-            };
-            clickable(sort.name(), Cmd::Sort(sort), cx)
-                .debug_selector(move || format!("column-{sort:?}"))
-                .h_full()
-                .min_w_0()
-                .gap(px(5.))
-                .rounded(px(4.))
-                .hover(|s| s.bg(rgba(0xffffff16)))
-                .when(duration, |s| {
-                    s.justify_center().child(icon("time", 16., SUB))
-                })
-                .when(!duration, |s| s.px(px(7.)).child(label(name, 13., SUB)))
-                .when(self.sort == sort, |s| {
-                    s.child(label(if self.desc { "↓" } else { "↑" }, 13., GREEN))
-                })
-        };
-        // Include the row's 14px gaps in the column hit areas.
-        let head = row()
-            .w_full()
-            .h_full()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                label("#", 13., SUB)
-                    .w(px(26.))
-                    .ml(px(10.))
-                    .mr(px(7.))
-                    .text_center()
-                    .flex_none(),
-            )
-            .child(heading(Sort::Title).flex_1())
-            .when(album, |s| {
-                s.child(heading(Sort::Album).w(px(album_width + 14.)).flex_none())
-            })
-            .when(dates, |s| {
-                s.child(heading(Sort::Date).w(px(168.)).flex_none())
-            })
-            .child(div().w(px(46.)).flex_none())
-            .child(heading(Sort::Duration).w(px(59.)).flex_none())
-            .child(div().w(px(49.)).flex_none());
-        let mut table = div().absolute().inset_0();
         let count = self.table_len();
+        // Keep the sticky header, number and hover target aligned across the whole list.
+        let digits = count.max(1).ilog10() + 1;
+        let number_width = px((digits as f32 * 10.).max(26.));
+        let base = || row().w_full().px(px(10.)).gap(px(14.)).flex_none();
+        let mut table = div().absolute().inset_0();
         if self.rows.is_empty() && count > 0 {
             table = table.debug_selector(|| "loading-tracks".into());
-            for i in scroll::visible(start + 51., h, stride, count) {
+            for i in scroll::visible(rows_start, h, stride, count) {
                 table = table.child(
-                    at(start + 51. + i as f32 * stride, stride)
+                    at(rows_start + i as f32 * stride, stride)
                         .px(px(PAD))
                         .child(
                             base()
@@ -2022,7 +2008,17 @@ impl Spot {
                                 .when(dates, |s| {
                                     s.child(div().w(px(154.)).child(skeleton::line(0.60, 10.)))
                                 })
-                                .child(skeleton::block(4.).w(px(36.)).h(px(10.)).mx(px(42.))),
+                                .when(plays && !compact, |s| {
+                                    s.child(
+                                        div().w(px(plays_width)).child(skeleton::line(0.65, 10.)),
+                                    )
+                                })
+                                .child(
+                                    skeleton::block(4.)
+                                        .w(px(duration_width))
+                                        .h(px(10.))
+                                        .mx(px(42.)),
+                                ),
                         ),
                 );
             }
@@ -2031,10 +2027,11 @@ impl Spot {
             table = table.child(at(start + 72., 34.).child(label(status, 15., SUB).text_center()))
         }
         // The sticky column header occludes the first 45 pixels once pinned.
-        let top = if start < 0. { 45. } else { 0. };
-        let rows = scroll::visible(start + 51. - top, h - top, stride, self.rows.len());
+        let top = if !popular && start < 0. { 45. } else { 0. };
+        let visible_count = count.min(self.rows.len());
+        let rows = scroll::visible(rows_start - top, h - top, stride, visible_count);
         let cover_size = if dense { 29. } else { 41. };
-        for i in scroll::adjacent(rows.clone(), self.rows.len()) {
+        for i in scroll::adjacent(rows.clone(), visible_count) {
             let url = track_image(&p.tracks[self.rows[i]], cover_size);
             if !url.is_empty() {
                 let key = (art_resource(url), thumb_edge(cover_size, window));
@@ -2053,16 +2050,39 @@ impl Spot {
             let number = row()
                 .group_hover("track-row", |s| s.opacity(0.))
                 .justify_center()
-                .w(px(26.))
+                .w(number_width)
                 .flex_none()
                 .when(active && p.playing, |s| s.child(icon("eq", 18., GREEN)))
                 .when(!(active && p.playing), |s| {
-                    s.child(label(
-                        (index + 1).to_string(),
-                        14.,
-                        if active { GREEN } else { SUB },
-                    ))
+                    s.child(
+                        label(
+                            (index + 1).to_string(),
+                            14.,
+                            if active { GREEN } else { SUB },
+                        )
+                        .flex_none()
+                        .debug_selector(move || format!("track-number-{index}")),
+                    )
                 });
+            let play_count = || {
+                let value = p.catalog.plays.get(&t.uri).copied();
+                let cell = row()
+                    .w(px(plays_width))
+                    .flex_none()
+                    .when(!popular || compact, |s| s.justify_end())
+                    .debug_selector(move || format!("track-plays-{index}"));
+                if value.is_none()
+                    && matches!(self.page, Page::Media(n) if p.catalog.entries[n].data.busy)
+                {
+                    cell.child(skeleton::block(4.).w(px(76.)).h(px(10.)))
+                } else {
+                    cell.child(label(
+                        tr::play_count(value),
+                        if compact { 12. } else { 14. },
+                        SUB,
+                    ))
+                }
+            };
             let tr = base()
                 .id(("track", index))
                 .h(px(stride))
@@ -2084,7 +2104,7 @@ impl Spot {
                 .child(
                     row()
                         .relative()
-                        .w(px(26.))
+                        .w(number_width)
                         .h_full()
                         .flex_none()
                         .justify_center()
@@ -2134,33 +2154,110 @@ impl Spot {
                 .when(dates, |s| {
                     s.child(label(t.date.clone(), 13., SUB).w(px(154.)).flex_none())
                 })
+                .when(plays && !compact, |s| s.child(play_count()))
                 .when(!t.uri.starts_with("spotify:episode:"), |s| {
-                    s.child(heart(id, self.likes.contains(&id), cx))
+                    let liked = self.likes.contains(&id);
+                    s.child(heart(id, liked, cx).when(popular && !liked, |s| {
+                        s.opacity(0.).group_hover("track-row", |s| s.opacity(1.))
+                    }))
                 })
                 .when(t.uri.starts_with("spotify:episode:"), |s| {
                     s.child(div().w(px(32.)))
                 })
                 .child(
-                    label(duration(t.seconds), 14., SUB)
-                        .w(px(45.))
-                        .text_right()
-                        .flex_none(),
+                    col()
+                        .debug_selector(move || format!("track-duration-{index}"))
+                        .w(px(duration_width))
+                        .flex_none()
+                        .items_end()
+                        .child(label(duration(t.seconds), 14., SUB))
+                        .when(compact, |s| s.child(play_count())),
                 )
-                .child(button(
-                    "more",
-                    "more",
-                    18.,
-                    SUB,
-                    Cmd::Open(Popup::Track(id)),
-                    cx,
-                ));
+                .child(
+                    button("more", "more", 18., SUB, Cmd::Open(Popup::Track(id)), cx)
+                        .debug_selector(move || format!("track-menu-{index}"))
+                        .when(popular, |s| {
+                            s.opacity(0.).group_hover("track-row", |s| s.opacity(1.))
+                        }),
+                );
             table = table.child(
-                at(start + 51. + index as f32 * stride, stride)
+                at(rows_start + index as f32 * stride, stride)
                     .px(px(PAD - 10.))
                     .child(tr),
             );
         }
-        let bottom = start + 51. + stride * count as f32;
+        if popular {
+            return table;
+        }
+        let heading = |sort: Sort| {
+            let duration = sort == Sort::Duration;
+            let name = if episodes && sort == Sort::Album {
+                tr::release_date()
+            } else {
+                sort.name()
+            };
+            clickable(sort.name(), Cmd::Sort(sort), cx)
+                .debug_selector(move || format!("column-{sort:?}"))
+                .h_full()
+                .min_w_0()
+                .gap(px(5.))
+                .rounded(px(4.))
+                .hover(|s| s.bg(rgba(0xffffff16)))
+                .when(duration, |s| {
+                    s.justify_center().child(icon("time", 16., SUB))
+                })
+                .when(!duration, |s| s.px(px(7.)).child(label(name, 13., SUB)))
+                .when(self.sort == sort, |s| {
+                    s.child(label(if self.desc { "↓" } else { "↑" }, 13., GREEN))
+                })
+        };
+        // Include the row's 14px gaps in the column hit areas.
+        let head = row()
+            .w_full()
+            .h_full()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                label("#", 13., SUB)
+                    .w(number_width)
+                    .ml(px(10.))
+                    .mr(px(7.))
+                    .text_center()
+                    .flex_none(),
+            )
+            .child(heading(Sort::Title).flex_1())
+            .when(album, |s| {
+                s.child(heading(Sort::Album).w(px(album_width + 14.)).flex_none())
+            })
+            .when(dates, |s| {
+                s.child(heading(Sort::Date).w(px(168.)).flex_none())
+            })
+            .when(plays && !compact, |s| {
+                s.child(
+                    label(tr::plays(), 13., SUB)
+                        .w(px(plays_width + 14.))
+                        .pr(px(7.))
+                        .text_right()
+                        .flex_none(),
+                )
+            })
+            .child(div().w(px(46.)).flex_none())
+            .when(!compact, |s| {
+                s.child(heading(Sort::Duration).w(px(59.)).flex_none())
+            })
+            .when(compact, |s| {
+                s.child(
+                    col()
+                        .w(px(duration_width + 14.))
+                        .flex_none()
+                        .items_end()
+                        .pr(px(7.))
+                        .child(heading(Sort::Duration).h(px(22.)).w(px(42.)))
+                        .child(label(tr::plays(), 12., SUB)),
+                )
+            })
+            .child(div().w(px(49.)).flex_none());
+        let bottom = rows_start + stride * count as f32;
         table.child(
             at(start.max(0.).min(bottom - 45.), 45.)
                 .px(px(PAD - 10.))
@@ -3333,6 +3430,10 @@ impl Render for Spot {
                             s.seek_ms((drag.value * s.player.track().seconds as f32 * 1000.) as u64)
                         }
                         Slider::Seek => (),
+                        Slider::Bars => s.edit_visualizer(
+                            Edit::Bars(visualizer::Style::bars_from_fraction(drag.value)),
+                            cx,
+                        ),
                         Slider::Fps => s.edit_visualizer(
                             Edit::Fps(visualizer::Style::from_fraction(drag.value)),
                             cx,

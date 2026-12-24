@@ -78,7 +78,9 @@ impl PlayerWindow {
                         let frame = s.frame.get_or_insert_with(Rc::default);
                         let frame = Rc::make_mut(frame);
                         frame.pulse = signal.pulse;
-                        frame.analyse(&signal.samples, elapsed);
+                        if s.spot.read(cx).player.prefs.settings.visualizer.mode != Mode::Glow {
+                            frame.analyse(&signal.samples, elapsed);
+                        }
                     } else {
                         s.frame = None;
                         s.last_sample = None;
@@ -131,6 +133,7 @@ pub(crate) enum Edit {
     Reverse,
     Strength(u8),
     Fps(u16),
+    Bars(u16),
 }
 
 fn parse_color(text: &str) -> Option<u32> {
@@ -155,6 +158,21 @@ fn tint(color: u32, alpha: f32) -> Hsla {
     Hsla::from(rgb(color)).opacity(alpha.clamp(0., 1.))
 }
 
+// Keep the analyser and its decay envelopes independent of the UI density.
+// Retain narrow peaks when grouping bands and interpolate when adding bars.
+fn bar(values: &[f32; BANDS], i: usize, count: usize) -> f32 {
+    if count <= BANDS {
+        return values[i * BANDS / count..(i + 1) * BANDS / count]
+            .iter()
+            .copied()
+            .fold(0., f32::max);
+    }
+    let at = (i * (BANDS - 1)) as f32 / (count - 1) as f32;
+    let left = at as usize;
+    let right = (left + 1).min(BANDS - 1);
+    values[left] + (values[right] - values[left]) * at.fract()
+}
+
 fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
     let strength = match style.strength {
         1 => 0.62,
@@ -163,15 +181,15 @@ fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
     };
     let stops = style.stops();
     if frame.pulse > 0.01 && style.mode != Mode::Off {
-        let height = area.size.height * (0.32 + 0.55 * frame.pulse);
+        let height = area.size.height * (0.30 + 0.69 * frame.pulse);
         let glow = Bounds::new(
             point(area.left(), area.bottom() - height),
             size(area.size.width, height),
         );
-        paint_palette(w, glow, stops, 0.56 * strength * frame.pulse);
+        paint_palette(w, glow, stops, 0.72 * strength * frame.pulse);
 
         // Two vertical fades give a quadratic falloff over the black footer.
-        // Paint before both visualizers so the trace and controls stay crisp.
+        // Paint before the visualizers so the trace and controls stay crisp.
         for _ in 0..2 {
             w.paint_quad(fill(
                 glow,
@@ -182,20 +200,49 @@ fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
                 ),
             ));
         }
+        // A brief bright rim on strong hits fades faster than the wash above it.
+        let rim = px(2.);
+        paint_palette(
+            w,
+            Bounds::new(
+                point(area.left(), area.bottom() - rim),
+                size(area.size.width, rim),
+            ),
+            stops,
+            0.85 * strength * frame.pulse.powi(3),
+        );
     }
     match style.mode {
-        Mode::Off => {}
-        Mode::Spectrum => {
-            let stride = area.size.width / BANDS as f32;
+        Mode::Off | Mode::Glow => {}
+        Mode::Spectrum | Mode::Mirror => {
+            let count = usize::from(style.bar_count());
+            let stride = area.size.width / count as f32;
+            let gap = (stride * 0.24).min(px(2.));
+            let width = stride - gap;
             let height = area.size.height * 0.88;
-            for (i, &level) in frame.levels.iter().enumerate() {
-                if frame.peaks[i] < 0.004 {
+            for i in 0..count {
+                let peak = bar(&frame.peaks, i, count);
+                if peak < 0.004 {
                     continue;
                 }
-                let color = sample(stops, i as f32 / (BANDS - 1) as f32);
-                let x = area.left() + stride * i as f32 + px(1.);
+                let level = bar(&frame.levels, i, count);
+                let color = sample(stops, i as f32 / (count - 1) as f32);
+                let x = area.left() + stride * i as f32 + gap * 0.5;
+                if style.mode == Mode::Mirror {
+                    for (amplitude, alpha) in [(peak, 0.12), (level, 0.38)] {
+                        if amplitude > 0. {
+                            let h = height * amplitude;
+                            let bounds =
+                                Bounds::new(point(x, area.center().y - h * 0.5), size(width, h));
+                            w.paint_quad(
+                                fill(bounds, tint(color, strength * alpha))
+                                    .corner_radii(width.min(h) * 0.5),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 let top = area.bottom() - height * level;
-                let width = stride - px(2.);
                 if level > 0. {
                     let bounds = Bounds::new(point(x, top), size(width, height * level));
                     w.paint_quad(fill(
@@ -208,38 +255,59 @@ fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
                     ));
                     w.paint_quad(fill(
                         Bounds::new(
-                            point(x - px(1.), top - px(4.)),
+                            point(x - gap * 0.5, top - px(4.)),
                             size(stride, height * level + px(4.)),
                         ),
                         tint(color, 0.05 * strength),
                     ));
                 }
-                let y = area.bottom() - height * frame.peaks[i] - px(3.);
+                let y = area.bottom() - height * peak - px(3.);
                 w.paint_quad(fill(
                     Bounds::new(point(x, y), size(width, px(2.))),
                     tint(color, 0.58 * strength),
                 ));
             }
         }
-        Mode::Wave => {
-            if frame.wave.iter().all(|v| v.abs() < 0.001) {
+        Mode::Wave | Mode::Contour => {
+            let contour = style.mode == Mode::Contour;
+            let samples: &[f32] = if contour { &frame.levels } else { &frame.wave };
+            if samples.iter().all(|v| v.abs() < 0.001) {
                 return;
             }
             let segments = (stops.len() - 1).max(1);
+            let last_index = samples.len() - 1;
             let pos = |i: usize| {
+                let y = if contour {
+                    area.bottom() - area.size.height * (0.07 + samples[i] * 0.82)
+                } else {
+                    area.center().y + area.size.height * (samples[i] * 0.37)
+                };
                 point(
-                    area.left() + area.size.width * (i as f32 / (POINTS - 1) as f32),
-                    area.center().y + area.size.height * (frame.wave[i] * 0.37),
+                    area.left() + area.size.width * (i as f32 / last_index as f32),
+                    y,
                 )
             };
+            let edge = |i: usize| {
+                if contour && i > 0 && i < last_index {
+                    let a = pos(i - 1);
+                    let b = pos(i);
+                    point((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+                } else {
+                    pos(i)
+                }
+            };
             for part in 0..segments {
-                let first = part * (POINTS - 1) / segments;
-                let last = (part + 1) * (POINTS - 1) / segments;
+                let first = part * last_index / segments;
+                let last = (part + 1) * last_index / segments;
                 for (width, alpha) in [(9., 0.07), (4., 0.13), (1.6, 0.57)] {
                     let mut line = PathBuilder::stroke(px(width));
-                    line.move_to(pos(first));
+                    line.move_to(edge(first));
                     for i in first + 1..=last {
-                        line.line_to(pos(i));
+                        if contour {
+                            line.curve_to(edge(i), pos(i - 1));
+                        } else {
+                            line.line_to(pos(i));
+                        }
                     }
                     if let Ok(path) = line.build() {
                         w.paint_path(
@@ -285,6 +353,14 @@ fn palette(style: Style) -> impl IntoElement {
 }
 
 impl Spot {
+    fn visual_bars(&self) -> u16 {
+        self.slider
+            .as_ref()
+            .filter(|drag| drag.kind == Slider::Bars)
+            .map(|drag| Style::bars_from_fraction(drag.value))
+            .unwrap_or_else(|| self.player.prefs.settings.visualizer.bar_count())
+    }
+
     fn visual_fps(&self) -> u16 {
         self.slider
             .as_ref()
@@ -307,6 +383,7 @@ impl Spot {
                 }
             }
             Edit::Fps(value) => style.fps = value,
+            Edit::Bars(value) => style.bars = value,
             Edit::Strength(value) => style.strength = value,
             Edit::Cover(use_cover) => style.cover = use_cover,
             Edit::Palette(colors) => style.set(colors),
@@ -341,6 +418,7 @@ impl Spot {
 
     fn visual_style(&self, window: &mut Window, cx: &mut Cx) -> Style {
         let mut style = self.player.prefs.settings.visualizer;
+        style.bars = self.visual_bars();
         if style.cover {
             let t = self.player.track();
             let tone = cover_tone(
@@ -390,49 +468,92 @@ impl Spot {
     pub(super) fn visual_settings(&self, width: f32, cx: &Cx) -> Div {
         use settings::{card, divider, note};
         let prefs = self.player.prefs.settings.visualizer;
-        let mode = segments(
-            [
-                ("vis-off", tr::off(), Edit::Mode(Mode::Off)),
-                ("vis-bars", tr::spectrum(), Edit::Mode(Mode::Spectrum)),
-                ("vis-wave", tr::wave(), Edit::Mode(Mode::Wave)),
-            ],
-            cx,
-            |edit| matches!(edit,Edit::Mode(m) if m==prefs.mode),
-        );
-        let enabled = prefs.mode != Mode::Off;
-        let basic = card().child(control(tr::mode(), mode)).when(enabled, |s| {
-            s.child(divider()).child(control(
-                tr::brightness(),
-                segments(
-                    [
-                        ("vis-low", tr::soft(), Edit::Strength(1)),
-                        ("vis-normal", tr::normal(), Edit::Strength(2)),
-                        ("vis-high", tr::bright(), Edit::Strength(3)),
-                    ],
-                    cx,
-                    |edit| matches!(edit,Edit::Strength(v) if v==prefs.strength),
-                ),
+        let selected = |edit| matches!(edit, Edit::Mode(m) if m == prefs.mode);
+        let mode = col()
+            .flex_none()
+            .gap(px(4.))
+            .child(segments(
+                [
+                    ("vis-off", tr::off(), Edit::Mode(Mode::Off)),
+                    ("vis-bars", tr::spectrum(), Edit::Mode(Mode::Spectrum)),
+                    ("vis-wave", tr::wave(), Edit::Mode(Mode::Wave)),
+                ],
+                cx,
+                selected,
             ))
-        });
+            .child(segments(
+                [
+                    ("vis-mirror", tr::mirror(), Edit::Mode(Mode::Mirror)),
+                    ("vis-contour", tr::contour(), Edit::Mode(Mode::Contour)),
+                    ("vis-glow", tr::glow(), Edit::Mode(Mode::Glow)),
+                ],
+                cx,
+                selected,
+            ));
+        let enabled = prefs.mode != Mode::Off;
+        let basic = card()
+            .child(control(tr::mode(), mode).h(px(100.)))
+            .when(enabled, |s| {
+                s.child(divider()).child(control(
+                    tr::brightness(),
+                    segments(
+                        [
+                            ("vis-low", tr::soft(), Edit::Strength(1)),
+                            ("vis-normal", tr::normal(), Edit::Strength(2)),
+                            ("vis-high", tr::bright(), Edit::Strength(3)),
+                        ],
+                        cx,
+                        |edit| matches!(edit,Edit::Strength(v) if v==prefs.strength),
+                    ),
+                ))
+            });
         let mut body = col().w_full().flex_none().gap(px(14.)).child(basic);
+        if prefs.mode.uses_bars() {
+            body = body.child(self.numeric_settings(true, cx));
+        }
         if enabled {
             body = body
                 .child(self.color_settings(prefs, width, cx))
-                .child(self.rate_settings(cx));
+                .child(self.numeric_settings(false, cx));
         }
         body.child(note(tr::visualizer_hint()).px(px(4.)))
     }
 
-    fn rate_settings(&self, cx: &Cx) -> Div {
-        let fps = self.visual_fps();
-        let percent = f32::from(fps - visualizer::MIN_FPS)
-            / f32::from(visualizer::MAX_FPS - visualizer::MIN_FPS);
-        let dragging = self.slider.as_ref().is_some_and(|d| d.kind == Slider::Fps);
+    fn numeric_settings(&self, bars: bool, cx: &Cx) -> Div {
+        use visualizer::{MAX_BARS, MAX_FPS, MIN_BARS, MIN_FPS};
+        let (kind, title, current, min, max, presets, id) = if bars {
+            (
+                Slider::Bars,
+                tr::bar_count(),
+                self.visual_bars(),
+                MIN_BARS,
+                MAX_BARS,
+                [24, 48, 75, 96, 120, 150, 192, 240],
+                "bars",
+            )
+        } else {
+            (
+                Slider::Fps,
+                tr::frame_rate(),
+                self.visual_fps(),
+                MIN_FPS,
+                MAX_FPS,
+                [15, 30, 60, 90, 120, 144, 165, 240],
+                "fps",
+            )
+        };
+        let edit = |value| {
+            if bars {
+                Edit::Bars(value)
+            } else {
+                Edit::Fps(value)
+            }
+        };
+        let percent = f32::from(current - min) / f32::from(max - min);
+        let dragging = self.slider.as_ref().is_some_and(|d| d.kind == kind);
         let step = |id: &'static str, increment: i16, text: &'static str| {
-            let value = fps
-                .saturating_add_signed(increment)
-                .clamp(visualizer::MIN_FPS, visualizer::MAX_FPS);
-            clickable(id, Cmd::Visual(Edit::Fps(value)), cx)
+            let value = current.saturating_add_signed(increment).clamp(min, max);
+            clickable(id, Cmd::Visual(edit(value)), cx)
                 .debug_selector(move || id.into())
                 .size(px(30.))
                 .flex_none()
@@ -440,14 +561,14 @@ impl Spot {
                 .rounded_full()
                 .bg(rgb(0x303030))
                 .hover(|s| s.bg(rgb(0x444444)))
-                .child(bold(text, 17., if value == fps { SUB } else { INK }))
+                .child(bold(text, 17., if value == current { SUB } else { INK }))
         };
         let mut rates = row().w_full().flex_none().gap(px(6.)).mb(px(11.));
-        for rate in [15, 30, 60, 90, 120, 144, 165, 240] {
-            let active = fps == rate;
+        for rate in presets {
+            let active = current == rate;
             rates = rates.child(
-                clickable(("vis-fps", rate as usize), Cmd::Visual(Edit::Fps(rate)), cx)
-                    .debug_selector(move || format!("vis-fps-{rate}"))
+                clickable((id, rate as usize), Cmd::Visual(edit(rate)), cx)
+                    .debug_selector(move || format!("vis-{id}-{rate}"))
                     .flex_1()
                     .min_w_0()
                     .h(px(30.))
@@ -463,25 +584,33 @@ impl Spot {
                     .w_full()
                     .mt(px(9.))
                     .justify_between()
-                    .child(bold(tr::frame_rate(), 16., INK))
+                    .child(bold(title, 16., INK))
                     .child(
                         row()
                             .gap(px(8.))
-                            .child(step("fps-dec", -1, "−"))
+                            .child(step(if bars { "bars-dec" } else { "fps-dec" }, -1, "−"))
                             .child(
-                                bold(format!("{fps} FPS"), 14., INK)
-                                    .w(px(70.))
-                                    .text_center()
-                                    .debug_selector(|| "fps-value".into()),
+                                bold(
+                                    if bars {
+                                        current.to_string()
+                                    } else {
+                                        format!("{current} FPS")
+                                    },
+                                    14.,
+                                    INK,
+                                )
+                                .w(px(70.))
+                                .text_center()
+                                .debug_selector(move || format!("{id}-value")),
                             )
-                            .child(step("fps-inc", 1, "+")),
+                            .child(step(if bars { "bars-inc" } else { "fps-inc" }, 1, "+")),
                     ),
             )
             .child(
                 row()
                     .h(px(42.))
                     .px(px(6.))
-                    .child(slider(Slider::Fps, percent, dragging, cx)),
+                    .child(slider(kind, percent, dragging, cx)),
             )
             .child(rates)
     }
@@ -808,7 +937,29 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn demo_animates_both_modes_with_bounded_levels() {
+    fn density_retains_peaks_and_interpolates_between_bands() {
+        use super::{BANDS, bar};
+        use crate::visualizer::{MAX_BARS, MIN_BARS};
+        let old: Settings = serde_json::from_str(r#"{"visualizer":{"fps":120}}"#).unwrap();
+        assert_eq!(old.visualizer.bar_count() as usize, BANDS);
+        let mut levels = [0.; BANDS];
+        levels[BANDS / 2] = 1.;
+        for count in MIN_BARS..=MAX_BARS {
+            let value = f32::from(count - MIN_BARS) / f32::from(MAX_BARS - MIN_BARS);
+            assert_eq!(Style::bars_from_fraction(value), count);
+            let count = usize::from(count);
+            let output: Vec<_> = (0..count).map(|i| bar(&levels, i, count)).collect();
+            if count <= BANDS {
+                assert_eq!(output.iter().sum::<f32>(), 1.);
+            } else {
+                assert!(output.iter().any(|&v| v > 0. && v < 1.));
+                assert!(output.iter().all(|v| (0.0..=1.0).contains(v)));
+            }
+        }
+    }
+
+    #[test]
+    fn demo_animates_with_bounded_levels() {
         let start = demo_frame(0.);
         let next = demo_frame(0.25);
         assert_ne!(start.wave, next.wave);
@@ -846,6 +997,38 @@ mod tests {
             assert!(s.preview.read(cx).paused);
             assert_eq!(s.player.playing, playing);
         });
+        click(cx, "vis-bars-192");
+        click(cx, "bars-inc");
+        click(cx, "vis-mirror");
+        spot.read_with(cx, |s, cx| {
+            let style = s.preview.read(cx).style;
+            assert_eq!(style.mode, Mode::Mirror);
+            assert_eq!(style.bar_count(), 193);
+            assert_eq!(style.frame_rate(), 60);
+        });
+        click(cx, "vis-bars-slider");
+        assert_eq!(
+            spot.read_with(cx, |s, cx| s.preview.read(cx).style.bar_count()),
+            132
+        );
+        let colors_top = cx.debug_bounds("vis-art").unwrap().top();
+        for (id, mode) in [
+            ("vis-contour", Mode::Contour),
+            ("vis-glow", Mode::Glow),
+            ("vis-wave", Mode::Wave),
+        ] {
+            click(cx, id);
+            assert_eq!(
+                spot.read_with(cx, |s, cx| s.preview.read(cx).style.mode),
+                mode
+            );
+            assert!(cx.debug_bounds("vis-art").unwrap().top() < colors_top);
+        }
+        click(cx, "vis-bars");
+        assert_eq!(
+            spot.read_with(cx, |s, cx| s.preview.read(cx).style.bar_count()),
+            132
+        );
         cx.simulate_resize(size(px(760.), px(490.)));
         let preview = cx.debug_bounds("vis-preview").unwrap();
         let mode = cx.debug_bounds("vis-wave").unwrap();

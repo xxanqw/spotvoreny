@@ -116,7 +116,7 @@ impl Store {
                     .uri
                     .strip_prefix("spotify:album:")
                     .filter(|id| valid(id))?;
-                return Some((format!("album-{id}-{offset}"), 24 * 3600));
+                return Some((format!("album-v2-{id}-{offset}"), 24 * 3600));
             }
             let id = item
                 .uri
@@ -138,7 +138,7 @@ impl Store {
         })
     }
     pub fn card(&self, uri: &str) -> Option<Card> {
-        let (at, card): (u64, Card) = self.read(&format!("card-{}", track_id(uri)?))?;
+        let (at, card): (u64, Card) = self.read(&format!("card-v2-{}", track_id(uri)?))?;
         fresh(at, now(), 30 * MINUTE).then_some(card)
     }
     pub fn save_card(&self, uri: &str, card: &Card) {
@@ -147,7 +147,7 @@ impl Store {
             && !card.name.is_empty()
             && (!card.bio.is_empty() || !card.stats.is_empty())
         {
-            let _ = self.write(&format!("card-{id}"), &(now(), card));
+            let _ = self.write(&format!("card-v2-{id}"), &(now(), card));
         }
     }
     pub fn page(&self, key: &str, ttl: u64, preview: impl FnOnce(Batch)) -> Option<Batch> {

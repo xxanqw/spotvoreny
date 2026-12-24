@@ -110,7 +110,9 @@ enum Command {
     Lyrics,
     OpenArtist,
     Visit(Id, Destination),
+    TogglePopular,
     Discography(release::Group),
+    ArtistTab(catalog::ArtistTab),
     AlbumArtist(usize, usize),
     LoadMore(Target),
     HomeFilter(ui::HomeFilter),
@@ -223,6 +225,7 @@ enum Slider {
     Seek,
     Volume,
     Fps,
+    Bars,
 }
 struct SliderDrag {
     kind: Slider,
@@ -994,6 +997,7 @@ impl Spot {
                 if !card.stats.is_empty() {
                     entry.item.subtitle.clone_from(&card.stats);
                 }
+                entry.details.verified = card.verified;
                 entry.details.banner.clone_from(&card.banner);
                 entry.details.bio.clone_from(&card.bio);
             }
@@ -1126,6 +1130,13 @@ impl Spot {
                     self.go(Page::Media(i), cx);
                 }
             }
+            ArtistTab(tab) => {
+                if let Page::Media(n) = self.page {
+                    self.player.catalog.entries[n].details.artist_tab = tab;
+                    self.play_motion = Default::default();
+                }
+            }
+            TogglePopular => self.toggle_popular(),
             Discography(group) => {
                 if let Page::Media(n) = self.page {
                     let detail = &mut self.player.catalog.entries[n].details;
@@ -1572,6 +1583,7 @@ mod tests {
             "eq",
             "devices",
             "dj-jump",
+            "verified",
             "liked",
         ] {
             assert!(assets.load(path).unwrap().is_some(), "{path}")
@@ -1695,6 +1707,36 @@ mod tests {
                 "{name}: {target:?} != {text:?}"
             );
             assert_eq!(cx.debug_bounds(name).unwrap(), target);
+        }
+    }
+
+    #[gpui::test]
+    fn playlist_numbers_fit_the_play_column_at_four_and_five_digits(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.playlists[0].tracks = vec![1; 1000];
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        for (len, dense) in [(1000, false), (1000, true), (10000, true)] {
+            spot.update(cx, |s, cx| {
+                s.player.prefs.playlists[0].tracks.resize(len, 1);
+                s.player.prefs.settings.dense = dense;
+                s.dirty = true;
+                s.selected = Some(len - 1);
+                s.reveal_selection = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let (label, play) = if len == 1000 {
+                ("track-number-999", "row-play-999")
+            } else {
+                ("track-number-9999", "row-play-9999")
+            };
+            let number = cx.debug_bounds(label).unwrap();
+            let target = cx.debug_bounds(play).unwrap();
+            assert!(number.left() >= target.left() && number.right() <= target.right());
+            assert!(target.size.width >= px(40.));
         }
     }
 
@@ -2189,6 +2231,135 @@ mod tests {
         click(cx, "playlist-0");
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::List(0));
     }
+    fn check_popular_menu_spacing(cx: &mut VisualTestContext) {
+        let row = cx.debug_bounds("track-1").unwrap();
+        let duration = cx.debug_bounds("track-duration-0").unwrap();
+        let menu = cx.debug_bounds("track-menu-0").unwrap();
+        assert!(menu.left() >= duration.right() + px(12.));
+        assert!(menu.right() <= row.right() - px(8.));
+        assert_eq!(menu.center().y, row.center().y);
+    }
+
+    #[gpui::test]
+    fn popular_expands_in_place_without_shortening_the_queue(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            let n = p.catalog.sections[3].1.ids[0];
+            p.catalog.entries[n].data.ids = (1..=10).collect();
+            let mut s = Spot::new(w, cx, p);
+            s.page = Page::Media(n);
+            s
+        });
+        cx.simulate_resize(size(px(1600.), px(1300.)));
+        cx.run_until_parked();
+        for absent in [
+            "column-Title",
+            "column-Duration",
+            "row-album-0",
+            "row-play-5",
+        ] {
+            assert!(cx.debug_bounds(absent).is_none(), "{absent}");
+        }
+        let first = cx.debug_bounds("row-play-0").unwrap();
+        let fifth = cx.debug_bounds("row-play-4").unwrap();
+        let more = cx.debug_bounds("popular-toggle").unwrap();
+        check_popular_menu_spacing(cx);
+        assert!(first.top() - cx.debug_bounds("popular-heading").unwrap().bottom() < px(16.));
+        assert_eq!(more.top(), fifth.bottom());
+        assert!(cx.debug_bounds("track-plays-4").is_some());
+        click(cx, "row-play-4");
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.player.current, 5);
+            assert_eq!(s.player.upcoming.len(), 5);
+        });
+        click(cx, "popular-toggle");
+        let tenth = cx.debug_bounds("row-play-9").unwrap();
+        assert_eq!(
+            cx.debug_bounds("popular-toggle").unwrap().top(),
+            tenth.bottom()
+        );
+        assert_eq!(cx.debug_bounds("row-play-0").unwrap(), first);
+        click(cx, "track-10");
+        click(cx, "popular-toggle");
+        assert_eq!(cx.debug_bounds("popular-toggle").unwrap(), more);
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.player.current, 5);
+            assert_eq!(s.player.upcoming.len(), 5);
+            assert!(s.selected.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn short_artist_list_needs_no_expander(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            let n = p.catalog.sections[3].1.ids[0];
+            p.catalog.entries[n].data.ids = (1..=5).collect();
+            p.prefs.settings.dense = true;
+            let mut s = Spot::new(w, cx, p);
+            s.page = Page::Media(n);
+            s
+        });
+        cx.simulate_resize(size(px(760.), px(960.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("row-play-4").is_some());
+        assert!(cx.debug_bounds("popular-toggle").is_none());
+        assert!(cx.debug_bounds("column-Title").is_none());
+        check_popular_menu_spacing(cx);
+        click(cx, "track-menu-0");
+        assert!(spot.read_with(cx, |s, _| matches!(s.popup, Some(super::Popup::Track(1)))));
+    }
+
+    #[gpui::test]
+    fn artist_tabs_switch_cards_without_replacing_top_tracks(cx: &mut TestAppContext) {
+        use crate::catalog::ArtistTab;
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(1360.), px(960.)));
+        cx.run_until_parked();
+        click(cx, "artist-1");
+        let Page::Media(n) = spot.read_with(cx, |s, _| s.page) else {
+            panic!()
+        };
+        let tracks = spot.read_with(cx, |s, _| s.rows.clone());
+        assert!(cx.debug_bounds("track-plays-0").is_some());
+        spot.update(cx, |s, cx| {
+            let c = &mut s.player.catalog;
+            let album = c.sections[2].1.ids[0];
+            let playlist = c.sections[0].1.ids[0];
+            let d = &mut c.entries[n].details;
+            d.artist_pages[ArtistTab::AppearsOn as usize].ids = vec![album];
+            d.artist_pages[ArtistTab::DiscoveredOn as usize].ids = vec![playlist];
+            s.motion[0].jump_fraction(1.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (selector, tab, card) in [
+            (
+                "artist-tab-DiscoveredOn",
+                ArtistTab::DiscoveredOn,
+                "card-9-0",
+            ),
+            ("artist-tab-Related", ArtistTab::Related, "card-8-0"),
+            ("artist-tab-AppearsOn", ArtistTab::AppearsOn, "card-7-0"),
+        ] {
+            click(cx, selector);
+            spot.read_with(cx, |s, _| {
+                assert_eq!(s.rows, tracks);
+                assert_eq!(s.player.catalog.entries[n].details.artist_tab, tab);
+            });
+            assert!(cx.debug_bounds(card).is_some());
+        }
+        click(cx, "card-7-0");
+        assert!(spot.read_with(cx,|s,_| matches!(s.page, Page::Media(i) if s.player.catalog.entries[i].item.kind == crate::Kind::Album)));
+        cx.simulate_resize(size(px(760.), px(860.)));
+        cx.run_until_parked();
+        let plays = cx.debug_bounds("track-plays-0").unwrap();
+        let row = cx.debug_bounds("row-play-0").unwrap();
+        assert!(plays.top() >= row.top() && plays.bottom() <= row.bottom());
+        assert!(plays.left() > row.right() && plays.right() < px(760.));
+    }
+
     #[gpui::test]
     fn artist_navigation(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));

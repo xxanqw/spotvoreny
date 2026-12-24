@@ -273,6 +273,7 @@ fn card_cache_is_scoped_to_account_and_recording_and_expires() {
     let card = Card {
         id: ID.into(),
         name: "Artist".into(),
+        verified: true,
         bio: "Details".into(),
         credits: vec![("Singer".into(), "Vocal".into())],
         ..Default::default()
@@ -280,11 +281,13 @@ fn card_cache_is_scoped_to_account_and_recording_and_expires() {
     store.save_card(&uri, &Card::default());
     assert!(store.card(&uri).is_none());
     store.save_card(&uri, &card);
-    assert_eq!(store.card(&uri).unwrap().credits, card.credits);
+    let cached = store.card(&uri).unwrap();
+    assert!(cached.verified);
+    assert_eq!(cached.credits, card.credits);
     assert!(store.card("spotify:track:1111111111111111111111").is_none());
     assert!(open(&dir, "someone else").store.card(&uri).is_none());
     store
-        .write(&format!("card-{ID}"), &(now() - 31 * MINUTE, card))
+        .write(&format!("card-v2-{ID}"), &(now() - 31 * MINUTE, card))
         .unwrap();
     assert!(store.card(&uri).is_none());
 }

@@ -1,6 +1,15 @@
 use super::*;
 use crate::release::{Group, Release};
-use catalog::{LoadError, PageData};
+use catalog::{ArtistTab, LoadError, PageData};
+
+fn has_artist_tabs(detail: &catalog::Details) -> bool {
+    detail
+        .artist_pages
+        .iter()
+        .filter(|page| !page.ids.is_empty())
+        .count()
+        > 1
+}
 
 pub(super) struct Grid {
     pub(super) columns: usize,
@@ -141,12 +150,26 @@ fn credits(release: &Release, width: f32, window: &Window) -> (Div, f32) {
 }
 
 impl Spot {
-    pub(super) fn track_height(&self, stride: f32) -> f32 {
-        match self.table_len() {
-            0 => 0.,
-            count => 51. + count as f32 * stride,
+    pub(crate) fn toggle_popular(&mut self) {
+        let Page::Media(n) = self.page else { return };
+        let entry = &mut self.player.catalog.entries[n];
+        if entry.item.kind != Kind::Artist || self.rows.len() <= POPULAR_PREVIEW {
+            return;
+        }
+        entry.details.popular_expanded ^= true;
+        if !entry.details.popular_expanded {
+            self.selected = self.selected.filter(|i| *i < POPULAR_PREVIEW);
+            // Keep the toggle in view when collapsing near the bottom of the list.
+            let stride = if self.player.prefs.settings.dense {
+                40.
+            } else {
+                56.
+            };
+            let motion = &mut self.motion[Pane::Main as usize];
+            motion.jump(motion.y - (self.rows.len() - POPULAR_PREVIEW) as f32 * stride);
         }
     }
+
     pub(super) fn shelf(
         &self,
         g: &Grid,
@@ -157,15 +180,18 @@ impl Spot {
         cx: &mut Cx,
     ) -> Div {
         let p = &self.player;
+        let artist_tabs = (7..=9).contains(&r)
+            && matches!(self.page, Page::Media(n) if has_artist_tabs(&p.catalog.entries[n].details));
         let title: &str = match r {
             6 => tr::discography(),
-            7 => tr::related(),
+            7..=9 if artist_tabs => tr::explore_artist(),
+            7..=9 => ArtistTab::ALL[r - 7].title(),
             10.. => &p.catalog.sections[r - 10].0,
             3 => tr::recently_played(),
             _ => unreachable!("unknown shelf"),
         };
         let tabs = r == 6;
-        let card_top = if tabs { 82. } else { 36. };
+        let card_top = if tabs || artist_tabs { 82. } else { 36. };
         let mut shelf = at(y, g.height + card_top - 36.);
         let recent = r == 3;
         let mut seen = std::collections::HashSet::new();
@@ -268,6 +294,31 @@ impl Spot {
             }
         }
         shelf = shelf.child(head);
+        if artist_tabs && let Page::Media(n) = self.page {
+            let detail = &p.catalog.entries[n].details;
+            let mut filters = row().gap(px(6.)).h_full().w_full();
+            for tab in ArtistTab::ALL {
+                if detail.artist_pages[tab as usize].ids.is_empty() {
+                    continue;
+                }
+                filters = filters.child(
+                    pill(
+                        ("artist-tab", tab as usize),
+                        tab.title(),
+                        detail.artist_tab == tab,
+                        Cmd::ArtistTab(tab),
+                        cx,
+                    )
+                    .px(px(if g.stride * (g.columns as f32) < 460. {
+                        8.
+                    } else {
+                        13.
+                    }))
+                    .debug_selector(move || format!("artist-tab-{tab:?}")),
+                );
+            }
+            shelf = shelf.child(at(42., 34.).px(px(24.)).child(filters));
+        }
         if tabs && let Page::Media(n) = self.page {
             let group = p.catalog.entries[n].details.group;
             let mut filters = row().gap(px(7.)).h_full();
@@ -298,7 +349,7 @@ impl Spot {
         {
             for pos in 0..g.columns {
                 shelf = shelf.child(
-                    skeleton::card(g.d, r == 7)
+                    skeleton::card(g.d, r == 8)
                         .debug_selector(move || format!("loading-card-{r}-{pos}"))
                         .absolute()
                         .top(px(card_top + 12.))
@@ -439,6 +490,7 @@ impl Spot {
         let item = &entry.item;
         let detail = &entry.details;
         let artist = item.kind == Kind::Artist;
+        let verified = artist && detail.verified;
         let release = detail.release.as_deref();
         let discography = &detail.discography[detail.group as usize];
         let all = &detail.discography[Group::All as usize];
@@ -463,7 +515,11 @@ impl Spot {
         let d = hero - 48.;
         let stride = if p.prefs.settings.dense { 40. } else { 56. };
         let header = hero + 85. + if artist { 37. } else { 0. };
-        let end = header + self.track_height(stride);
+        let count = self.table_len();
+        let column_header = if artist || count == 0 { 0. } else { 51. };
+        let tracks_end = header + column_header + count as f32 * stride;
+        let expandable = artist && self.rows.len() > POPULAR_PREVIEW;
+        let end = tracks_end + if expandable { 44. } else { 0. };
         let empty = self.rows.is_empty() && !entry.data.busy && entry.data.error.is_none();
         let artist_status = show_discography
             && ((entry.data.busy && !self.rows.is_empty()) || entry.data.error.is_some());
@@ -487,8 +543,11 @@ impl Spot {
             .filter(|_| entry.data.next.is_none())
             .map(|r| credits(r, width, window))
             .unwrap_or_else(|| (div(), 0.));
-        let related = if detail.related.ids.is_empty() {
+        let artist_page = &detail.artist_pages[detail.artist_tab as usize];
+        let related = if artist_page.ids.is_empty() {
             0.
+        } else if has_artist_tabs(detail) {
+            grid.height + 46.
         } else {
             grid.height
         };
@@ -561,12 +620,23 @@ impl Spot {
                                     .gap(px(7.))
                                     .child(
                                         row()
-                                            .gap(px(10.))
+                                            .gap(px(7.))
+                                            .when(verified, |el| {
+                                                el.child(artist::verified_badge(
+                                                    "profile-verified",
+                                                    21.,
+                                                    0x4cb3ff,
+                                                ))
+                                            })
                                             .child(
                                                 bold(
-                                                    release.map_or(item.kind.title(), |r| {
-                                                        r.format.title()
-                                                    }),
+                                                    if verified {
+                                                        tr::verified_artist()
+                                                    } else {
+                                                        release.map_or(item.kind.title(), |r| {
+                                                            r.format.title()
+                                                        })
+                                                    },
                                                     13.,
                                                     INK,
                                                 )
@@ -651,11 +721,9 @@ impl Spot {
                                 .child(bold(tr::about_artist(), 14., INK).hover_underline(None)),
                         )
                     });
-                v = v.child(at(hero + 85. - y, 37.).px(px(24.)).child(bold(
-                    tr::popular(),
-                    23.,
-                    INK,
-                )));
+                v = v.child(at(hero + 85. - y, 37.).px(px(24.)).child(
+                    bold(tr::popular(), 23., INK).debug_selector(|| "popular-heading".into()),
+                ));
             }
             if let Some(saved) = p.playlist_saved(n) {
                 controls = controls.child(playlist_button(n, saved, detail.saving, cx));
@@ -666,8 +734,26 @@ impl Spot {
             }
             v = v.child(at(hero - y, 84.).child(controls));
         }
-        if (!self.rows.is_empty() || entry.data.busy) && header - y < h && end > y {
+        if count > 0 && header - y < h && tracks_end > y {
             v = v.child(self.table(width, h, header - y, stride, window, cx));
+        }
+        if expandable && tracks_end - y < h && end > y {
+            let text = if detail.popular_expanded {
+                tr::see_less()
+            } else {
+                tr::see_more()
+            };
+            v = v.child(
+                at(tracks_end - y, 44.).px(px(24.)).child(
+                    row().h_full().child(
+                        clickable("popular-toggle", Cmd::TogglePopular, cx)
+                            .debug_selector(|| "popular-toggle".into())
+                            .h_full()
+                            .px(px(8.))
+                            .child(bold(text, 13., SUB).hover_underline(Some(INK))),
+                    ),
+                ),
+            );
         }
 
         if artist_status {
@@ -715,7 +801,14 @@ impl Spot {
         }
         if related > 0. {
             if pos < h && pos + related > 0. {
-                v = v.child(self.shelf(&grid, pos, 7, &detail.related, h, cx))
+                v = v.child(self.shelf(
+                    &grid,
+                    pos,
+                    7 + detail.artist_tab as usize,
+                    artist_page,
+                    h,
+                    cx,
+                ))
             }
             pos += related;
         }

@@ -494,7 +494,15 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
                     clickable("artist", Cmd::OpenArtist, cx)
                         .max_w_full()
                         .debug_selector(|| "side-artist".into())
-                        .child(bold(name.to_owned(), 16., INK).hover_underline(None)),
+                        .gap(px(6.))
+                        .child(
+                            bold(name.to_owned(), 16., INK)
+                                .min_w_0()
+                                .hover_underline(None),
+                        )
+                        .when(card.verified, |el| {
+                            el.child(artist::verified_badge("side-verified", 16., 0xbfeacb))
+                        }),
                 )
                 .when(!card.stats.is_empty(), |el| {
                     el.child(label(tr::artist_stats(&card.stats), 14., SUB))

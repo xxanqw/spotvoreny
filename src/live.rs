@@ -2145,6 +2145,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn verification_badges_follow_spotify_on_profile_and_side_card(cx: &mut TestAppContext) {
+        use crate::{Target, catalog::Batch};
+        let (mut live, _, _jobs) = mock();
+        live.profile = "test".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            live.frame(snapshot(), &mut s.player);
+            live.card = Some(account::Card {
+                id: "0TnOYISbd1XYRBk9myaseg".into(),
+                name: "A long artist name ".repeat(8),
+                ..Default::default()
+            });
+            s.live = Some(live);
+            s.visit(s.player.current, crate::Destination::Artist(0), false, cx);
+            s
+        });
+        cx.simulate_resize(size(px(820.), px(860.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("side-artist").is_some());
+        assert!(cx.debug_bounds("media-kind").is_some());
+        assert!(cx.debug_bounds("side-verified").is_none());
+        assert!(cx.debug_bounds("profile-verified").is_none());
+        spot.update(cx, |s, cx| {
+            s.live.as_mut().unwrap().card.as_mut().unwrap().verified = true;
+            s.reply(
+                Reply::Discover(
+                    Target::Detail(0),
+                    0,
+                    Ok(Batch {
+                        verified_artist: Some("spotify:artist:0TnOYISbd1XYRBk9myaseg".into()),
+                        ..Default::default()
+                    }),
+                ),
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let side = cx.debug_bounds("side-verified").unwrap();
+        let card = cx.debug_bounds("now-artist-card").unwrap();
+        assert!(side.left() > card.left() && side.right() <= card.right() - px(16.));
+        let profile = cx.debug_bounds("profile-verified").unwrap();
+        assert!(profile.right() <= cx.debug_bounds("media-kind").unwrap().left());
+        assert!(profile.bottom() <= cx.debug_bounds("page-heading").unwrap().top());
+    }
+
+    #[gpui::test]
     fn now_playing_panel_controls_and_scroll(cx: &mut TestAppContext) {
         let (mut live, _, jobs) = mock();
         live.profile = "test".into();

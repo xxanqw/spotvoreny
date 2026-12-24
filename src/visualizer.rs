@@ -11,6 +11,8 @@ use tokio::{
 };
 
 pub const BANDS: usize = 75;
+pub const MIN_BARS: u16 = 24;
+pub const MAX_BARS: u16 = 240;
 pub const POINTS: usize = 192;
 pub const STOPS: usize = 8;
 const SAMPLES: usize = 1024;
@@ -30,39 +32,72 @@ pub struct Signal {
     pub pulse: f32,
 }
 
-// Follow bass attacks on the audio clock so even a short kick between two
-// display frames still lights the footer. Only process the new part of each window.
-#[derive(Default)]
-struct BassPulse {
-    dc: f32,
-    low: f32,
-    bass: f32,
+// Two cascaded unity-peak bandpasses per range keep midrange transients
+// out of the glow. Compute the coefficients only when starting the monitor.
+struct BassBand {
+    gain: f32,
+    feedback: [f32; 2],
+    stages: [[f32; 2]; 2],
     power: f32,
     baseline: f32,
+}
+
+impl BassBand {
+    fn new(center: f32, q: f32) -> Self {
+        let angle = std::f32::consts::TAU * center / RATE as f32;
+        let alpha = angle.sin() / (2. * q);
+        let norm = 1. / (1. + alpha);
+        Self {
+            gain: alpha * norm,
+            feedback: [2. * angle.cos() * norm, (alpha - 1.) * norm],
+            stages: [[0.; 2]; 2],
+            power: 0.,
+            baseline: 0.,
+        }
+    }
+
+    fn attack(&mut self, block: &[f32], dt: f32) -> f32 {
+        let mut energy = 0.;
+        for &sample in block {
+            let mut value = sample;
+            for state in &mut self.stages {
+                let input = self.gain * value;
+                value = input + state[0];
+                state[0] = state[1] + self.feedback[0] * value;
+                state[1] = self.feedback[1] * value - input;
+            }
+            energy += value * value;
+        }
+        self.power += (energy / block.len() as f32 - self.power) * (1. - (-dt / 0.012).exp());
+        let rms = self.power.sqrt();
+        let attack = ((rms - 1.25 * self.baseline - 0.065) / 0.15).clamp(0., 1.);
+        self.baseline += (rms - self.baseline) * (1. - (-dt / 0.16).exp());
+        attack
+    }
+}
+
+struct BassPulse {
+    low: BassBand,
+    upper: BassBand,
     glow: f32,
+}
+
+impl Default for BassPulse {
+    fn default() -> Self {
+        Self {
+            low: BassBand::new(62., 0.70),
+            upper: BassBand::new(175., 1.0),
+            glow: 0.,
+        }
+    }
 }
 
 impl BassPulse {
     fn advance(&mut self, block: &[f32]) -> f32 {
-        // Remove subsonic drift, then cascade two low-pass filters to reject
-        // vocals and cymbals. The cutoffs are 25 Hz and 160 Hz, respectively.
-        const STEP: f32 = std::f32::consts::TAU / RATE as f32;
-        const HIGH_PASS: f32 = 25. * STEP / (1. + 25. * STEP);
-        const LOW_PASS: f32 = 160. * STEP / (1. + 160. * STEP);
-        let mut energy = 0.;
-        for &sample in block {
-            self.dc += HIGH_PASS * (sample - self.dc);
-            self.low += LOW_PASS * (sample - self.dc - self.low);
-            self.bass += LOW_PASS * (self.low - self.bass);
-            energy += self.bass * self.bass;
-        }
+        // Independent baselines let a kick cut through a sustained bass note.
+        // Hold the stronger attack across display frames, even at 15 FPS.
         let dt = block.len() as f32 / RATE as f32;
-        self.power += (energy / block.len() as f32 - self.power) * (1. - (-dt / 0.012).exp());
-        let rms = self.power.sqrt();
-        // Require both an absolute minimum and a rise above the recent bass
-        // level. Sustained bass should settle, not keep the whole bar lit.
-        let attack = ((rms - 1.3 * self.baseline - 0.07) / 0.17).clamp(0., 1.);
-        self.baseline += (rms - self.baseline) * (1. - (-dt / 0.14).exp());
+        let attack = self.low.attack(block, dt).max(self.upper.attack(block, dt));
         self.glow = attack.max(self.glow * (-dt / 0.13).exp());
         self.glow
     }
@@ -74,6 +109,15 @@ pub enum Mode {
     #[default]
     Spectrum,
     Wave,
+    Mirror,
+    Contour,
+    Glow,
+}
+
+impl Mode {
+    pub fn uses_bars(self) -> bool {
+        matches!(self, Self::Spectrum | Self::Mirror)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -85,6 +129,7 @@ pub struct Style {
     pub count: usize,
     pub strength: u8,
     pub fps: u16,
+    pub bars: u16,
 }
 
 impl Default for Style {
@@ -96,11 +141,18 @@ impl Default for Style {
             count: 2,
             strength: 2,
             fps: 60,
+            bars: BANDS as u16,
         }
     }
 }
 
 impl Style {
+    pub fn bar_count(&self) -> u16 {
+        self.bars.clamp(MIN_BARS, MAX_BARS)
+    }
+    pub fn bars_from_fraction(value: f32) -> u16 {
+        MIN_BARS + (value.clamp(0., 1.) * f32::from(MAX_BARS - MIN_BARS)).round() as u16
+    }
     pub fn frame_rate(&self) -> u16 {
         self.fps.clamp(MIN_FPS, MAX_FPS)
     }
@@ -555,6 +607,33 @@ mod tests {
         let (_, after_frame) = feed(0., 0., 23);
         assert!(after_frame > 0.4 && after_frame < second);
         assert!(feed(0., 0., 220).1 < 0.01);
+        for hz in [110., 175., 220., 250.] {
+            feed(0., 0., 250);
+            let (hit, tail) = feed(hz, 0.65, 330);
+            assert!(hit > 0.8 && tail < 0.01, "{hz} Hz: {hit}, {tail}");
+        }
+    }
+
+    #[test]
+    fn upper_bass_hits_stand_out_over_a_constant_low_note() {
+        let mut detector = BassPulse::default();
+        let mut glow = 0.;
+        for block in 0..360 {
+            let samples: [f32; HOP] = std::array::from_fn(|i| {
+                let t = (block * HOP + i) as f32 * std::f32::consts::TAU / RATE as f32;
+                let hit = if block >= 340 {
+                    0.55 * (195. * t).sin()
+                } else {
+                    0.
+                };
+                0.44 * (55. * t).sin() + hit
+            });
+            glow = detector.advance(&samples);
+            if block == 339 {
+                assert!(glow < 0.01);
+            }
+        }
+        assert!(glow > 0.8, "{glow}");
     }
 
     #[test]

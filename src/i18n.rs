@@ -93,6 +93,28 @@ roles! {
     contributor: "Учасник", "Contributor";
 }
 
+pub fn grouped(n: u64) -> String {
+    let mut digits = n.to_string();
+    for i in (1..digits.len()).rev().skip(2).step_by(3) {
+        digits.insert(
+            i,
+            if current() == Language::En {
+                ','
+            } else {
+                ' '
+            },
+        );
+    }
+    digits
+}
+pub fn play_count(n: Option<u64>) -> String {
+    match n {
+        None => "—".into(),
+        Some(..1000) => below_thousand().into(),
+        Some(n) => grouped(n),
+    }
+}
+
 pub fn artist_stats(text: &str) -> String {
     let Some((label, n)) = text.split_once(" • ") else {
         return credit(text).to_owned();
@@ -285,6 +307,7 @@ messages! {
     install_clipboard: "Для надійного копіювання у Wayland встанови wl-clipboard", "Install wl-clipboard for reliable copying on Wayland";
     copy_failed: "Не вдалося скопіювати посилання", "Couldn’t copy link";
 
+    verified_artist: "Підтверджено Spotify", "Verified by Spotify";
     world_rank(value): "№ {} у світі", "#{} in the world";
     photo_unavailable: "Фото недоступне", "Photo unavailable";
     about_artist: "Про виконавця", "About the artist";
@@ -299,6 +322,11 @@ messages! {
     minutes_seconds(minutes,seconds): "{} хв {} с", "{} min {} sec";
     discography: "Дискографія", "Discography";
     related: "Схожі виконавці", "Fans also like";
+    explore_artist: "Більше про виконавця", "Explore more";
+    appears_on: "За участі", "Appears On";
+    discovered_on: "У плейлістах", "Discovered On";
+    plays: "Прослуховування", "Plays";
+    below_thousand: "Менше тисячі", "Less than 1,000";
     show_all: "Показати все", "Show all";
     collapse: "Згорнути", "Show less";
     more: "Ще", "More";
@@ -312,6 +340,8 @@ messages! {
     following: "Підписано", "Following";
     follow: "Підписатися", "Follow";
     popular: "Популярні треки", "Popular";
+    see_more: "Показати більше", "See more";
+    see_less: "Згорнути", "See less";
     artist_requires_session: "Підключи librespot для треків і біографії", "Connect librespot for tracks and artist bio";
     no_spotify_tracks: "Spotify не повернув треків", "Spotify returned no tracks";
     photos: "Переглянути фотографії", "View photos";
@@ -435,6 +465,10 @@ messages! {
     off: "Вимк.", "Off";
     spectrum: "Спектр", "Spectrum";
     wave: "Хвиля", "Wave";
+    mirror: "Дзеркало", "Mirror";
+    contour: "Контур", "Contour";
+    glow: "Сяйво", "Glow";
+    bar_count: "Кількість стовпчиків", "Bar count";
     mode: "Режим", "Mode";
     brightness: "Яскравість", "Brightness";
     soft: "М’яко", "Soft";
@@ -565,6 +599,19 @@ pub fn date(date: &str) -> String {
 mod tests {
     use super::*;
     use crate::{cache::Store, catalog::Target, model::Settings};
+
+    #[test]
+    fn plays_have_a_localized_privacy_threshold() {
+        set(Language::Uk);
+        assert_eq!(play_count(None), "—");
+        assert_eq!(play_count(Some(0)), "Менше тисячі");
+        assert_eq!(play_count(Some(999)), "Менше тисячі");
+        assert_eq!(play_count(Some(1000)), "1 000");
+        set(Language::En);
+        assert_eq!(play_count(Some(999)), "Less than 1,000");
+        assert_eq!(play_count(Some(5_000_123_456)), "5,000,123,456");
+        set(Language::Uk);
+    }
 
     #[test]
     fn language_round_trip_and_cache_partition() {

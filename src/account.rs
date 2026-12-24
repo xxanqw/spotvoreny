@@ -54,6 +54,8 @@ pub enum Request {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
+    #[serde(default)]
+    pub verified: bool,
     pub name: String,
     pub photo: String,
     pub banner: String,
@@ -981,7 +983,9 @@ impl Api {
             }
             Artist(uri, id) => {
                 let store = self.cache().store.clone();
-                let card = if let Some(card) = store.card(&uri) {
+                let card = if let Some(card) =
+                    store.card(&uri).filter(|card| !valid(&id) || card.id == id)
+                {
                     card
                 } else {
                     let card = self.artist(&uri, &id).await;

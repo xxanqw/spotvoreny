@@ -21,6 +21,26 @@ pub(super) fn bio_preview(text: &str, size: f32, line_height: f32, color: u32) -
         .child(biography(&preview, size, color))
 }
 
+pub(super) fn verified_badge(id: &'static str, size: f32, color: u32) -> Stateful<Div> {
+    row()
+        .id(id)
+        .debug_selector(move || id.into())
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .justify_center()
+        // The check is a cutout. Keep it legible over light artist photos.
+        .child(
+            div()
+                .absolute()
+                .size(px(size * 0.66))
+                .rounded_full()
+                .bg(rgb(BG)),
+        )
+        .child(icon("verified", size, color))
+        .tooltip(|_, cx| cx.new(|_| Tip(tr::verified_artist())).into())
+}
+
 pub(super) fn rank_badge(rank: u32) -> Div {
     bold(tr::world_rank(rank), 13., INK)
         .bg(rgb(0x125db2))
