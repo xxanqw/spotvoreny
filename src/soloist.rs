@@ -35,6 +35,8 @@ pub struct Status {
     pub logged_in: bool,
     pub active: bool,
     pub idle: bool,
+    pub buffering: Option<Instant>,
+    pub stalled: bool,
     pub name: String,
     pub quality: String,
     pub version: String,
@@ -42,6 +44,27 @@ pub struct Status {
     pub clock: Option<(Instant, f64, f64)>,
 }
 impl Status {
+    pub fn set_buffering(&mut self, waiting: bool) {
+        if waiting {
+            self.buffering.get_or_insert_with(Instant::now);
+        } else {
+            self.buffering = None;
+            self.stalled = false;
+        }
+    }
+
+    pub fn check_stall(&mut self, now: Instant) -> bool {
+        if !self.stalled
+            && self
+                .buffering
+                .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(5))
+        {
+            self.stalled = true;
+            return true;
+        }
+        false
+    }
+
     pub fn sync(&mut self, pos: &Value) {
         if let Some(ms) = pos["position_ms"].as_f64() {
             let speed = pos["speed"].as_f64().unwrap_or(1.).clamp(0., 4.);

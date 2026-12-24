@@ -24,6 +24,10 @@ actions!(
     ]
 );
 
+// Hover, focus and selection also notify GPUI. Only edits should reset search results.
+pub struct TextChanged;
+impl EventEmitter<TextChanged> for TextInput {}
+
 pub struct TextInput {
     masked: bool,
     focus_handle: FocusHandle,
@@ -263,6 +267,14 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    fn replace_content(&mut self, range: &Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if &self.content[range.clone()] != text {
+            self.content =
+                (self.content[..range.start].to_owned() + text + &self.content[range.end..]).into();
+            cx.emit(TextChanged);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.content = "".into();
         self.selected_range = 0..0;
@@ -329,9 +341,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.replace_content(&range, new_text, cx);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
         cx.notify();
@@ -354,9 +364,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.replace_content(&range, new_text, cx);
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -642,8 +650,12 @@ impl TextInput {
         }
     }
     pub fn set(&mut self, value: &str, cx: &mut Context<Self>) {
+        let changed = self.content.as_ref() != value;
         self.reset();
         self.content = value.to_owned().into();
+        if changed {
+            cx.emit(TextChanged);
+        }
         self.selected_range = 0..value.len();
         cx.notify();
     }

@@ -57,7 +57,7 @@ fn query(n: usize, country: &str, token: &str, offset: usize) -> Value {
     json!({"operationName":name,"variables":variables,"extensions":{"persistedQuery":{"version":1,"sha256Hash":hash}}})
 }
 
-fn item(data: &Value, kind: Kind, subtitle: String, image: String) -> Option<Item> {
+pub(crate) fn item(data: &Value, kind: Kind, subtitle: String, image: String) -> Option<Item> {
     let uri = string(&data["uri"]);
     let prefix = match kind {
         Kind::Radio => "spotify:station:track:",
@@ -65,6 +65,7 @@ fn item(data: &Value, kind: Kind, subtitle: String, image: String) -> Option<Ite
         Kind::Album => "spotify:album:",
         Kind::Artist => "spotify:artist:",
         Kind::Show => "spotify:show:",
+        Kind::Audiobook => "spotify:audiobook:",
     };
     if !valid(uri.strip_prefix(prefix)?) {
         return None;
@@ -147,6 +148,59 @@ fn parse_shelf(data: &Value, releases: bool, offset: usize) -> Result<Batch> {
 }
 const PROFILE: &str = "spotify:collection:public-profile";
 const LIBRARY: &str = "spotify:collection:your-library";
+fn saved_release(obj: &Value, uri: &str, b: &mut Batch) -> Option<Item> {
+    let name = string(&obj["name"]);
+    if name.is_empty() || !valid(uri.strip_prefix("spotify:album:")?) {
+        return None;
+    }
+    let release = Release::from_web(obj);
+    let subtitle = release
+        .artists
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut image = art(&obj["coverArt"]["sources"]);
+    if image.is_empty() {
+        image = art(&obj["images"]);
+    }
+    if ["album_type", "albumType", "type"]
+        .iter()
+        .any(|key| obj[*key].is_string())
+    {
+        b.releases.insert(uri.into(), release);
+    }
+    Some(Item {
+        uri: uri.into(),
+        kind: Kind::Album,
+        name,
+        subtitle,
+        image,
+        art: 0,
+    })
+}
+
+fn followed_artist(obj: &Value, uri: &str) -> Option<Item> {
+    let name = obj["profile"]["name"]
+        .as_str()
+        .or_else(|| obj["name"].as_str())?;
+    if name.is_empty() || !valid(uri.strip_prefix("spotify:artist:")?) {
+        return None;
+    }
+    let mut image = art(&obj["visuals"]["avatarImage"]["sources"]);
+    if image.is_empty() {
+        image = art(&obj["images"]);
+    }
+    Some(Item {
+        uri: uri.into(),
+        kind: Kind::Artist,
+        name: name.into(),
+        subtitle: Kind::Artist.title().into(),
+        image,
+        art: 0,
+    })
+}
+
 fn parse_library(data: &Value, b: &mut Batch, offset: usize) -> Result<Option<usize>> {
     ensure!(data["errors"].is_null() || data["errors"] == json!([]));
     let library = &data["data"]["me"]["libraryV3"];
@@ -190,6 +244,10 @@ fn parse_library(data: &Value, b: &mut Batch, offset: usize) -> Result<Option<us
                 image,
                 art: 0,
             }
+        } else if let Some(album) = saved_release(obj, uri, b) {
+            album
+        } else if let Some(artist) = followed_artist(obj, uri) {
+            artist
         } else {
             continue;
         };
@@ -628,6 +686,9 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
         b.releases.insert(uri.to_owned(), release);
     } else if uri.starts_with("spotify:playlist:") {
         let list = Playlist::get(session, &key).await?;
+        if offset == 0 {
+            b.description = plain_text(&list.attributes.description);
+        }
         let ids: Vec<_> = list.tracks().skip(offset).take(30).cloned().collect();
         let end = offset + ids.len();
         b.next = (end < list.tracks().len()).then_some(end);
@@ -759,6 +820,58 @@ impl Spotify {
             .json()
             .await?)
     }
+    // Without a streaming grant the Web API exposes the two collections
+    // separately, with an offset for albums and an artist ID cursor for follows.
+    async fn saved_albums(&self) -> Result<Batch> {
+        let mut b = Batch::default();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .get(&format!("me/albums?limit=50&offset={offset}"))
+                .await?;
+            let rows = page["items"].as_array().context("saved albums")?;
+            for row in rows {
+                let album = &row["album"];
+                if let Some(card) =
+                    saved_release(album, album["uri"].as_str().unwrap_or_default(), &mut b)
+                {
+                    b.items.push(card);
+                }
+            }
+            let Some(next) = page_next(&page, offset, rows.len()) else {
+                break;
+            };
+            offset = next;
+        }
+        Ok(b)
+    }
+    async fn followed_artists(&self) -> Result<Batch> {
+        let mut b = Batch::default();
+        let mut cursors = HashSet::new();
+        let mut path = "me/following?type=artist&limit=50".to_string();
+        loop {
+            let result = self.get(&path).await?;
+            let page = &result["artists"];
+            let rows = page["items"].as_array().context("followed artists")?;
+            for row in rows {
+                b.items.extend(followed_artist(
+                    row,
+                    row["uri"].as_str().unwrap_or_default(),
+                ));
+            }
+            if !page["next"].is_string() || rows.is_empty() {
+                break;
+            }
+            let after = page["cursors"]["after"]
+                .as_str()
+                .filter(|id| valid(id))
+                .context("artist cursor")?;
+            ensure!(cursors.insert(after.to_owned()), "repeated artist cursor");
+            path = format!("me/following?type=artist&limit=50&after={after}");
+        }
+        Ok(b)
+    }
+
     async fn discography(&self, id: &str, group: Group, offset: usize) -> Result<Batch> {
         let path = format!(
             "artists/{id}/albums?include_groups={}&limit=10&offset={offset}",
@@ -856,7 +969,23 @@ impl Spotify {
         let path =
             match target {
                 Target::Profile => return self.private(None, PROFILE, offset).await,
-                Target::Library => return self.private(None, LIBRARY, 0).await,
+                Target::Library => {
+                    let mut b = self.private(None, LIBRARY, 0).await?;
+                    // Some library responses omit the format. Fill those gaps in
+                    // bulk, keeping the original library order and pinned URIs.
+                    if b.items
+                        .iter()
+                        .any(|i| i.kind == Kind::Album && !b.releases.contains_key(&i.uri))
+                        && let Ok(web) = self.saved_albums().await
+                    {
+                        for (uri, release) in web.releases {
+                            b.releases.entry(uri).or_insert(release);
+                        }
+                    }
+                    return Ok(b);
+                }
+                Target::SavedAlbums => return self.saved_albums().await,
+                Target::FollowedArtists => return self.followed_artists().await,
                 Target::Shelf(n @ 0..=2) => return self.private(Some(n), "", offset).await,
                 Target::Shelf(4) => format!("me/shows?limit=50&offset={offset}"),
                 Target::Shelf(5) => {
@@ -880,6 +1009,7 @@ impl Spotify {
                     }
                     match m.kind {
                         Kind::Artist => return self.artist(n, id).await,
+                        Kind::Audiobook => anyhow::bail!("open in Spotify"),
                         Kind::Dj => anyhow::bail!("DJ is playback only"),
                         Kind::Radio | Kind::Playlist => {
                             return self.private(None, &m.uri, offset).await;
@@ -1219,6 +1349,89 @@ mod tests {
         );
         assert!(parse_shelf(&json!({"errors":[{}]}), false, 0).is_err());
     }
+    #[test]
+    fn library_mixes_releases_and_followed_artists_without_losing_pins() {
+        use crate::{
+            catalog::{Catalog, LibraryFilter},
+            model::Page,
+        };
+        let album = "spotify:album:1111111111111111111111";
+        let artist = "spotify:artist:2222222222222222222222";
+        let single = "spotify:album:3333333333333333333333";
+        let data = json!({"data":{"me":{"libraryV3":{"items":[
+            {"item":{"__typename":"AlbumResponseWrapper","data":{"uri":album,"name":"Record","type":"ALBUM",
+                "artists":{"items":[{"uri":artist,"profile":{"name":"Artist"}}]},"coverArt":{"sources":[{"url":"album-art"}]}}}},
+            {"pinned":true,"item":{"__typename":"ArtistResponseWrapper","_uri":artist,"data":{
+                "profile":{"name":"Artist"},"visuals":{"avatarImage":{"sources":[{"url":"portrait"}]}}}}},
+            {"item":{"__typename":"AlbumResponseWrapper","data":{"uri":single,"name":"Song","type":"SINGLE"}}},
+            {"item":{"__typename":"ArtistResponseWrapper","data":{"uri":artist,"profile":{"name":"Artist"}}}},
+            {"item":{"__typename":"AlbumResponseWrapper","data":{"uri":"spotify:album:invalid","name":"Bad"}}}
+        ]}}}});
+        let mut batch = Batch::default();
+        parse_library(&data, &mut batch, 0).unwrap();
+        let mut c = Catalog::default();
+        c.apply(Target::Library, 0, batch, vec![]);
+        assert_eq!(
+            c.library(&[]),
+            [
+                (Page::Media(1), true),
+                (Page::Liked, false),
+                (Page::Media(0), false),
+                (Page::Media(2), false)
+            ]
+        );
+        assert_eq!(c.entries[0].item.image, "album-art");
+        assert_eq!(c.entries[1].item.image, "portrait");
+        assert_eq!(c.entries[0].item.subtitle, "Artist");
+        assert!(LibraryFilter::Artists.matches(Page::Media(1), &c));
+        assert!(LibraryFilter::Albums.matches(Page::Media(0), &c));
+        assert!(LibraryFilter::Singles.matches(Page::Media(2), &c));
+        assert!(!LibraryFilter::Albums.matches(Page::Media(2), &c));
+        c.set_saved(1, false);
+        assert!(!c.library(&[]).contains(&(Page::Media(1), true)));
+    }
+
+    #[test]
+    fn web_library_preserves_ep_and_reuses_entries_after_connecting() {
+        use crate::catalog::Catalog;
+        let uri = "spotify:album:1111111111111111111111";
+        let mut b = Batch::default();
+        let card = saved_release(
+            &json!({"name":"Record","album_type":"single","total_tracks":5,
+            "artists":[{"name":"Guest"}],"images":[{"url":"cover"}]}),
+            uri,
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(b.releases[uri].format, Format::Ep);
+        assert_eq!(card.subtitle, "Guest");
+        assert_eq!(card.image, "cover");
+        b.items.push(card);
+        let mut c = Catalog::default();
+        c.apply(Target::SavedAlbums, 0, b.clone(), vec![]);
+        let artist = followed_artist(
+            &json!({"name":"Artist","images":[{"url":"photo"}]}),
+            "spotify:artist:2222222222222222222222",
+        )
+        .unwrap();
+        assert_eq!(artist.image, "photo");
+        c.apply(
+            Target::FollowedArtists,
+            0,
+            Batch {
+                items: vec![artist.clone()],
+                ..Default::default()
+            },
+            vec![],
+        );
+        let before = c.library(&[]);
+        assert_eq!(before.len(), 3);
+        b.items.push(artist);
+        c.apply(Target::Library, 0, b, vec![]);
+        assert_eq!(c.library(&[]), before);
+        assert_eq!(c.entries.len(), 2);
+    }
+
     #[test]
     fn account_pins_are_ordered_and_do_not_renumber_playlist_pages() {
         use crate::{

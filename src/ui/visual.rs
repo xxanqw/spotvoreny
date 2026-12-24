@@ -49,6 +49,7 @@ impl PlayerWindow {
         let s = self.spot.read(cx);
         self.audio.is_some()
             && s.web.stage == Setup::Player
+            && s.live.as_ref().is_none_or(|l| l.devices.remote.is_none())
             && s.player.playing
             && s.player.prefs.settings.visualizer.mode != Mode::Off
     }
@@ -367,193 +368,525 @@ impl Spot {
         style
     }
 
-    pub(super) fn visual_settings(&self, window: &mut Window, cx: &mut Cx) -> Div {
+    pub(super) fn visual_preview(&self, height: f32, window: &mut Window, cx: &mut Cx) -> Div {
+        let mut style = self.visual_style(window, cx);
+        style.fps = self.visual_fps();
+        self.preview.update(cx, |preview, cx| {
+            if preview.style != style {
+                if preview.style.fps != style.fps {
+                    preview.clock = FrameClock::default()
+                }
+                preview.style = style;
+                cx.notify()
+            }
+        });
+        div()
+            .w_full()
+            .h(px(height))
+            .flex_none()
+            .child(self.preview.clone())
+    }
+
+    pub(super) fn visual_settings(&self, width: f32, cx: &Cx) -> Div {
+        use settings::{card, divider, note};
         let prefs = self.player.prefs.settings.visualizer;
-        let style = self.visual_style(window, cx);
-        let choice = |id: &'static str, name: &str, on, edit| {
-            pill(id, name, on, Cmd::Visual(edit), cx).debug_selector(move || id.into())
-        };
-        let mut modes = row().gap(px(7.)).flex_none();
-        for (id, name, mode) in [
-            ("vis-off", "Вимк.", Mode::Off),
-            ("vis-bars", "Спектр", Mode::Spectrum),
-            ("vis-wave", "Хвиля", Mode::Wave),
-        ] {
-            modes = modes.child(choice(id, name, prefs.mode == mode, Edit::Mode(mode)));
+        let mode = segments(
+            [
+                ("vis-off", "Вимк.", Edit::Mode(Mode::Off)),
+                ("vis-bars", "Спектр", Edit::Mode(Mode::Spectrum)),
+                ("vis-wave", "Хвиля", Edit::Mode(Mode::Wave)),
+            ],
+            cx,
+            |edit| matches!(edit,Edit::Mode(m) if m==prefs.mode),
+        );
+        let enabled = prefs.mode != Mode::Off;
+        let basic = card().child(control("Режим", mode)).when(enabled, |s| {
+            s.child(divider()).child(control(
+                "Яскравість",
+                segments(
+                    [
+                        ("vis-low", "М’яко", Edit::Strength(1)),
+                        ("vis-normal", "Звичайно", Edit::Strength(2)),
+                        ("vis-high", "Яскраво", Edit::Strength(3)),
+                    ],
+                    cx,
+                    |edit| matches!(edit,Edit::Strength(v) if v==prefs.strength),
+                ),
+            ))
+        });
+        let mut body = col().w_full().flex_none().gap(px(14.)).child(basic);
+        if enabled {
+            body = body
+                .child(self.color_settings(prefs, width, cx))
+                .child(self.rate_settings(cx));
         }
-        let mut body = col().flex_none().gap(px(12.)).child(modes);
-        if prefs.mode == Mode::Off {
-            return body;
-        }
+        body.child(
+            note("У плеєрі візуалізатор реагує на локальний звук Soloist через PipeWire.")
+                .px(px(4.)),
+        )
+    }
+
+    fn rate_settings(&self, cx: &Cx) -> Div {
         let fps = self.visual_fps();
         let percent = f32::from(fps - visualizer::MIN_FPS)
             / f32::from(visualizer::MAX_FPS - visualizer::MIN_FPS);
         let dragging = self.slider.as_ref().is_some_and(|d| d.kind == Slider::Fps);
-        let mut rates = row().flex_wrap().gap(px(7.)).flex_none();
-        for rate in [15, 30, 60, 90, 120, 144, 165, 240] {
-            rates = rates.child(
-                pill(
-                    ("vis-fps", rate as usize),
-                    &rate.to_string(),
-                    fps == rate,
-                    Cmd::Visual(Edit::Fps(rate)),
-                    cx,
-                )
-                .debug_selector(move || format!("vis-fps-{rate}")),
-            );
-        }
-        let step = |id: &'static str, increment: i16, text: &str| {
+        let step = |id: &'static str, increment: i16, text: &'static str| {
             let value = fps
                 .saturating_add_signed(increment)
                 .clamp(visualizer::MIN_FPS, visualizer::MAX_FPS);
             clickable(id, Cmd::Visual(Edit::Fps(value)), cx)
-                .debug_selector(|| id.into())
-                .size(px(28.))
+                .debug_selector(move || id.into())
+                .size(px(30.))
                 .flex_none()
                 .justify_center()
                 .rounded_full()
-                .bg(rgb(0x282828))
-                .hover(|s| s.bg(rgb(0x404040)))
-                .child(bold(
-                    text.to_owned(),
-                    17.,
-                    if value == fps { SUB } else { INK },
-                ))
+                .bg(rgb(0x303030))
+                .hover(|s| s.bg(rgb(0x444444)))
+                .child(bold(text, 17., if value == fps { SUB } else { INK }))
         };
-        body = body
-            .child(
-                row()
-                    .gap(px(12.))
-                    .flex_none()
-                    .child(bold(format!("{fps} FPS"), 14., INK).w(px(66.)).flex_none())
-                    .child(step("fps-dec", -1, "−"))
-                    .child(slider(Slider::Fps, percent, dragging, cx))
-                    .child(step("fps-inc", 1, "+")),
-            )
-            .child(rates);
-        let mut levels = row().flex_none().gap(px(7.));
-        for (id, name, value) in [
-            ("vis-low", "М’яко", 1),
-            ("vis-normal", "Звичайно", 2),
-            ("vis-high", "Яскраво", 3),
-        ] {
-            levels = levels.child(choice(
-                id,
-                name,
-                prefs.strength == value,
-                Edit::Strength(value),
-            ));
-        }
-        body = body
-            .child(levels)
-            .child(
-                row()
-                    .gap(px(7.))
-                    .flex_none()
-                    .child(choice(
-                        "vis-art",
-                        "З обкладинки",
-                        prefs.cover,
-                        Edit::Cover(true),
-                    ))
-                    .child(choice(
-                        "vis-custom",
-                        "Власні кольори",
-                        !prefs.cover,
-                        Edit::Cover(false),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(14.))
-                    .rounded(px(7.))
-                    .overflow_hidden()
-                    .child(palette(style)),
+        let mut rates = row().w_full().flex_none().gap(px(6.)).mb(px(11.));
+        for rate in [15, 30, 60, 90, 120, 144, 165, 240] {
+            let active = fps == rate;
+            rates = rates.child(
+                clickable(("vis-fps", rate as usize), Cmd::Visual(Edit::Fps(rate)), cx)
+                    .debug_selector(move || format!("vis-fps-{rate}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(30.))
+                    .justify_center()
+                    .bg(rgb(if active { INK } else { 0x2a2a2a }))
+                    .hover(move |s| s.bg(rgb(if active { 0xeeeeee } else { 0x393939 })))
+                    .child(bold(rate.to_string(), 13., if active { SIDE } else { INK })),
             );
-        if !prefs.cover {
-            let mut presets = row().gap(px(8.)).flex_none();
-            for (i, colors) in [
-                &[0x1ed760, 0x14e1ef][..],
-                &[0x9935ff, 0xfb3d9b, 0xffcb53],
-                &[0x325aff, 0x21cdeb, 0x55ffab],
-                &[0xf93245, 0xff9716, 0xffee8c],
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let mut swatch = prefs;
-                swatch.set(colors);
-                presets = presets.child(
-                    clickable(("palette", i), Cmd::Visual(Edit::Palette(colors)), cx)
-                        .flex_1()
-                        .h(px(28.))
-                        .overflow_hidden()
-                        .child(palette(swatch)),
-                );
-            }
-            let mut chips = row().gap(px(6.)).flex_wrap();
-            for (i, &color) in prefs.stops().iter().enumerate() {
-                chips = chips.child(
-                    clickable(("vis-color", i), Cmd::Visual(Edit::Remove(i)), cx)
-                        .px(px(9.))
-                        .gap(px(6.))
-                        .h(px(31.))
-                        .bg(rgb(0x282828))
-                        .hover(|s| s.bg(rgb(0x383838)))
-                        .child(div().size(px(15.)).rounded_full().bg(rgb(color)))
-                        .child(label(format!("#{:06X}", color), 13., INK))
-                        .when(prefs.stops().len() > 1, |s| {
-                            s.child(icon("close", 13., SUB))
-                        }),
-                );
-            }
-            body = body
+        }
+        settings::card()
+            .child(
+                row()
+                    .w_full()
+                    .mt(px(9.))
+                    .justify_between()
+                    .child(bold("Частота кадрів", 16., INK))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(step("fps-dec", -1, "−"))
+                            .child(
+                                bold(format!("{fps} FPS"), 14., INK)
+                                    .w(px(70.))
+                                    .text_center()
+                                    .debug_selector(|| "fps-value".into()),
+                            )
+                            .child(step("fps-inc", 1, "+")),
+                    ),
+            )
+            .child(
+                row()
+                    .h(px(42.))
+                    .px(px(6.))
+                    .child(slider(Slider::Fps, percent, dragging, cx)),
+            )
+            .child(rates)
+    }
+
+    fn color_settings(&self, prefs: Style, width: f32, cx: &Cx) -> Div {
+        use settings::{action_button, card, divider, note};
+        let source = segments(
+            [
+                ("vis-art", "З обкладинки", Edit::Cover(true)),
+                ("vis-custom", "Власні кольори", Edit::Cover(false)),
+            ],
+            cx,
+            |edit| matches!(edit,Edit::Cover(v) if v==prefs.cover),
+        );
+        let mut group = card().child(control("Кольори", source));
+        if prefs.cover {
+            return group;
+        }
+        let mut presets = row().w_full().gap(px(10.)).flex_none();
+        for (i, colors) in [
+            &[0x1ed760, 0x14e1ef][..],
+            &[0x9935ff, 0xfb3d9b, 0xffcb53],
+            &[0x325aff, 0x21cdeb, 0x55ffab],
+            &[0xf93245, 0xff9716, 0xffee8c],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut swatch = prefs;
+            swatch.set(colors);
+            let active = prefs.stops() == colors;
+            presets = presets.child(
+                clickable(("palette", i), Cmd::Visual(Edit::Palette(colors)), cx)
+                    .debug_selector(move || format!("palette-{i}"))
+                    .flex_1()
+                    .h(px(36.))
+                    .p(px(3.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if active { rgb(INK) } else { rgba(0x00000000) })
+                    .hover(|s| s.border_color(rgb(INK)))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .child(palette(swatch)),
+                    ),
+            );
+        }
+        let mut chips = row().gap(px(7.)).flex_wrap().w_full().flex_none();
+        for (i, &color) in prefs.stops().iter().enumerate() {
+            chips = chips.child(
+                clickable(("vis-color", i), Cmd::Visual(Edit::Remove(i)), cx)
+                    .debug_selector(move || format!("vis-color-{i}"))
+                    .px(px(9.))
+                    .gap(px(6.))
+                    .h(px(32.))
+                    .flex_none()
+                    .bg(rgb(0x303030))
+                    .hover(|s| s.bg(rgb(0x414141)))
+                    .child(div().size(px(15.)).rounded_full().bg(rgb(color)))
+                    .child(label(format!("#{color:06X}"), 13., INK))
+                    .when(prefs.stops().len() > 1, |s| {
+                        s.child(icon("close", 13., SUB))
+                    }),
+            );
+        }
+        let input = row()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x505050))
+            .h(px(36.))
+            .px(px(10.))
+            .w(px(if width < 550. { 108. } else { 132. }))
+            .rounded(px(7.))
+            .debug_selector(|| "vis-input".into())
+            .child(self.color_input.clone());
+        group = group.child(divider()).child(
+            col()
+                .py(px(14.))
+                .gap(px(12.))
+                .flex_none()
+                .child(bold("Готові градієнти", 14., INK))
                 .child(presets)
+                .child(
+                    row()
+                        .h(px(34.))
+                        .justify_between()
+                        .child(bold(
+                            format!("Палітра · {} з {STOPS}", prefs.stops().len()),
+                            14.,
+                            INK,
+                        ))
+                        .when(prefs.stops().len() > 1, |s| {
+                            s.child(action_button(
+                                "vis-reverse",
+                                "Розвернути",
+                                Cmd::Visual(Edit::Reverse),
+                                cx,
+                            ))
+                        }),
+                )
                 .child(chips)
                 .child(
                     row()
-                        .gap(px(7.))
+                        .w_full()
                         .flex_wrap()
+                        .gap(px(8.))
+                        .child(input)
                         .child(
-                            row()
-                                .bg(rgb(0x282828))
-                                .h(px(35.))
-                                .px(px(10.))
-                                .w(px(115.))
-                                .rounded(px(6.))
-                                .child(self.color_input.clone()),
+                            clickable("vis-add", Cmd::Visual(Edit::Add(true)), cx)
+                                .debug_selector(|| "vis-add".into())
+                                .h(px(34.))
+                                .px(px(15.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(rgb(INK))
+                                .hover(|s| s.bg(rgb(0xe4e4e4)))
+                                .child(bold("+ Додати", 13., SIDE)),
                         )
-                        .child(choice("vis-single", "Один колір", false, Edit::Add(false)))
-                        .child(choice("vis-add", "+ Додати", true, Edit::Add(true)))
-                        .when(prefs.stops().len() > 1, |r| {
-                            r.child(choice("vis-reverse", "Розвернути", false, Edit::Reverse))
-                        }),
+                        .child(action_button(
+                            "vis-single",
+                            "Один колір",
+                            Cmd::Visual(Edit::Add(false)),
+                            cx,
+                        )),
+                )
+                .child(note(
+                    "Введи HEX-код. «Один колір» замінить ним усю палітру.",
+                )),
+        );
+        group
+    }
+}
+
+fn control(title: &'static str, choices: Div) -> Div {
+    row()
+        .w_full()
+        .flex_none()
+        .h(px(58.))
+        .gap(px(12.))
+        .justify_between()
+        .child(label(title, 15., INK))
+        .child(choices)
+}
+
+fn segments<const N: usize>(
+    choices: [(&'static str, &'static str, Edit); N],
+    cx: &Cx,
+    selected: impl Fn(Edit) -> bool,
+) -> Div {
+    let mut group = row()
+        .flex_none()
+        .w(px(294.))
+        .h(px(38.))
+        .p(px(3.))
+        .gap(px(2.))
+        .rounded(px(9.))
+        .bg(rgb(0x111111));
+    for (id, name, edit) in choices {
+        let active = selected(edit);
+        group = group.child(
+            clickable(id, Cmd::Visual(edit), cx)
+                .debug_selector(move || id.into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_center()
+                .when(active, |s| s.bg(rgb(INK)))
+                .hover(move |s| s.bg(rgb(if active { 0xe8e8e8 } else { 0x303030 })))
+                .child(bold(name, 13., if active { SIDE } else { INK })),
+        );
+    }
+    group
+}
+
+// A silent demonstration uses the player renderer directly. It never requests
+// a PipeWire stream and never subscribes to audio or alters playback.
+#[derive(Default)]
+pub(crate) struct Preview {
+    style: Style,
+    clock: FrameClock,
+    scheduled: bool,
+    elapsed: Duration,
+    last: Option<Instant>,
+    paused: bool,
+}
+
+impl Preview {
+    fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scheduled || self.paused || self.style.mode == Mode::Off {
+            return;
+        }
+        self.scheduled = true;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |preview, cx| {
+                preview.scheduled = false;
+                if preview.paused || preview.style.mode == Mode::Off {
+                    return;
+                }
+                let now = Instant::now();
+                if preview.clock.due(now, preview.style.frame_rate()) {
+                    if let Some(last) = preview.last.replace(now) {
+                        preview.elapsed += now
+                            .saturating_duration_since(last)
+                            .min(Duration::from_millis(100));
+                    }
+                    // A rendered preview schedules the next tick. Hidden tabs stop here.
+                    cx.notify();
+                } else {
+                    preview.schedule(window, cx);
+                }
+            });
+        });
+    }
+}
+
+fn demo_frame(t: f32) -> Frame {
+    let mut frame = Frame {
+        pulse: (1. - (t * 1.55).fract()).powi(5) * 0.82,
+        ..Default::default()
+    };
+    for (i, level) in frame.levels.iter_mut().enumerate() {
+        let x = i as f32 / (BANDS - 1) as f32;
+        let band = (x * 9. - t * 1.7).sin() * 0.16 + (x * 19. + t * 2.7).cos() * 0.09;
+        let ripple = (x * 77. + t * 5.).sin() * 0.08 + (x * 193. - t * 3.3).sin() * 0.055;
+        *level = (0.36 + band + ripple + frame.pulse * 0.22 * (1. - x)).clamp(0.055, 0.82);
+        frame.peaks[i] = *level + 0.055 + 0.028 * (x * 47. + t * 5.).sin();
+    }
+    for (i, y) in frame.wave.iter_mut().enumerate() {
+        let x = i as f32 / (POINTS - 1) as f32;
+        *y = ((x * 29. + t * 4.).sin() * 0.58
+            + (x * 73. - t * 6.).cos() * 0.29
+            + (x * 13. + t * 1.3).sin() * 0.12)
+            * (0.72 + 0.28 * (x * 9. + t * 2.).cos());
+    }
+    frame
+}
+
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = self.style;
+        let enabled = style.mode != Mode::Off;
+        self.schedule(window, cx);
+        let paused = self.paused;
+        let t = self.elapsed.as_secs_f32();
+        let mut body = div()
+            .size_full()
+            .relative()
+            .bg(rgb(SIDE))
+            .overflow_hidden()
+            .rounded(px(12.))
+            .debug_selector(|| "vis-preview".into());
+        if !enabled {
+            return body.flex().items_center().justify_center().child(label(
+                "Візуалізатор вимкнено",
+                14.,
+                SUB,
+            ));
+        }
+        body = body.child(
+            canvas(
+                |_, _, _| (),
+                move |area, _, w, _| {
+                    let frame = demo_frame(t);
+                    paint(w, area, style, &frame);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        body.child(
+            row()
+                .absolute()
+                .top(px(10.))
+                .left(px(14.))
+                .right(px(12.))
+                .justify_between()
+                .child(
+                    row()
+                        .h(px(28.))
+                        .gap(px(7.))
+                        .rounded_full()
+                        .bg(rgba(0x121212db))
+                        .px(px(10.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(if paused {
+                            SUB
+                        } else {
+                            GREEN
+                        })))
+                        .child(bold(format!("Демо · {} FPS", style.frame_rate()), 12., INK)),
                 )
                 .child(
-                    label(
-                        "Введи HEX-код. Додай до 8 кольорів для градієнта.",
-                        13.,
-                        SUB,
-                    )
-                    .whitespace_normal(),
-                );
-        }
-        body.child(
-            label(
-                "Візуалізатор працює з локальним звуком Soloist через PipeWire.",
-                13.,
-                SUB,
-            )
-            .whitespace_normal(),
+                    row()
+                        .id("preview-pause")
+                        .debug_selector(|| "preview-pause".into())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|preview, _, _, cx| {
+                            preview.paused = !preview.paused;
+                            preview.last = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                Tip(if paused {
+                                    "Продовжити демо"
+                                } else {
+                                    "Призупинити демо"
+                                })
+                            })
+                            .into()
+                        })
+                        .size(px(32.))
+                        .rounded_full()
+                        .justify_center()
+                        .bg(rgb(0x292929))
+                        .hover(|s| s.bg(rgb(0x444444)))
+                        .child(icon(if paused { "play" } else { "pause" }, 15., INK)),
+                ),
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameClock, Instant, Settings, Style, parse_color, sample};
+    use super::{FrameClock, Instant, Settings, Style, demo_frame, parse_color, sample};
     use std::time::Duration;
+
+    #[test]
+    fn demo_animates_both_modes_with_bounded_levels() {
+        let start = demo_frame(0.);
+        let next = demo_frame(0.25);
+        assert_ne!(start.wave, next.wave);
+        assert_ne!(start.levels, next.levels);
+        assert!(start.pulse > next.pulse);
+        for i in 0..120 {
+            let frame = demo_frame(i as f32 / 30.);
+            assert!(frame.wave.iter().all(|v| v.abs() <= 1.));
+            for (&level, peak) in frame.levels.iter().zip(frame.peaks) {
+                assert!(0. < level && level < peak && peak <= 1.);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn settings_preview_is_pinned_and_pauses_independently(cx: &mut gpui::TestAppContext) {
+        use crate::{Page, Player, Spot, ui::SettingsTab, visualizer::Mode};
+        use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px, size};
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut s = Spot::new(w, cx, Player::demo());
+            s.page = Page::Settings;
+            s.player.prefs.settings.visualizer.cover = false;
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let position = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(position, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "settings-visualizer");
+        let playing = spot.read_with(cx, |s, _| s.player.playing);
+        click(cx, "preview-pause");
+        spot.read_with(cx, |s, cx| {
+            assert!(s.preview.read(cx).paused);
+            assert_eq!(s.player.playing, playing);
+        });
+        cx.simulate_resize(size(px(760.), px(490.)));
+        let preview = cx.debug_bounds("vis-preview").unwrap();
+        let mode = cx.debug_bounds("vis-wave").unwrap();
+        assert!(mode.top() > preview.bottom() && mode.right() <= preview.right());
+        cx.simulate_event(ScrollWheelEvent {
+            position: mode.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("vis-preview").unwrap(), preview);
+        assert!(cx.debug_bounds("vis-wave").unwrap().top() < mode.top());
+        click(cx, "settings-keyboard");
+        assert_eq!(
+            spot.read_with(cx, |s, _| s.settings_tab),
+            SettingsTab::Keyboard
+        );
+        assert!(cx.debug_bounds("settings-shortcuts").is_some());
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.visualizer.mode = Mode::Off;
+            cx.notify();
+        });
+        click(cx, "settings-visualizer");
+        assert_eq!(
+            spot.read_with(cx, |s, cx| s.preview.read(cx).style.mode),
+            Mode::Off
+        );
+        assert!(cx.debug_bounds("vis-off").is_some());
+
+        click(cx, "settings-general");
+        assert!(cx.debug_bounds("dense-setting").is_some());
+    }
 
     #[test]
     fn every_fps_setting_round_trips_and_older_settings_default_to_60() {

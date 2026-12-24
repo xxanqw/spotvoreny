@@ -22,6 +22,7 @@ pub enum Kind {
     Album,
     Artist,
     Show,
+    Audiobook,
 }
 impl Kind {
     pub fn title(self) -> &'static str {
@@ -32,6 +33,7 @@ impl Kind {
             Self::Album => "Альбом",
             Self::Artist => "Виконавець",
             Self::Show => "Подкаст",
+            Self::Audiobook => "Аудіокнига",
         }
     }
     pub fn context(self) -> bool {
@@ -68,6 +70,8 @@ pub struct Batch {
     pub tracks: Vec<Track>,
     pub items: Vec<Item>,
     pub related: Vec<Item>,
+    #[serde(default)]
+    pub description: String,
     pub bio: String,
     pub banner: String,
     pub photo: String,
@@ -81,6 +85,8 @@ pub struct Batch {
 pub enum Target {
     Profile,
     Library,
+    SavedAlbums,
+    FollowedArtists,
     Shelf(usize),
     Top(usize),
     Detail(usize),
@@ -120,12 +126,57 @@ pub struct Entry {
     pub data: PageData,
     pub details: Details,
 }
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum LibraryFilter {
+    #[default]
+    All,
+    Playlists,
+    Albums,
+    Singles,
+    Artists,
+}
+impl LibraryFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Медіатека",
+            Self::Playlists => "Плейлісти",
+            Self::Albums => "Альбоми",
+            Self::Singles => "Сингли й EP",
+            Self::Artists => "Виконавці",
+        }
+    }
+
+    pub fn matches(self, page: Page, catalog: &Catalog) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let Page::Media(i) = page else {
+            return self == Self::Playlists;
+        };
+        let entry = &catalog.entries[i];
+        match entry.item.kind {
+            Kind::Artist => self == Self::Artists,
+            Kind::Album => {
+                let single = entry
+                    .details
+                    .release
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.format, Format::Single | Format::Ep));
+                self == if single { Self::Singles } else { Self::Albums }
+            }
+            _ => self == Self::Playlists,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Catalog {
     pub profile_url: Option<reqwest::Url>,
     pub profile: PageData,
     pub profile_info: Option<PublicProfile>,
     pub saved: PageData,
+    pub albums: PageData,
+    pub artists: PageData,
     pub pinned: std::collections::HashSet<String>,
     pub owners: std::collections::HashMap<usize, String>,
     pub entries: Vec<Entry>,
@@ -137,6 +188,8 @@ impl Catalog {
     pub fn data(&mut self, target: Target) -> &mut PageData {
         match target {
             Target::Library => &mut self.saved,
+            Target::SavedAlbums => &mut self.albums,
+            Target::FollowedArtists => &mut self.artists,
             Target::Profile => &mut self.profile,
             Target::Shelf(n) => &mut self.shelves[n],
             Target::Top(n) => &mut self.top[n],
@@ -211,6 +264,9 @@ impl Catalog {
             .collect();
         if target == Target::Library {
             self.pinned = batch.pinned.into_iter().collect();
+            // The streaming grant can arrive after the Web API fallback.
+            self.albums = PageData::default();
+            self.artists = PageData::default();
         }
         if target == Target::Profile && offset == 0 {
             self.profile_info = batch.profile;
@@ -261,7 +317,12 @@ impl Catalog {
         }
         if matches!(
             target,
-            Target::Shelf(_) | Target::Library | Target::Profile | Target::Releases(..)
+            Target::Shelf(_)
+                | Target::Library
+                | Target::SavedAlbums
+                | Target::FollowedArtists
+                | Target::Profile
+                | Target::Releases(..)
         ) {
             for id in ids {
                 if !data.ids.contains(&id) {
@@ -276,6 +337,9 @@ impl Catalog {
             if offset == 0 {
                 if let Some(release) = batch.releases.remove(&entry.item.uri) {
                     entry.details.release = Some(Box::new(release));
+                }
+                if entry.item.kind == Kind::Playlist && !batch.description.trim().is_empty() {
+                    entry.item.subtitle = batch.description;
                 }
                 if !batch.photo.is_empty() {
                     entry.item.image = batch.photo;
@@ -304,6 +368,7 @@ impl Catalog {
     }
 
     pub fn set_saved(&mut self, n: usize, on: bool) {
+        self.artists.ids.retain(|i| *i != n);
         self.saved.ids.retain(|i| *i != n);
         if on {
             self.saved.ids.insert(0, n)
@@ -319,14 +384,20 @@ impl Catalog {
             .enumerate()
             .map(|(i, list)| (list.uri.as_str(), i))
             .collect();
-        let mut order = Vec::with_capacity(lists.len() + 1);
+        let mut order = Vec::with_capacity(lists.len() + self.saved.ids.len() + 1);
         let mut seen = std::collections::HashSet::new();
         for pinned in [true, false] {
             if !pinned && !seen.contains(LIKED_URI) {
                 order.push((Page::Liked, false));
                 seen.insert(LIKED_URI);
             }
-            for &n in &self.saved.ids {
+            for &n in self
+                .saved
+                .ids
+                .iter()
+                .chain(&self.albums.ids)
+                .chain(&self.artists.ids)
+            {
                 let item = &self.entries[n].item;
                 let uri = item.uri.as_str();
                 if self.pinned.contains(uri) != pinned || !seen.insert(uri) {

@@ -5571,7 +5571,7 @@ dependencies = [
 
 [[package]]
 name = "spotvoreny"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "flate2",
@@ -5591,6 +5591,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "swash",
  "tar",
  "tempfile",
  "tokio",

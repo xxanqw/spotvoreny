@@ -60,6 +60,7 @@ impl Release {
             .unwrap_or_default() as usize;
         let kind = v["album_type"]
             .as_str()
+            .or_else(|| v["albumType"].as_str())
             .or_else(|| v["type"].as_str())
             .unwrap_or_default();
         let format = match kind.to_ascii_lowercase().as_str() {

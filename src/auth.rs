@@ -27,6 +27,21 @@ type OAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SessionIssue {
+    Offline,
+    SignIn(&'static str),
+}
+
+impl SessionIssue {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Offline => "Немає зв’язку зі Spotify. Повторюємо підключення автоматично.",
+            Self::SignIn(msg) => msg,
+        }
+    }
+}
+
 // No Debug: the secret and refresh token must never end up in diagnostics.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Login {
@@ -93,15 +108,40 @@ impl Login {
             )
             .set_redirect_uri(RedirectUrl::new(self.redirect.clone()).map_err(|_| BAD_URI)?))
     }
-    pub async fn token(&self, http: &Client) -> Result<BasicTokenResponse> {
-        let client = self.client()?;
+    pub async fn token(
+        &self,
+        http: &Client,
+    ) -> std::result::Result<BasicTokenResponse, SessionIssue> {
+        use oauth2::{RequestTokenError, basic::BasicErrorResponseType::*};
+        let client = self.client().map_err(SessionIssue::SignIn)?;
         if let Some(value) = &self.refresh {
             return client
                 .exchange_refresh_token(&RefreshToken::new(value.clone()))
                 .request_async(http)
                 .await
-                .map_err(|_| "Не вдалося оновити сеанс Spotify. Увійди знову.");
+                .map_err(|error| match error {
+                    RequestTokenError::ServerResponse(e) => match e.error() {
+                        InvalidGrant => SessionIssue::SignIn(
+                            "Spotify відкликав або завершив сеанс. Увійди знову.",
+                        ),
+                        InvalidClient | UnauthorizedClient => SessionIssue::SignIn(
+                            "Перевір Client ID і Client Secret у Spotify Dashboard.",
+                        ),
+                        _ => SessionIssue::Offline,
+                    },
+                    _ => SessionIssue::Offline,
+                });
         }
+        self.browser_token(http, client)
+            .await
+            .map_err(SessionIssue::SignIn)
+    }
+
+    async fn browser_token(
+        &self,
+        http: &Client,
+        client: OAuthClient,
+    ) -> Result<BasicTokenResponse> {
         let addr = self.validate()?;
         let listener = TcpListener::bind(addr)
             .await

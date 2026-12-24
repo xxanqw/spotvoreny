@@ -1,0 +1,441 @@
+//! One mixed request per query. Tabs share its first page and page independently.
+use super::*;
+use account::{art, items, string};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Tab {
+    #[default]
+    All,
+    Tracks,
+    Artists,
+    Albums,
+    Playlists,
+    Shows,
+    Episodes,
+    Books,
+}
+
+impl Tab {
+    pub const CATEGORIES: [Self; 7] = [
+        Self::Tracks,
+        Self::Artists,
+        Self::Albums,
+        Self::Playlists,
+        Self::Shows,
+        Self::Episodes,
+        Self::Books,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Усе",
+            Self::Tracks => "Треки",
+            Self::Artists => "Виконавці",
+            Self::Albums => "Альбоми",
+            Self::Playlists => "Плейлісти",
+            Self::Shows => "Подкасти",
+            Self::Episodes => "Епізоди",
+            Self::Books => "Аудіокниги",
+        }
+    }
+
+    pub fn types(self) -> &'static str {
+        match self {
+            Self::All => "track,artist,album,playlist,show,episode,audiobook",
+            Self::Tracks => "track",
+            Self::Artists => "artist",
+            Self::Albums => "album",
+            Self::Playlists => "playlist",
+            Self::Shows => "show",
+            Self::Episodes => "episode",
+            Self::Books => "audiobook",
+        }
+    }
+
+    fn media(kind: Kind) -> Self {
+        match kind {
+            Kind::Artist => Self::Artists,
+            Kind::Album => Self::Albums,
+            Kind::Show => Self::Shows,
+            Kind::Audiobook => Self::Books,
+            Kind::Playlist | Kind::Dj | Kind::Radio => Self::Playlists,
+        }
+    }
+    pub fn songs(self) -> bool {
+        matches!(self, Self::Tracks | Self::Episodes)
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Query {
+    pub term: String,
+    pub tab: Tab,
+    pub offset: usize,
+    pub serial: u64,
+}
+
+impl Query {
+    pub fn direct(&self) -> Option<String> {
+        let (kind, id) = if let Some(link) = self.term.strip_prefix("https://open.spotify.com/") {
+            let path = link.split(['?', '#']).next()?.trim_end_matches('/');
+            let path = if path.starts_with("intl-") {
+                path.split_once('/')?.1
+            } else {
+                path
+            };
+            path.split_once('/')?
+        } else {
+            crate::share::parts(&self.term)?
+        };
+        (account::valid(id) && Tab::CATEGORIES.iter().any(|t| t.types() == kind))
+            .then(|| format!("/{kind}s/{id}"))
+    }
+}
+
+#[derive(Default)]
+pub struct Batch {
+    tracks: Vec<Track>,
+    media: Vec<Item>,
+    next: [Option<usize>; 8],
+    best: String,
+}
+
+fn names(value: &Value) -> String {
+    items(value)
+        .filter_map(|v| v["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Batch {
+    fn push(&mut self, v: &Value) {
+        let uri = string(&v["uri"]);
+        let Some((kind, _)) = crate::share::parts(&uri) else {
+            return;
+        };
+        let name = string(&v["name"]);
+        if name.is_empty() {
+            return;
+        }
+        let (kind, subtitle) = match kind {
+            "track" => {
+                self.tracks.extend(account::track(v));
+                return;
+            }
+            "episode" => {
+                self.tracks.push(Track {
+                    uri,
+                    title: name,
+                    artist: v["show"]["name"].as_str().unwrap_or("Епізод").into(),
+                    album: string(&v["release_date"]),
+                    image: art(&v["images"]),
+                    seconds: (v["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1) as u32,
+                    ..Default::default()
+                });
+                return;
+            }
+            "artist" => (Kind::Artist, "Виконавець".into()),
+            "album" => {
+                let year = v["release_date"]
+                    .as_str()
+                    .and_then(|d| d.get(..4))
+                    .unwrap_or("");
+                (
+                    Kind::Album,
+                    [year, &names(&v["artists"])]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" • "),
+                )
+            }
+            "playlist" => (Kind::Playlist, string(&v["owner"]["display_name"])),
+            "show" => (Kind::Show, string(&v["publisher"])),
+            "audiobook" => (Kind::Audiobook, names(&v["authors"])),
+            _ => return,
+        };
+        let subtitle = if subtitle.is_empty() {
+            kind.title().into()
+        } else {
+            subtitle
+        };
+        self.media
+            .extend(discovery::item(v, kind, subtitle, art(&v["images"])));
+    }
+
+    pub fn parse(value: &Value, query: &Query) -> Self {
+        let mut batch = Self::default();
+        if query.direct().is_some() {
+            batch.push(value);
+            return batch;
+        }
+        for tab in Tab::CATEGORIES {
+            if query.tab != Tab::All && tab != query.tab {
+                continue;
+            }
+            let page = &value[format!("{}s", tab.types())];
+            let rows = &page["items"];
+            for row in items(rows) {
+                batch.push(row)
+            }
+            let count = items(rows).count();
+            let next = query.offset + count;
+            if count > 0 && next <= 990 && page["next"].is_string() {
+                batch.next[tab as usize] = Some(next);
+            }
+        }
+        if query.tab == Tab::All {
+            let best = &value["best_match"]["items"][0];
+            batch.best = string(&best["uri"]);
+            if !batch.best.is_empty()
+                && !batch.tracks.iter().any(|t| t.uri == batch.best)
+                && !batch.media.iter().any(|m| m.uri == batch.best)
+            {
+                batch.push(best);
+            }
+        }
+        batch
+    }
+}
+
+#[derive(Default)]
+pub struct Results {
+    pub term: String,
+    pub tab: Tab,
+    groups: [Vec<Id>; 8],
+    pub best: Option<(Tab, Id)>,
+    next: [Option<usize>; 8],
+    pub pending: Option<Query>,
+    pub error: Option<&'static str>,
+    pub recent: Vec<String>,
+    pub scroll: f32,
+    pub offline: bool,
+    serial: u64,
+}
+
+impl Results {
+    pub fn ids(&self, tab: Tab) -> &[Id] {
+        &self.groups[tab as usize]
+    }
+
+    pub fn tracks(&self) -> &[Id] {
+        self.ids(if self.tab == Tab::All {
+            Tab::Tracks
+        } else if self.tab.songs() {
+            self.tab
+        } else {
+            Tab::All
+        })
+    }
+
+    pub fn more(&self) -> bool {
+        self.next[self.tab as usize].is_some()
+    }
+
+    pub fn remember(&mut self) {
+        if self.term.is_empty() || self.recent.first() == Some(&self.term) {
+            return;
+        }
+        self.recent.retain(|q| q != &self.term);
+        self.recent.insert(0, self.term.clone());
+        self.recent.truncate(12);
+    }
+
+    fn insert(&mut self, tab: Tab, id: Id) {
+        let group = &mut self.groups[tab as usize];
+        if !group.contains(&id) {
+            group.push(id)
+        }
+    }
+
+    fn rank(&mut self, p: &Player, best: &str) {
+        let term = self.term.to_lowercase();
+        self.best = Tab::CATEGORIES
+            .into_iter()
+            .flat_map(|tab| self.ids(tab).iter().map(move |&id| (tab, id)))
+            .min_by_key(|&(tab, id)| {
+                let (uri, title) = if tab.songs() {
+                    let t = &p.tracks[id];
+                    (&t.uri, &t.title)
+                } else {
+                    let m = &p.catalog.entries[id].item;
+                    (&m.uri, &m.name)
+                };
+                if !best.is_empty() && uri == best {
+                    0
+                } else if title.to_lowercase() == term {
+                    1
+                } else {
+                    2
+                }
+            });
+    }
+
+    pub fn apply(&mut self, q: Query, batch: Batch, live: &mut live::Live, p: &mut Player) {
+        if self.pending.as_ref() != Some(&q) {
+            return;
+        }
+        self.pending = None;
+        for t in batch.tracks {
+            let tab = if t.uri.starts_with("spotify:episode:") {
+                Tab::Episodes
+            } else {
+                Tab::Tracks
+            };
+            self.insert(tab, live.intern(p, t));
+        }
+        for m in batch.media {
+            self.insert(Tab::media(m.kind), p.catalog.add(m));
+        }
+        if q.tab == Tab::All {
+            self.next = batch.next;
+            self.rank(p, &batch.best);
+        } else {
+            self.next[q.tab as usize] = batch.next[q.tab as usize];
+        }
+    }
+
+    fn local(&mut self, p: &Player, offline: bool) {
+        self.offline = offline;
+        for id in p.ids(Page::Search, &self.term, Sort::Custom, false) {
+            if offline && id == 0 {
+                continue;
+            }
+            let tab = if p.tracks[id].uri.starts_with("spotify:episode:") {
+                Tab::Episodes
+            } else {
+                Tab::Tracks
+            };
+            self.groups[tab as usize].push(id);
+        }
+        let term = self.term.to_lowercase();
+        for (i, e) in p.catalog.entries.iter().enumerate() {
+            if e.item.name.to_lowercase().contains(&term)
+                || e.item.subtitle.to_lowercase().contains(&term)
+            {
+                self.insert(Tab::media(e.item.kind), i);
+            }
+        }
+        self.rank(p, "");
+    }
+}
+
+impl Spot {
+    pub(super) fn search_changed(&mut self, term: String, cx: &mut Context<Self>) {
+        if self.page != Page::Search {
+            if term.is_empty() {
+                return;
+            }
+            self.go(Page::Search, cx);
+        }
+        if self.find.term == term && !self.find.offline {
+            return;
+        }
+        self.search_delay.take();
+        self.find = Results {
+            term,
+            recent: std::mem::take(&mut self.find.recent),
+            serial: self.find.serial.wrapping_add(1),
+            ..Default::default()
+        };
+        self.invalidate();
+        self.sort = Sort::Custom;
+        self.desc = false;
+        if !self.find.term.is_empty() {
+            if self.live.is_none()
+                || self
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.issue == Some(auth::SessionIssue::Offline))
+            {
+                self.find.local(&self.player, self.live.is_some());
+            } else if self.find.term.chars().count() > 250 {
+                self.find.error = Some("Скороти запит до 250 символів");
+            } else {
+                self.find.pending = Some(Query {
+                    term: self.find.term.clone(),
+                    serial: self.find.serial,
+                    ..Default::default()
+                });
+                self.search_delay = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    let _ = weak.update(cx, |s, _| s.send_search());
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn send_search(&mut self) {
+        self.search_delay.take();
+        if let (Some(l), Some(q)) = (&self.live, &self.find.pending) {
+            l.request(account::Request::Search(q.clone()));
+        }
+    }
+
+    pub(super) fn load_search(&mut self) {
+        if self.find.pending.is_some() || self.find.term.chars().count() > 250 {
+            return;
+        }
+        let tab = self.find.tab;
+        self.find.error = None;
+        self.find.serial = self.find.serial.wrapping_add(1);
+        self.find.pending = Some(Query {
+            term: self.find.term.clone(),
+            tab,
+            offset: self.find.next[tab as usize].unwrap_or_default(),
+            serial: self.find.serial,
+        });
+        self.send_search();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Player, Query, Results, Tab, Track};
+    #[test]
+    fn direct_links_are_bounded_to_supported_spotify_objects() {
+        let id = "6rqhFgbbKwnb9MLmUQDhG6";
+        let direct = |term| {
+            Query {
+                term,
+                ..Default::default()
+            }
+            .direct()
+        };
+        for tab in Tab::CATEGORIES {
+            let kind = tab.types();
+            let path = Some(format!("/{kind}s/{id}"));
+            assert_eq!(direct(format!("spotify:{kind}:{id}")), path);
+            assert_eq!(
+                direct(format!(
+                    "https://open.spotify.com/intl-uk/{kind}/{id}?si=xyz"
+                )),
+                path
+            );
+        }
+        assert_eq!(direct(format!("https://example.com/album/{id}")), None);
+        assert_eq!(direct(format!("spotify:unknown:{id}")), None);
+        assert_eq!(direct("artist:who?".into()), None);
+    }
+
+    #[test]
+    fn offline_results_exclude_idle_player_and_separate_episodes() {
+        let mut player = Player::empty();
+        player.tracks.push(Track {
+            uri: "spotify:episode:6rqhFgbbKwnb9MLmUQDhG6".into(),
+            title: "Грає".into(),
+            ..Default::default()
+        });
+        let mut r = Results {
+            term: "грає".into(),
+            ..Default::default()
+        };
+        r.local(&player, true);
+        assert_eq!(r.ids(Tab::Episodes), [1]);
+        assert!(r.tracks().is_empty());
+    }
+}

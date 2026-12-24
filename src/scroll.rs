@@ -43,12 +43,26 @@ impl Motion {
         self.target = self.target.min(self.limit);
     }
     pub fn wheel(&mut self, delta: ScrollDelta) {
-        let distance = f32::from(delta.pixel_delta(px(36.)).y);
+        self.scroll_by(f32::from(delta.pixel_delta(px(36.)).y), delta.precise())
+    }
+    pub fn horizontal_wheel(&mut self, delta: ScrollDelta) {
+        let d = delta.pixel_delta(px(52.));
+        let distance = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+        self.scroll_by(f32::from(distance), delta.precise())
+    }
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+    pub fn slide_to(&mut self, target: f32) {
+        self.target = target.clamp(0., self.limit);
+        self.last.get_or_insert_with(Instant::now);
+    }
+    fn scroll_by(&mut self, distance: f32, precise: bool) {
         if distance == 0. {
             return;
         }
         self.show();
-        if delta.precise() {
+        if precise {
             // Wayland touchpads already deliver high resolution, inertial pixel deltas.
             self.y = (self.y - distance).clamp(0., self.limit);
             self.target = self.y;
@@ -57,8 +71,7 @@ impl Motion {
             if (self.target - self.y) * distance > 0. {
                 self.target = self.y
             }
-            self.target = (self.target - distance).clamp(0., self.limit);
-            self.last.get_or_insert_with(Instant::now);
+            self.slide_to(self.target - distance);
         }
     }
     pub fn step(&mut self, now: Instant) -> bool {

@@ -1,5 +1,5 @@
 //! OAuth, library mutations and metadata. No audio backend or Connect player here.
-use crate::auth::Login;
+use crate::auth::{Login, SessionIssue};
 use crate::cache::{self, Cache, Store};
 use crate::catalog::{Batch, Item, LoadError, Target};
 use crate::model::{Page, Playlist, Track};
@@ -24,13 +24,16 @@ pub enum Collection {
     List(String),
 }
 pub enum Request {
+    Connect(crate::connect::Job),
     Discover(Target, usize, Option<Item>),
     SaveItem(usize, Item, bool),
     Login(Login, tokio::sync::oneshot::Receiver<()>),
+    RetrySession,
+    CancelRestore,
     Logout,
     Load(Collection, usize),
     Refresh(Collection),
-    Search(String),
+    Search(crate::search::Query),
     Resolve(String),
     Like(Box<Track>, bool),
     Edit(Option<String>, String),
@@ -101,19 +104,22 @@ pub fn profile_url(id: &str) -> Option<reqwest::Url> {
 }
 
 pub enum Reply {
+    Connect(crate::connect::Event),
     Preview(Target, Batch),
     Discover(Target, usize, Result<Batch, LoadError>),
     SavedItem(usize, String, Option<bool>),
     Save(Login),
     Profile(Identity, bool),
     SessionReady,
+    Connection(Option<SessionIssue>),
     LoggedOut,
     Failure(String, Option<Collection>),
     LoginFailed(&'static str),
     Lists(usize, Vec<Playlist>),
     Tracks(Collection, usize, Vec<Track>, bool),
     Resolved(String, Option<Track>),
-    Results(String, Vec<Track>),
+    Results(crate::search::Query, Box<crate::search::Batch>),
+    SearchFailed(crate::search::Query, &'static str),
     Liked(String, bool),
     Edited(Playlist),
     Changed(String, String, bool),
@@ -206,6 +212,7 @@ pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
         title: string(&v["name"]),
         uri: format!("spotify:playlist:{id}"),
         owner: string(&v["owner"]["display_name"]),
+        description: crate::metadata::plain_text(v["description"].as_str().unwrap_or_default()),
         image: art(&v["images"]),
         art: 0,
         tracks: vec![],
@@ -219,6 +226,9 @@ struct Account {
     user: String,
     login: Option<Login>,
     expires: Instant,
+    issue: Option<SessionIssue>,
+    retry_at: Option<tokio::time::Instant>,
+    attempts: u32,
     dj_worker: SharedWorker,
     artist_worker: SharedWorker,
     canvas: crate::canvas_video::Cache,
@@ -243,7 +253,7 @@ impl Request {
     fn lane(&self) -> Option<Lane> {
         use Request::*;
         Some(match self {
-            Play(..) | PlayDj(..) | JumpDj(..) => Lane::Player,
+            Play(..) | PlayDj(..) | JumpDj(..) | Connect(_) => Lane::Player,
             Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
             Like(..) => Lane::Collection(Collection::Liked),
             Edit(..) => Lane::Collection(Collection::Library),
@@ -257,6 +267,7 @@ impl Request {
 struct Queue {
     active: HashMap<tokio::task::Id, Lane>,
     waiting: VecDeque<Request>,
+    deferred_reads: VecDeque<Request>,
 }
 impl Queue {
     fn ready(&mut self) -> Option<Request> {
@@ -337,6 +348,9 @@ impl Account {
             user: String::new(),
             login: None,
             expires: Instant::now(),
+            issue: None,
+            retry_at: None,
+            attempts: 0,
             events,
         }
     }
@@ -357,18 +371,62 @@ impl Account {
     fn clear(&mut self) {
         self.clear_workers();
         self.login = None;
+        self.issue = None;
+        self.retry_at = None;
+        self.attempts = 0;
         self.access.clear();
         self.user.clear();
         self.cache = Default::default();
         self.expires = Instant::now()
     }
-    async fn authenticate(
-        &mut self,
-        mut login: Login,
-        initial: bool,
-    ) -> std::result::Result<(), &'static str> {
+    fn connection(&mut self, issue: Option<SessionIssue>) {
+        self.retry_at = if issue == Some(SessionIssue::Offline) {
+            let delay = (2u64 << self.attempts.min(5)).min(60);
+            self.attempts = self.attempts.saturating_add(1);
+            Some(tokio::time::Instant::now() + Duration::from_secs(delay))
+        } else {
+            self.attempts = 0;
+            None
+        };
+        if issue != Some(SessionIssue::Offline) {
+            self.queue.waiting.append(&mut self.queue.deferred_reads);
+        }
+        if self.issue != issue {
+            self.issue = issue;
+            let _ = self.events.send(Reply::Connection(issue));
+        }
+    }
+
+    async fn recover(&mut self) {
+        let Some(login) = self.login.clone().filter(|l| l.refresh.is_some()) else {
+            self.retry_at = None;
+            return;
+        };
+        let result = self.authenticate(login, self.user.is_empty()).await;
+        let issue = result.err();
+        if self.issue == issue {
+            // Complete a manual retry even if the failure hasn't changed.
+            let _ = self.events.send(Reply::Connection(issue));
+        }
+        self.connection(issue);
+    }
+
+    async fn authenticate(&mut self, mut login: Login, initial: bool) -> Result<(), SessionIssue> {
         let token = login.token(&self.http).await?;
         let access = token.access_token().secret();
+        // A refresh token may be rotated. Persist it before a second network
+        // request can fail. Don't replace a different signed-in account until
+        // we have verified the identity chosen in the browser.
+        let restoring = login.refresh.is_some();
+        if let Some(refresh) = token.refresh_token() {
+            login.refresh = Some(refresh.secret().clone());
+        }
+        let save_early = (restoring || self.user.is_empty()) && token.refresh_token().is_some();
+        if save_early {
+            self.login = Some(login.clone());
+            let _ = self.events.send(Reply::Save(login.clone()));
+        }
+        let mut save = !save_early && !restoring;
         let identity = if initial {
             let res = self
                 .http
@@ -376,30 +434,42 @@ impl Account {
                 .bearer_auth(access)
                 .send()
                 .await
-                .map_err(|_| "Spotify Web API недоступний.")?;
-            if res.status() == 403 {
-                return Err("Перевір доступ акаунта до застосунку в Dashboard.");
+                .map_err(|_| SessionIssue::Offline)?;
+            match res.status().as_u16() {
+                401 => {
+                    return Err(SessionIssue::SignIn(
+                        "Spotify відхилив сеанс. Увійди знову.",
+                    ));
+                }
+                403 => {
+                    return Err(SessionIssue::SignIn(
+                        "Перевір доступ акаунта до застосунку в Dashboard.",
+                    ));
+                }
+                200 => (),
+                _ => return Err(SessionIssue::Offline),
             }
             let me = res
-                .error_for_status()
-                .map_err(|_| "Spotify відхилив запит профілю.")?
                 .json::<Value>()
                 .await
-                .map_err(|_| "Не вдалося прочитати профіль Spotify.")?;
-            self.user = me["id"]
+                .map_err(|_| SessionIssue::Offline)?;
+            let identity = Identity::parse(&me).ok_or(SessionIssue::Offline)?;
+            let user = me["id"]
                 .as_str()
                 .or(me["account_id"].as_str())
-                .unwrap_or_default()
-                .into();
-            self.cache = Arc::new(Mutex::new(Cache::open(&self.user)));
+                .filter(|id| !id.is_empty())
+                .ok_or(SessionIssue::Offline)?;
             if login
                 .playback
                 .as_ref()
-                .is_some_and(|c| c.username.as_deref() != Some(self.user.as_str()))
+                .is_some_and(|c| c.username.as_deref() != Some(user))
             {
                 login.playback = None;
+                save = true;
             }
-            Some(Identity::parse(&me).ok_or("Spotify не повернув профіль.")?)
+            self.user = user.to_owned();
+            self.cache = Arc::new(Mutex::new(Cache::open(&self.user)));
+            Some(identity)
         } else {
             None
         };
@@ -409,10 +479,7 @@ impl Account {
                 .expires_in()
                 .unwrap_or(Duration::from_secs(3600))
                 .saturating_sub(Duration::from_secs(90));
-        if let Some(refresh) = token.refresh_token() {
-            login.refresh = Some(refresh.secret().clone())
-        }
-        if login.refresh.is_some() && (initial || token.refresh_token().is_some()) {
+        if save && login.refresh.is_some() {
             let _ = self.events.send(Reply::Save(login.clone()));
         }
         let connected = login.playback.is_some();
@@ -483,9 +550,14 @@ impl Account {
         if Instant::now() >= self.expires {
             let login = self.login.clone().context("login")?;
             ensure!(login.refresh.is_some(), "missing refresh token");
-            self.authenticate(login, false)
-                .await
-                .map_err(anyhow::Error::msg)?
+            if self.issue.is_none()
+                && let Err(issue) = self.authenticate(login, false).await
+            {
+                self.connection(Some(issue));
+            }
+            if let Some(issue) = self.issue {
+                anyhow::bail!(issue.message());
+            }
         }
         Ok(())
     }
@@ -498,6 +570,17 @@ impl Account {
         }
         .clone();
         let auth = self.refresh().await;
+        // Resume interrupted pagination after token recovery. Never replay a
+        // write or a playback command when the user has since moved on.
+        if self.issue == Some(SessionIssue::Offline)
+            && matches!(
+                job,
+                Request::Load(..) | Request::Refresh(_) | Request::Discover(..)
+            )
+        {
+            self.queue.deferred_reads.push_back(job);
+            return;
+        }
         let latest = match &job {
             Request::Artist(..) => Some(&mut self.artist_task),
             Request::Search(..) => Some(&mut self.search_task),
@@ -537,6 +620,11 @@ async fn take_worker(
 
 impl Api {
     async fn execute(&self, job: Request, auth: Result<()>) -> Option<Request> {
+        if let Request::Connect(request) = job {
+            let event = request.run(&self.http, &self.access, auth.is_ok()).await;
+            let _ = self.events.send(Reply::Connect(event));
+            return None;
+        }
         let failed = match &job {
             Request::Discover(target, offset, _) => {
                 Some(Reply::Discover(*target, *offset, Err(LoadError::Access)))
@@ -545,6 +633,10 @@ impl Api {
             Request::SaveItem(n, item, _) => Some(Reply::SavedItem(*n, item.uri.clone(), None)),
             Request::JumpDj(_) => Some(Reply::DjJumped(false)),
             Request::Artist(uri, _) => Some(Reply::Artist(uri.clone(), Card::default())),
+            _ => None,
+        };
+        let search = match &job {
+            Request::Search(q) => Some(q.clone()),
             _ => None,
         };
         let playback = matches!(job, Request::Play(..) | Request::PlayDj(..));
@@ -573,7 +665,9 @@ impl Api {
                     Some(401) => "Увійди в Spotify знову",
                     _ => "Не вдалося виконати запит Spotify",
                 };
-                let reply = if playback {
+                let reply = if let Some(q) = search {
+                    Reply::SearchFailed(q, msg)
+                } else if playback {
                     Reply::PlaybackError(if status.is_some_and(|s| s == 403) {
                         "Немає доступу до керування. Онови доступ у налаштуваннях"
                     } else {
@@ -637,18 +731,29 @@ impl Api {
         }
         card
     }
-    async fn send_dj(&self, id: &str, action: crate::dj::Action) -> bool {
-        let Some(credentials) = &self.credentials else {
-            return false;
-        };
+    async fn send_dj(&self, device: &str, action: crate::dj::Action) -> Result<(), &'static str> {
+        let credentials = self
+            .credentials
+            .as_ref()
+            .ok_or("Підключи librespot для DJ")?;
         let mut slot = self.worker.lock().await;
-        if let Ok(mut worker) = take_worker(&mut slot, credentials).await
-            && let Ok(accepted) = worker.dj(id.to_owned(), action).await
-        {
-            *slot = Some(worker);
-            return accepted;
-        }
-        false
+        // Discover the Connect target while the metadata session signs in.
+        let (devices, worker) = tokio::join!(
+            self.get("/me/player/devices", &[]),
+            take_worker(&mut slot, credentials)
+        );
+        *slot = Some(worker.map_err(|_| "Не вдалося підключити DJ до Spotify")?);
+        let devices = devices.map_err(|_| "Не вдалося отримати пристрої Spotify")?;
+        let id = soloist_id(&devices, device, matches!(action, crate::dj::Action::Jump))?;
+        let mut worker = slot.take().expect("connected DJ worker");
+        let accepted = worker
+            .dj(id.to_owned(), action)
+            .await
+            .map_err(|_| "Немає відповіді від DJ")?;
+        *slot = Some(worker);
+        accepted
+            .then_some(())
+            .ok_or("Spotify не запустив DJ на цьому пристрої")
     }
 
     async fn process(&self, job: Request) -> Result<Option<Request>> {
@@ -710,8 +815,8 @@ impl Api {
                     .send()
                     .await
                     .is_ok_and(|r| r.status().is_success());
-                if ok && playlist {
-                    self.cache().store.saved_playlist(&item, on);
+                if ok {
+                    self.cache().store.saved_item(&item, on);
                 }
                 Reply::SavedItem(n, item.uri, ok.then_some(on))
             }
@@ -766,27 +871,30 @@ impl Api {
                 Reply::Resolved(uri, t)
             }
             Search(q) => {
-                let key = q.trim().split('?').next().unwrap_or_default();
-                let tracks = if let Some(id) = track_id(key).or_else(|| {
-                    key.strip_prefix("https://open.spotify.com/track/")
-                        .filter(|s| valid(s))
-                }) {
-                    track(&self.get(&format!("/tracks/{id}"), &[]).await?)
-                        .into_iter()
-                        .collect()
+                let value = if let Some(path) = q.direct() {
+                    self.get(&path, &[]).await?
                 } else {
-                    items(
-                        &self
-                            .get(
-                                "/search",
-                                &[("type", "track"), ("limit", "10"), ("q", q.trim())],
-                            )
-                            .await?["tracks"]["items"],
+                    self.get(
+                        "/search",
+                        &[
+                            ("type", q.tab.types()),
+                            ("q", &q.term),
+                            ("limit", "10"),
+                            ("offset", &q.offset.to_string()),
+                            (
+                                "best_match",
+                                if q.tab == crate::search::Tab::All {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            ),
+                        ],
                     )
-                    .filter_map(track)
-                    .collect()
+                    .await?
                 };
-                Reply::Results(q, tracks)
+                let batch = crate::search::Batch::parse(&value, &q);
+                Reply::Results(q, Box::new(batch))
             }
             Like(track, on) => {
                 let uri = track.uri.clone();
@@ -883,22 +991,13 @@ impl Api {
                 }
             }
             PlayDj(page, device, uri) => {
-                let devices = self.get("/me/player/devices", &[]).await?;
-                match soloist_id(&devices, &device, false) {
-                    Ok(id) if self.send_dj(id, crate::dj::Action::Start(uri)).await => {
-                        Reply::Playing(page)
-                    }
-                    Ok(_) => Reply::PlaybackError("Не вдалося запустити DJ на цьому пристрої"),
-                    Err(msg) => Reply::PlaybackError(msg),
+                match self.send_dj(&device, crate::dj::Action::Start(uri)).await {
+                    Ok(()) => Reply::Playing(page),
+                    Err(message) => Reply::PlaybackError(message),
                 }
             }
             JumpDj(device) => {
-                let devices = self.get("/me/player/devices", &[]).await?;
-                let accepted = match soloist_id(&devices, &device, true) {
-                    Ok(id) => self.send_dj(id, crate::dj::Action::Jump).await,
-                    Err(_) => false,
-                };
-                Reply::DjJumped(accepted)
+                Reply::DjJumped(self.send_dj(&device, crate::dj::Action::Jump).await.is_ok())
             }
             _ => unreachable!(),
         };
@@ -923,6 +1022,7 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                 .expect("account HTTP");
             let mut a = Account::new(http, events);
             loop {
+                let deadline = a.retry_at;
                 // Let new interactive requests overtake background pagination.
                 let incoming = if let Ok(job) = rx.try_recv() {
                     Some(job)
@@ -932,6 +1032,7 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                 } else {
                     tokio::select! {
                         job = rx.recv_async() => job.ok(),
+                        _ = async { if let Some(t) = deadline { tokio::time::sleep_until(t).await } }, if deadline.is_some() => Some(Request::RetrySession),
                         Some(done) = a.tasks.join_next_with_id(), if !a.tasks.is_empty() => {
                             match done {
                                 Ok((id, next)) => a.queue.finish(id, next),
@@ -943,16 +1044,27 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                 };
                 let Some(job) = incoming else { break };
                 match job {
+                    Request::RetrySession => {
+                        if a.issue.is_some() { a.recover().await; }
+                    }
+                    Request::CancelRestore => {
+                        if a.user.is_empty() { a.clear(); }
+                    }
                     Request::Login(settings, cancel) => {
                         a.clear();
-
+                        if settings.refresh.is_some() {
+                            a.login = Some(settings.clone());
+                        }
                         let result = tokio::select! {
-                            _=cancel=>Err("Вхід скасовано."),
+                            _=cancel=> {a.clear(); let _ = a.events.send(Reply::LoginFailed("Вхід скасовано.")); continue;},
                             res=a.authenticate(settings,true)=>res,
                         };
-                        if let Err(message) = result {
-                            a.clear();
-                            let _ = a.events.send(Reply::LoginFailed(message));
+                        if let Err(issue) = result {
+                            if a.login.is_some() {
+                                a.connection(Some(issue));
+                            } else {
+                                let _ = a.events.send(Reply::LoginFailed(issue.message()));
+                            }
                         }
                     }
                     Request::Canvas(uri, stream) => {
@@ -983,12 +1095,13 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                         if let Some(mut settings) = a.login.clone() {
                             settings.refresh = None;
                             let result = tokio::select! {
-                                _=cancel=>Err("Вхід скасовано."),
+                                _=cancel=>Err(SessionIssue::SignIn("Вхід скасовано.")),
                                 res=a.authenticate(settings,true)=>res,
                             };
-                            if let Err(message) = result {
-                                let _ = a.events.send(Reply::LoginFailed(message));
+                            if let Err(issue) = result {
+                                let _ = a.events.send(Reply::LoginFailed(issue.message()));
                             } else {
+                                a.connection(None);
                                 a.clear_workers();
                             }
                         }
@@ -1014,6 +1127,58 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn network_loss_keeps_both_grants_and_schedules_recovery() {
+        // Drop the proxy connection before OAuth can reach the network.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy =
+            reqwest::Proxy::all(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let http = Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let (events, rx) = flume::unbounded();
+        let mut a = Account::new(http, events);
+        let mut login = Login::new(&"a".repeat(32), "fixture", crate::auth::DEFAULT_URI).unwrap();
+        login.refresh = Some("refresh".into());
+        login.playback =
+            Some(librespot_core::authentication::Credentials::with_access_token("fixture"));
+        let original = serde_json::to_vec(&login).unwrap();
+        a.login = Some(login);
+        a.recover().await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Reply::Connection(Some(SessionIssue::Offline)))
+        ));
+        assert_eq!(
+            serde_json::to_vec(a.login.as_ref().unwrap()).unwrap(),
+            original
+        );
+        assert!(a.retry_at.is_some());
+        assert_eq!(a.attempts, 1);
+        a.dispatch(Request::Load(Collection::Liked, 50)).await;
+        assert!(a.queue.ready().is_none());
+        for _ in 0..10 {
+            a.connection(Some(SessionIssue::Offline));
+        }
+        let delay = a.retry_at.unwrap() - tokio::time::Instant::now();
+        assert!((59..=60).contains(&delay.as_secs()));
+        assert!(rx.is_empty());
+        a.connection(Some(SessionIssue::SignIn("revoked")));
+        assert!(a.retry_at.is_none());
+        assert!(a.login.is_some());
+        a.connection(None);
+        assert_eq!(a.attempts, 0);
+        assert!(matches!(
+            a.queue.ready(),
+            Some(Request::Load(Collection::Liked, 50))
+        ));
+    }
+
     #[test]
     fn library_writes_send_uri_and_explicit_empty_body() {
         let http = Client::new();
@@ -1085,7 +1250,10 @@ mod tests {
         assert!(q.ready().is_none());
         q.active.insert(first, Lane::Player);
         q.waiting.push_back(JumpDj("device".into()));
-        q.waiting.push_back(Search("music".into()));
+        q.waiting.push_back(Search(crate::search::Query {
+            term: "music".into(),
+            ..Default::default()
+        }));
         assert!(matches!(q.ready(), Some(Search(_))));
         assert!(q.ready().is_none());
         q.finish(first, None);

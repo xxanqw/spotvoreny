@@ -9,11 +9,11 @@ pub enum Link {
     Page(Page),
 }
 
-fn parts(uri: &str) -> Option<(&str, &str)> {
+pub(crate) fn parts(uri: &str) -> Option<(&str, &str)> {
     let (kind, id) = uri.strip_prefix("spotify:")?.split_once(':')?;
     if !matches!(
         kind,
-        "track" | "album" | "artist" | "playlist" | "episode" | "show"
+        "track" | "album" | "artist" | "playlist" | "episode" | "show" | "audiobook"
     ) || !valid(id)
     {
         return None;

@@ -217,7 +217,7 @@ impl Spot {
                         .debug_selector(|| format!("lyric-{i}"))
                         .flex_none()
                         .w_full()
-                        .child(text.hover(move |s| s.text_color(rgb(theme.active)).underline())),
+                        .child(text.hover_underline(Some(theme.active))),
                 )
             } else {
                 list.child(text.flex_none())

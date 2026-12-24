@@ -227,17 +227,42 @@ fn saved_mix_is_persisted_without_changing_other_pins_or_cache_age() {
         items: vec![mix.clone()],
         ..Default::default()
     };
-    db.store.write("library-v3", &(T, batch)).unwrap();
-    db.store.saved_playlist(&mix, false);
-    let (at, b): (u64, Batch) = db.store.read("library-v3").unwrap();
+    db.store.write(SAVED_LIBRARY, &(T, batch)).unwrap();
+    db.store.saved_item(&mix, false);
+    let (at, b): (u64, Batch) = db.store.read(SAVED_LIBRARY).unwrap();
     assert_eq!(at, T);
     assert_eq!(b.pinned, [crate::catalog::LIKED_URI]);
     assert!(b.items.is_empty());
-    db.store.saved_playlist(&mix, true);
-    db.store.saved_playlist(&mix, true);
-    let (_, b): (u64, Batch) = open(&dir, "me").store.read("library-v3").unwrap();
+    db.store.saved_item(&mix, true);
+    db.store.saved_item(&mix, true);
+    let (_, b): (u64, Batch) = open(&dir, "me").store.read(SAVED_LIBRARY).unwrap();
     assert_eq!(b.items.len(), 1);
     assert_eq!(b.items[0].uri, mix.uri);
+}
+
+#[test]
+fn artist_follows_update_both_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir, "me");
+    let artist = Item {
+        uri: format!("spotify:artist:{ID}"),
+        kind: Kind::Artist,
+        name: "Artist".into(),
+        subtitle: "".into(),
+        image: "".into(),
+        art: 0,
+    };
+    for key in [SAVED_LIBRARY, FOLLOWED_ARTISTS] {
+        db.store.write(key, &(T, Batch::default())).unwrap();
+    }
+    for on in [true, true, false] {
+        db.store.saved_item(&artist, on);
+        for key in [SAVED_LIBRARY, FOLLOWED_ARTISTS] {
+            let (time, b): (u64, Batch) = db.store.read(key).unwrap();
+            assert_eq!(time, T);
+            assert_eq!(b.items.len(), usize::from(on));
+        }
+    }
 }
 
 #[test]

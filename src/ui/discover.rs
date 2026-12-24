@@ -2,14 +2,14 @@ use super::*;
 use crate::release::{Group, Release};
 use catalog::{LoadError, PageData};
 
-struct Grid {
-    columns: usize,
-    stride: f32,
-    d: f32,
-    height: f32,
+pub(super) struct Grid {
+    pub(super) columns: usize,
+    pub(super) stride: f32,
+    pub(super) d: f32,
+    pub(super) height: f32,
 }
 impl Grid {
-    fn new(width: f32) -> Self {
+    pub(super) fn new(width: f32) -> Self {
         let columns = (((width - 24.) / 162.) as usize).max(2);
         let stride = (width - 24.) / columns as f32;
         let d = stride - 24.;
@@ -39,7 +39,7 @@ fn recovery(error: LoadError, target: Target) -> (&'static str, &'static str, Cm
 pub(super) fn more(data: &PageData, target: Target, y: f32, cx: &Cx) -> Div {
     let mut bar = row().gap(px(15.)).px(px(24.)).h(px(68.));
     if data.busy {
-        bar = bar.child(label("Завантаження…", 14., SUB))
+        bar = bar.child(skeleton::block(6.).w(px(144.)).h(px(15.)))
     } else if let Some(error) = data.error {
         let (msg, text, cmd) = recovery(error, target);
         bar = bar.child(label(msg, 14., SUB).min_w_0()).child(
@@ -72,7 +72,7 @@ pub(super) fn more(data: &PageData, target: Target, y: f32, cx: &Cx) -> Div {
     }
     at(y, 68.).child(bar)
 }
-fn picture(item: &Item, d: f32, remote: bool) -> Div {
+pub(super) fn picture(item: &Item, d: f32, remote: bool) -> Div {
     art_shape(&item.image, item.art, d, remote, item.kind == Kind::Artist)
 }
 fn release_summary(n: usize, release: &Release, total: u64, complete: bool, cx: &Cx) -> Div {
@@ -86,7 +86,7 @@ fn release_summary(n: usize, release: &Release, total: u64, complete: bool, cx: 
             artists.child(
                 clickable(("album-artist", i), Cmd::AlbumArtist(n, i), cx)
                     .min_w_0()
-                    .child(name.hover(|s| s.underline())),
+                    .child(name.hover_underline(None)),
             )
         } else {
             artists.child(name)
@@ -151,6 +151,12 @@ fn credits(release: &Release, width: f32, window: &Window) -> (Div, f32) {
 }
 
 impl Spot {
+    fn track_height(&self, stride: f32) -> f32 {
+        match self.table_len() {
+            0 => 0.,
+            count => 51. + count as f32 * stride,
+        }
+    }
     pub(super) fn home(&mut self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         let p = &self.player;
         let order = &self.library_order;
@@ -161,7 +167,11 @@ impl Spot {
         } else {
             2
         };
-        let quick = order.len().min(cols * 2);
+        let quick = if self.library_pending() {
+            cols * 2
+        } else {
+            order.len().min(cols * 2)
+        };
         let top = 24. + quick.div_ceil(cols) as f32 * 64. + 18.;
         let grid = Grid::new(width);
         let catalog = &p.catalog;
@@ -176,7 +186,11 @@ impl Spot {
                     0.
                 };
             }
-            if (r == 3 && !p.recent.is_empty()) || !catalog.shelves[r].ids.is_empty() {
+            if (r == 3
+                && (!p.recent.is_empty() || self.live.as_ref().is_some_and(|l| l.loading_recent)))
+                || catalog.shelves[r].busy
+                || !catalog.shelves[r].ids.is_empty()
+            {
                 grid.height
             } else {
                 105.
@@ -184,18 +198,28 @@ impl Spot {
         });
         let rank_top = top + heights.iter().sum::<f32>();
         let header = rank_top + if width < 675. { 94. } else { 60. };
-        let end = header
-            + if self.rows.is_empty() {
-                0.
-            } else {
-                51. + self.rows.len() as f32 * stride
-            };
+        let end = header + self.track_height(stride);
         self.motion[0].constrain(end + 91., h);
         let y = self.motion[0].y;
         let mut v = viewport(Pane::Main, h, cx)
             .child(at(-y, top + 125.).child(gradient(180., 0x304966ff, 0x121212ff)));
         let w = (width - 40.) / cols as f32;
         if y < top {
+            for i in order.len()..quick {
+                v = v.child(
+                    row()
+                        .absolute()
+                        .left(px(24. + (i % cols) as f32 * w))
+                        .top(px(24. - y + (i / cols) as f32 * 64.))
+                        .h(px(56.))
+                        .w(px(w - 8.))
+                        .rounded(px(6.))
+                        .bg(rgba(0xffffff0d))
+                        .gap(px(10.))
+                        .child(skeleton::block(6.).size(px(56.)))
+                        .child(skeleton::line(0.5, 13.)),
+                );
+            }
             for (i, &(page, _)) in order.iter().take(quick).enumerate() {
                 let (title, cover) = library_art(p, page, 56., self.live.is_some());
                 let title = title.to_owned();
@@ -226,7 +250,8 @@ impl Spot {
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal()
-                            .line_clamp(2),
+                            .line_clamp(2)
+                            .hover_underline(None),
                     )
                     .when(amount > 0., |s| {
                         s.child(card_play(slot, amount, page, None, p, cx))
@@ -304,14 +329,16 @@ impl Spot {
                         row().justify_between().child(title).child(tabs)
                     }),
             );
-            if !self.rows.is_empty() {
+            if !self.rows.is_empty() || rank.busy {
                 v = v.child(self.table(width, h, header - y, stride, window, cx));
             }
-            v = v.child(more(rank, Target::Top(catalog.period), end - y, cx));
+            if !rank.busy || !self.rows.is_empty() {
+                v = v.child(more(rank, Target::Top(catalog.period), end - y, cx));
+            }
         }
         panel(width).child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))
     }
-    fn shelf(&self, g: &Grid, y: f32, r: usize, data: &PageData, cx: &Cx) -> Div {
+    pub(super) fn shelf(&self, g: &Grid, y: f32, r: usize, data: &PageData, cx: &Cx) -> Div {
         let p = &self.player;
         let title = match r {
             6 => "Дискографія",
@@ -350,7 +377,7 @@ impl Spot {
         if recent {
             head = head.child(
                 clickable("all-recent", Cmd::Go(Page::Recent), cx)
-                    .child(bold("Показати все", 13., SUB).hover(|s| s.underline())),
+                    .child(bold("Показати все", 13., SUB).hover_underline(None)),
             )
         }
         if first > 0 {
@@ -405,8 +432,8 @@ impl Spot {
                 );
             }
             shelf = shelf.child(at(42., 34.).px(px(24.)).child(filters));
-            if total == 0 {
-                if !data.busy && data.error.is_none() {
+            if total == 0 && !data.busy {
+                if data.error.is_none() {
                     shelf = shelf.child(at(96., 32.).px(px(24.)).child(label(
                         "У цій категорії немає релізів",
                         14.,
@@ -415,6 +442,20 @@ impl Spot {
                 }
                 return shelf;
             }
+        }
+        if total == 0
+            && (data.busy || recent && self.live.as_ref().is_some_and(|l| l.loading_recent))
+        {
+            for pos in 0..g.columns {
+                shelf = shelf.child(
+                    skeleton::card(g.d, r == 5 || r == 7)
+                        .debug_selector(move || format!("loading-card-{r}-{pos}"))
+                        .absolute()
+                        .top(px(card_top + 12.))
+                        .left(px(24. + pos as f32 * g.stride)),
+                );
+            }
+            return shelf;
         }
         if total == 0 {
             let info = if let Some(error) = data.error {
@@ -425,85 +466,102 @@ impl Spot {
                     .child(
                         clickable(("retry-shelf", r), cmd, cx)
                             .flex_none()
-                            .child(bold(text, 14., INK).hover(|s| s.underline())),
+                            .child(bold(text, 14., INK).hover_underline(None)),
                     )
             } else {
-                let msg = if data.busy {
-                    "Завантаження…"
-                } else {
-                    match r {
-                        3 => "Історія прослуховувань порожня",
-                        4 => "У медіатеці ще немає подкастів",
-                        _ => "Spotify поки не повернув добірок",
-                    }
+                let msg = match r {
+                    3 => "Історія прослуховувань порожня",
+                    4 => "У медіатеці ще немає подкастів",
+                    _ => "Spotify поки не повернув добірок",
                 };
                 row().child(label(msg, 14., SUB))
             };
             return shelf.child(at(42., 42.).px(px(24.)).child(info));
         }
         for (pos, i) in indices.into_iter().skip(first).take(g.columns).enumerate() {
-            let (page, index, cover, title, subtitle, cmd, playable) = if recent {
-                let t = &p.tracks[p.recent[i]];
-                (
-                    Page::Recent,
-                    Some(i),
-                    track_art(t, g.d),
-                    t.title.clone(),
-                    t.artist.clone(),
-                    Cmd::Reveal(Page::Recent, i),
-                    true,
-                )
-            } else {
-                let m = &p.catalog.entries[i].item;
-                (
-                    Page::Media(i),
-                    None,
-                    picture(m, g.d, self.live.is_some()),
-                    m.name.clone(),
-                    if tabs {
-                        p.catalog.entries[i]
-                            .details
-                            .release
-                            .as_deref()
-                            .map(Release::caption)
-                            .unwrap_or_else(|| m.subtitle.clone())
-                    } else {
-                        m.subtitle.clone()
-                    },
-                    Cmd::Go(Page::Media(i)),
-                    m.kind.context() || m.kind == Kind::Dj,
-                )
-            };
-            let slot = Slot::Shelf(r, pos);
-            let amount = self.play_motion.amount(slot);
-            let card = action(("shelf-item", r * g.columns + pos), cmd, cx)
-                .when(recent, |el| track_menu(el, p.recent[i], cx))
-                .when(!recent, |el| page_menu(el, p, page, cx))
-                .debug_selector(|| format!("card-{r}-{pos}"))
-                .when(playable, |el| self.play_motion.watch(el, slot))
-                .absolute()
-                .top(px(card_top))
-                .left(px(12. + pos as f32 * g.stride))
-                .w(px(g.stride))
-                .flex_col()
-                .items_start()
-                .p(px(12.))
-                .gap(px(5.))
-                .child(
-                    div()
-                        .relative()
-                        .size(px(g.d))
-                        .mb(px(5.))
-                        .child(cover)
-                        .when(playable && amount > 0., |el| {
-                            el.child(card_play(slot, amount, page, index, p, cx))
-                        }),
-                )
-                .child(bold(title, 15., INK).w_full())
-                .child(label(subtitle, 14., SUB).w_full());
-            shelf = shelf.child(card)
+            shelf = shelf.child(
+                self.shelf_card(g, r, pos, i, cx)
+                    .absolute()
+                    .top(px(card_top))
+                    .left(px(12. + pos as f32 * g.stride)),
+            );
         }
         shelf
+    }
+    pub(super) fn shelf_card(
+        &self,
+        g: &Grid,
+        r: usize,
+        pos: usize,
+        i: usize,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        let p = &self.player;
+        let recent = r == 3;
+        let tabs = r == 6;
+        let slot = Slot::Shelf(r, pos);
+        let (page, index, cover, title, subtitle, cmd, playable) = if recent {
+            let t = &p.tracks[p.recent[i]];
+            (
+                Page::Recent,
+                Some(i),
+                track_art(t, g.d),
+                t.title.clone(),
+                t.artist.clone(),
+                Cmd::Reveal(Page::Recent, i),
+                true,
+            )
+        } else {
+            let m = &p.catalog.entries[i].item;
+            (
+                Page::Media(i),
+                None,
+                picture(m, g.d, self.live.is_some()),
+                m.name.clone(),
+                if tabs {
+                    p.catalog.entries[i]
+                        .details
+                        .release
+                        .as_deref()
+                        .map(Release::caption)
+                        .unwrap_or_else(|| m.subtitle.clone())
+                } else if m.kind == Kind::Audiobook {
+                    format!("Відкрити в Spotify • {}", m.subtitle)
+                } else {
+                    m.subtitle.clone()
+                },
+                Cmd::Go(Page::Media(i)),
+                m.kind.context() || m.kind == Kind::Dj || (r >= 8 && m.kind == Kind::Artist),
+            )
+        };
+
+        let amount = self.play_motion.amount(slot);
+        action(("shelf-item", r * 1000 + pos), cmd, cx)
+            .when(recent, |el| track_menu(el, p.recent[i], cx))
+            .when(!recent, |el| page_menu(el, p, page, cx))
+            .debug_selector(|| format!("card-{r}-{pos}"))
+            .when(playable, |el| self.play_motion.watch(el, slot))
+            .w(px(g.stride))
+            .flex_col()
+            .items_start()
+            .p(px(12.))
+            .gap(px(5.))
+            .child(
+                div()
+                    .relative()
+                    .size(px(g.d))
+                    .mb(px(5.))
+                    .child(cover)
+                    .when(playable && amount > 0., |el| {
+                        el.child(card_play(slot, amount, page, index, p, cx))
+                    }),
+            )
+            .child(bold(title, 15., INK).w_full().hover_underline(None))
+            .child(
+                label(subtitle.replace(['\r', '\n'], " "), 14., SUB)
+                    .w_full()
+                    .hover_underline(None),
+            )
     }
     pub(super) fn media(
         &mut self,
@@ -542,28 +600,21 @@ impl Spot {
         let d = hero - 48.;
         let stride = if p.prefs.settings.dense { 40. } else { 56. };
         let header = hero + 85. + if artist { 37. } else { 0. };
-        let end = header
-            + if self.rows.is_empty() {
-                0.
-            } else {
-                51. + self.rows.len() as f32 * stride
-            };
+        let end = header + self.track_height(stride);
         let empty = self.rows.is_empty() && !entry.data.busy && entry.data.error.is_none();
-        let artist_status = show_discography && (entry.data.busy || entry.data.error.is_some());
+        let artist_status = show_discography
+            && ((entry.data.busy && !self.rows.is_empty()) || entry.data.error.is_some());
         let gap = if empty || artist_status { 68. } else { 24. };
-        let more_space = if page.busy || page.next.is_some() || page.error.is_some() {
-            68.
-        } else {
-            0.
-        };
+        let more_space =
+            if (page.busy && !page.ids.is_empty()) || page.next.is_some() || page.error.is_some() {
+                68.
+            } else {
+                0.
+            };
         let albums = if !show_discography {
             0.
-        } else if discography.ids.is_empty() {
-            if page.busy || page.error.is_some() {
-                82.
-            } else {
-                140.
-            }
+        } else if discography.ids.is_empty() && !page.busy {
+            if page.error.is_some() { 82. } else { 140. }
         } else {
             grid.height + 46.
         };
@@ -604,6 +655,8 @@ impl Spot {
                     .when(banner, |el| {
                         el.child(
                             img(original_art(&detail.banner))
+                                .id("artist-banner")
+                                .with_loading(|| skeleton::block(0.).size_full().into_any_element())
                                 .absolute()
                                 .inset_0()
                                 .size_full()
@@ -627,7 +680,14 @@ impl Spot {
                             .items_end()
                             .gap(px(23.))
                             .when(!banner, |el| {
-                                el.child(picture(item, d, self.live.is_some()).shadow_lg())
+                                if entry.data.busy && item.image.is_empty() {
+                                    el.child(
+                                        skeleton::block(if artist { d / 2. } else { 6. })
+                                            .size(px(d)),
+                                    )
+                                } else {
+                                    el.child(picture(item, d, self.live.is_some()).shadow_lg())
+                                }
                             })
                             .child(
                                 col()
@@ -652,8 +712,17 @@ impl Spot {
                                             }),
                                     )
                                     .child(page_heading(&item.name, title_width, max_size, window))
+                                    .children(self.description_link(title_width, window, cx))
+                                    .when(
+                                        entry.data.busy
+                                            && release.is_none()
+                                            && (item.subtitle.is_empty()
+                                                || item.subtitle == item.kind.title()),
+                                        |s| s.child(skeleton::line(0.47, 13.)),
+                                    )
                                     .when(
                                         release.is_none()
+                                            && self.playlist_description(self.page).is_none()
                                             && !item.subtitle.is_empty()
                                             && item.subtitle != item.kind.title(),
                                         |e| e.child(label(item.subtitle.clone(), 14., INK)),
@@ -685,33 +754,38 @@ impl Spot {
             if artist {
                 let follow = match (detail.saving, detail.follow) {
                     (true, _) => "Збереження…",
-                    (_, None) if entry.data.busy => "Завантаження…",
                     (_, None) => "Оновити доступ",
                     (_, Some(true)) => "Підписано",
                     _ => "Підписатися",
                 };
+                let pending = detail.follow.is_none() && entry.data.busy && !detail.saving;
                 controls = controls
-                    .child(
-                        pill(
-                            "follow",
-                            follow,
-                            false,
-                            if detail.follow.is_none() && !entry.data.busy {
-                                Cmd::Go(Page::Settings)
-                            } else {
-                                Cmd::SaveItem(n)
-                            },
-                            cx,
+                    .when(pending, |s| {
+                        s.child(skeleton::block(16.).w(px(116.)).h(px(32.)))
+                    })
+                    .when(!pending, |s| {
+                        s.child(
+                            pill(
+                                "follow",
+                                follow,
+                                false,
+                                if detail.follow.is_none() && !entry.data.busy {
+                                    Cmd::Go(Page::Settings)
+                                } else {
+                                    Cmd::SaveItem(n)
+                                },
+                                cx,
+                            )
+                            .debug_selector(|| "follow".into())
+                            .border_1()
+                            .border_color(rgb(0x727272)),
                         )
-                        .debug_selector(|| "follow".into())
-                        .border_1()
-                        .border_color(rgb(0x727272)),
-                    )
+                    })
                     .when(has_about, |el| {
                         el.child(
                             clickable("artist-bio", Cmd::ShowBioCard, cx)
                                 .debug_selector(|| "artist-bio".into())
-                                .child(bold("Про виконавця", 14., INK).hover(|e| e.underline())),
+                                .child(bold("Про виконавця", 14., INK).hover_underline(None)),
                         )
                     });
                 v = v.child(at(hero + 85. - y, 37.).px(px(24.)).child(bold(
@@ -729,7 +803,7 @@ impl Spot {
             }
             v = v.child(at(hero - y, 84.).child(controls));
         }
-        if !self.rows.is_empty() && header - y < h && end > y {
+        if (!self.rows.is_empty() || entry.data.busy) && header - y < h && end > y {
             v = v.child(self.table(width, h, header - y, stride, window, cx));
         }
 

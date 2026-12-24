@@ -1,40 +1,6 @@
+use super::emoji::biography;
 use super::*;
-use unicode_properties::emoji::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
-
-fn bio_runs(text: &str, color: u32) -> Vec<TextRun> {
-    let mut runs: Vec<TextRun> = vec![];
-    for cluster in text.graphemes(true) {
-        let first = cluster.chars().next().unwrap();
-        let emoji = first.is_emoji_char()
-            && !cluster.contains('\u{fe0e}')
-            && (cluster.contains(['\u{fe0f}', '\u{20e3}'])
-                || (!first.is_ascii() && !matches!(first, '©' | '®' | '™')));
-        // GPUI 0.2 on Linux drops primary fonts without a Latin 'm'. Use
-        // Noto Sans as the base so Cosmic Text can select Noto Color Emoji
-        // via fallback, preserving the whole grapheme (flags, skin tones, ZWJ).
-        let family = if emoji { "Noto Sans" } else { "Inter" };
-        if let Some(last) = runs.last_mut()
-            && last.font.family.as_ref() == family
-        {
-            last.len += cluster.len()
-        } else {
-            runs.push(TextRun {
-                len: cluster.len(),
-                font: font(family),
-                color: rgb(color).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
-        }
-    }
-    runs
-}
-
-fn biography(text: &str, color: u32) -> StyledText {
-    StyledText::new(text.to_owned()).with_runs(bio_runs(text, color))
-}
 
 pub(super) fn bio_preview(text: &str, size: f32, line_height: f32, color: u32) -> Div {
     // GPUI clamps each paragraph separately. Flatten breaks in the preview
@@ -52,7 +18,7 @@ pub(super) fn bio_preview(text: &str, size: f32, line_height: f32, color: u32) -
         .max_h(px(3. * line_height))
         .overflow_hidden()
         .text_ellipsis()
-        .child(biography(&preview, color))
+        .child(biography(&preview, size, color))
 }
 
 pub(super) fn rank_badge(rank: u32) -> Div {
@@ -63,8 +29,10 @@ pub(super) fn rank_badge(rank: u32) -> Div {
         .py(px(4.))
         .flex_none()
 }
-fn photo(url: &str, w: f32, h: f32) -> Img {
+fn photo(url: &str, w: f32, h: f32) -> Stateful<Img> {
     img(original_art(url))
+        .id("artist-photo-image")
+        .with_loading(|| skeleton::block(9.).size_full().into_any_element())
         .w(px(w))
         .h(px(h))
         .flex_none()
@@ -193,7 +161,7 @@ impl Spot {
                         .text_size(px(16.))
                         .line_height(px(25.))
                         .debug_selector(|| "full-bio".into())
-                        .child(biography(&d.bio, 0xe5e5e5)),
+                        .child(biography(&d.bio, 16., 0xe5e5e5)),
                 )
             });
         panel(width).child(
@@ -209,7 +177,7 @@ impl Spot {
                         .flex_none()
                         .gap(px(10.))
                         .child(icon("left", 15., SUB))
-                        .child(bold("До виконавця", 14., SUB).hover(|s| s.text_color(rgb(INK)))),
+                        .child(bold("До виконавця", 14., SUB).hover_underline(Some(INK))),
                 )
                 .child(
                     div()
@@ -257,18 +225,5 @@ impl Spot {
             } else {
                 div().h(px(32.))
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{INK, bio_runs};
-    #[test]
-    fn emoji_runs_keep_clusters_and_do_not_style_numbers() {
-        let runs = bio_runs("Топ 10 🇺🇦👩🏽‍🎤🔥 2026", INK);
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs[1].len, "🇺🇦👩🏽‍🎤🔥".len());
-        assert_eq!(runs[0].font.family.as_ref(), "Inter");
-        assert_eq!(runs[2].font.family.as_ref(), "Inter");
     }
 }

@@ -1,11 +1,12 @@
 [package]
 name = "spotvoreny"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 
 [dependencies]
 gpui = "=0.2.2"
+swash = "0.2.6"
 image = { version = "0.25", default-features = false }
 anyhow = "1"
 rand = "0.8"

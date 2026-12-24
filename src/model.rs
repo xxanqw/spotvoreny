@@ -29,6 +29,8 @@ pub struct Playlist {
     pub image: String,
     #[serde(default)]
     pub owner: String,
+    #[serde(default)]
+    pub description: String,
     pub title: String,
     pub art: usize,
     pub tracks: Vec<Id>,

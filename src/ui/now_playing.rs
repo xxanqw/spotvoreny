@@ -162,7 +162,7 @@ impl Spot {
                 .line_height(px(30.))
                 .whitespace_normal()
                 .line_clamp(2)
-                .hover(|s| s.underline()),
+                .hover_underline(None),
         );
         let info = row()
             .flex_none()
@@ -276,6 +276,28 @@ impl Spot {
                 content = content.child(credits);
             }
         }
+        if !episode
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|l| l.loading && l.card.is_none())
+        {
+            content = content.child(
+                col()
+                    .debug_selector(|| "loading-artist".into())
+                    .mx(px(16.))
+                    .p(px(16.))
+                    .bg(rgb(0x1f1f1f))
+                    .rounded(px(8.))
+                    .gap(px(14.))
+                    .child(bold("Про виконавця", 16., INK))
+                    .child(skeleton::block(40.).size(px(80.)))
+                    .child(skeleton::line(0.6, 15.))
+                    .child(skeleton::line(0.82, 12.))
+                    .child(skeleton::line(0.95, 12.))
+                    .child(skeleton::line(0.7, 12.)),
+            );
+        }
         let buttons = row()
             .absolute()
             .top(px(16.))
@@ -350,14 +372,26 @@ fn panel_cover(t: &Track, size: f32, window: &mut Window, cx: &mut Cx) -> Div {
         return track_art(t, size);
     }
     // Reuse the player's small cover while the full image is in flight.
-    let mut image = (!t.image.is_empty())
-        .then(|| window.use_asset::<assets::SquareArt>(&art_resource(&t.image), cx))
-        .flatten()
-        .and_then(Result::ok);
-    if image.is_none() && !t.thumbnail.is_empty() && t.thumbnail != t.image {
-        image = window
-            .use_asset::<assets::SquareArt>(&art_resource(&t.thumbnail), cx)
-            .and_then(Result::ok);
+    let mut loading = false;
+    let mut image = None;
+    for url in [&t.image, &t.thumbnail] {
+        if url.is_empty() {
+            continue;
+        }
+        match window.use_asset::<assets::SquareArt>(&art_resource(url), cx) {
+            Some(Ok(photo)) => {
+                image = Some(photo);
+                break;
+            }
+            None => loading = true,
+            Some(Err(_)) => (),
+        }
+        if t.image == t.thumbnail {
+            break;
+        }
+    }
+    if image.is_none() && loading {
+        return skeleton::block(8.).size(px(size));
     }
     row()
         .size(px(size))
@@ -396,7 +430,13 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
             window.use_asset::<assets::CroppedArt<3, 2>>(&source, cx)
         });
         header = header
-            .child(img(photo).size_full().rounded_t(px(8.)))
+            .child(
+                img(photo)
+                    .id("now-banner")
+                    .with_loading(|| skeleton::block(8.).size_full().into_any_element())
+                    .size_full()
+                    .rounded_t(px(8.)),
+            )
             .child(at(0., 86.).child(gradient(180., 0x0000008c, 0x00000000).rounded_t(px(8.))));
     } else if !card.photo.is_empty() {
         header = header.child(
@@ -410,7 +450,8 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
     let title = bold("Про виконавця", 16., INK)
         .absolute()
         .top(px(16.))
-        .left(px(16.));
+        .left(px(16.))
+        .hover_underline(None);
     col()
         .mx(px(16.))
         .flex_none()
@@ -426,7 +467,7 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
                     clickable("artist", Cmd::OpenArtist, cx)
                         .max_w_full()
                         .debug_selector(|| "side-artist".into())
-                        .child(bold(name.to_owned(), 16., INK).hover(|s| s.underline())),
+                        .child(bold(name.to_owned(), 16., INK).hover_underline(None)),
                 )
                 .when(!card.stats.is_empty(), |el| {
                     el.child(label(card.stats.clone(), 14., SUB))

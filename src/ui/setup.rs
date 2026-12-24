@@ -14,7 +14,7 @@ fn link(id: &'static str, title: &'static str, cmd: Cmd, cx: &Cx) -> Stateful<Di
         .debug_selector(move || id.into())
         .gap(px(6.))
         .flex_none()
-        .child(bold(title, 14., GREEN).hover(|s| s.underline()))
+        .child(bold(title, 14., GREEN).hover_underline(None))
         .child(icon("external", 14., GREEN))
 }
 
@@ -73,7 +73,7 @@ fn field(
                             .debug_selector(|| "copy-redirect".into())
                             .h_full()
                             .flex_none()
-                            .child(bold("Копіювати", 13., GREEN).hover(|s| s.underline())),
+                            .child(bold("Копіювати", 13., GREEN).hover_underline(None)),
                     )
                 }),
         )
@@ -161,8 +161,44 @@ impl Spot {
             .flex_none()
             .gap(px(if compact { 10. } else { 18. }));
         let heading = |text| bold(text, if compact { 28. } else { 35. }, INK).flex_none();
-        if restoring || (account && live.busy) {
-            let (title, message) = if restoring {
+        if restoring
+            && !live.busy
+            && let Some(issue) = live.issue
+        {
+            form = form
+                .child(heading("Сеанс Spotify"))
+                .child(note(issue.message()))
+                .when_some(self.web.error, |el, msg| {
+                    el.child(note(msg).text_color(rgb(0xff9b93)))
+                })
+                .child(primary(
+                    "retry-session",
+                    if live.retrying {
+                        "Підключаємося…"
+                    } else {
+                        "Спробувати зараз"
+                    },
+                    Cmd::RetrySession,
+                    compact,
+                    cx,
+                ))
+                .child(
+                    row()
+                        .gap(px(12.))
+                        .child(
+                            pill("restore-login", "Увійти знову", false, Cmd::Reauthorize, cx)
+                                .debug_selector(|| "restore-login".into()),
+                        )
+                        .child(pill(
+                            "other-app",
+                            "Змінити дані",
+                            false,
+                            Cmd::CancelLogin,
+                            cx,
+                        )),
+                );
+        } else if restoring || (account && live.busy) {
+            let (title, message) = if restoring && live.issue.is_none() {
                 (
                     "Відновлюємо сеанс",
                     "Перевіряємо збережений вхід у Spotify.",
@@ -176,6 +212,9 @@ impl Spot {
             form = form
                 .child(heading(title))
                 .child(note(message))
+                .when(restoring && live.issue.is_none(), |s| {
+                    s.child(skeleton::line(0.82, 6.))
+                })
                 .child(row().child(pill(
                     "cancel-login",
                     "Скасувати",
@@ -238,30 +277,31 @@ impl Spot {
                     .child(icon("check", 15., GREEN))
                     .child(bold("Підключено", 13., GREEN))
             };
-            form =
-                form.child(heading("Звук і тексти"))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(px(10.))
-                            .child(avatar(&live.profile, &live.avatar, 32.))
-                            .child(bold(live.profile.clone(), 15., INK).flex_1().min_w_0())
-                            .when(!live.busy && !self.web.key_pending, |el| {
-                                el.child(clickable("switch-user", Cmd::Logout, cx).child(
-                                    label("Змінити акаунт", 13., SUB).hover(|s| s.underline()),
-                                ))
-                            }),
-                    )
-                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(bold("Soloist", 19., INK))
-                            .when(status.logged_in, |el| el.child(ready()))
-                            .when(!status.connected && !external, |el| {
-                                el.child(link("get-key", "Отримати ключ", Cmd::Dashboard, cx))
-                            }),
-                    );
+            form = form
+                .child(heading("Звук і тексти"))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(10.))
+                        .child(avatar(&live.profile, &live.avatar, 32.))
+                        .child(bold(live.profile.clone(), 15., INK).flex_1().min_w_0())
+                        .when(!live.busy && !self.web.key_pending, |el| {
+                            el.child(
+                                clickable("switch-user", Cmd::Logout, cx)
+                                    .child(label("Змінити акаунт", 13., SUB).hover_underline(None)),
+                            )
+                        }),
+                )
+                .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(bold("Soloist", 19., INK))
+                        .when(status.logged_in, |el| el.child(ready()))
+                        .when(!status.connected && !external, |el| {
+                            el.child(link("get-key", "Отримати ключ", Cmd::Dashboard, cx))
+                        }),
+                );
             form = if self.web.key_pending {
                 form.child(note("Налаштовуємо Soloist…"))
             } else if status.logged_in {

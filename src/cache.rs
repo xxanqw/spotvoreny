@@ -18,6 +18,8 @@ use std::{
 };
 
 const MINUTE: u64 = 60;
+const SAVED_LIBRARY: &str = "library-v4";
+const FOLLOWED_ARTISTS: &str = "followed-artists";
 const LIBRARY_TTL: u64 = 10 * MINUTE;
 const FULL_SYNC: u64 = 7 * 86400;
 
@@ -127,7 +129,9 @@ impl Store {
             return None;
         }
         Some(match target {
-            Target::Library => ("library-v3".into(), LIBRARY_TTL),
+            Target::Library => (SAVED_LIBRARY.into(), LIBRARY_TTL),
+            Target::SavedAlbums => ("saved-albums".into(), LIBRARY_TTL),
+            Target::FollowedArtists => (FOLLOWED_ARTISTS.into(), LIBRARY_TTL),
             Target::Profile => ("public-profile".into(), LIBRARY_TTL),
             Target::Top(n) => (format!("top-{n}"), 6 * 3600),
             Target::Shelf(n) => (
@@ -161,8 +165,13 @@ impl Store {
         }
         None
     }
-    pub fn saved_playlist(&self, item: &Item, on: bool) {
-        let key = "library-v3";
+    pub fn saved_item(&self, item: &Item, on: bool) {
+        self.update_saved(SAVED_LIBRARY, item, on);
+        if item.kind == Kind::Artist {
+            self.update_saved(FOLLOWED_ARTISTS, item, on)
+        }
+    }
+    fn update_saved(&self, key: &str, item: &Item, on: bool) {
         if let Some((at, mut batch)) = self.read::<(u64, Batch)>(key) {
             batch.items.retain(|x| x.uri != item.uri);
             if on {
@@ -432,7 +441,7 @@ impl Cache {
     }
     pub fn change_list(&mut self, id: Option<&str>) {
         self.store.remove(&Collection::Library.key());
-        self.store.remove("library-v3");
+        self.store.remove(SAVED_LIBRARY);
         self.store.remove("public-profile");
         if let Some(id) = id.filter(|s| valid(s)) {
             self.store.remove(&Collection::List(id.into()).key());
