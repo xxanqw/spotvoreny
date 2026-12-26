@@ -1,6 +1,6 @@
 # Spotvoreny
 
-An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Available in Ukrainian and English.
+An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Choose from 74 languages and regional variants during setup or in Settings. New translations are machine-assisted and may need corrections.
 
 Browse your library, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles playback. An optional librespot connection adds Spotify metadata, lyrics, radio, and DJ.
 
@@ -31,9 +31,13 @@ cargo build --release --locked
 
 Try the interface offline with `cargo run --locked -- --demo`. Run tests with `cargo test --locked`.
 
+For additional scripts, install suitable system fonts such as `noto-fonts` and `noto-fonts-cjk`.
+
 ## License and credits
 
 Spotvoreny is licensed under the [GNU GPL version 3 only](LICENSE) (GPL-3.0-only). The adapted GPUI text input retains its [Apache-2.0 notice](LICENSE-input). Inter is distributed under the [SIL Open Font License](assets/OFL.txt).
+
+Date and number formats use [Unicode CLDR data](locales/LICENSE-UNICODE).
 
 The project uses [Spotifast](https://github.com/crmne/spotifast) and [DJX](https://github.com/Shinsha1337/djx-spicetify) as protocol references.
 

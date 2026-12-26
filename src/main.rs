@@ -38,6 +38,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Popup {
+    Languages,
     Dj(Page),
     PlaylistPreview(usize),
     Photo(usize),
@@ -292,8 +293,10 @@ struct Spot {
     reveal_selection: bool,
     queue_selection: Option<(usize, Id)>,
     slider: Option<SliderDrag>,
+    wheel_volume_fraction: f32,
     lyric_motion: ui::LyricMotion,
     color_input: Entity<TextInput>,
+    languages: ui::LanguagePicker,
     settings_tab: ui::SettingsTab,
     settings_scroll: [ScrollHandle; 4],
     drag_scroll: Option<(Pane, Pixels, f32)>,
@@ -388,7 +391,9 @@ impl Spot {
             reveal_selection: false,
             queue_selection: None,
             slider: None,
+            wheel_volume_fraction: 0.,
             lyric_motion: Default::default(),
+            languages: ui::LanguagePicker::new(cx),
             settings_tab: Default::default(),
             settings_scroll: Default::default(),
             color_input: cx.new(|cx| TextInput::new(|| "#RRGGBB", cx)),
@@ -796,6 +801,16 @@ impl Spot {
                 cx.stop_propagation();
                 return;
             }
+        }
+        if self.popup == Some(Popup::Languages) {
+            if let Some(cmd) = self.languages.key(key) {
+                self.dispatch(cmd, w, cx);
+            }
+            if matches!(key, "up" | "down" | "enter" | "escape") {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
         }
         if self.web.stage != Setup::Player {
             let busy = self.live.as_ref().is_some_and(|l| l.busy);
@@ -1653,6 +1668,10 @@ impl Spot {
                 self.motion[Pane::Menu as usize].reset();
                 self.popup = Some(menu);
                 let title = match menu {
+                    Popup::Languages => {
+                        self.languages.open(w, cx);
+                        return;
+                    }
                     Popup::Dj(_) => {
                         if let Some(l) = &mut self.live {
                             l.load_dj_ideas(&self.player.track().uri);

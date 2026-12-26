@@ -2671,6 +2671,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn wheel_only_changes_volume_over_the_volume_controls(cx: &mut TestAppContext) {
+        use crate::connect::{Action, Job, Output};
+        let (mut live, commands, jobs) = mock();
+        live.status.logged_in = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::demo());
+            s.player.volume = 0.5;
+            s.player.prefs.settings.disable_now_playing = true;
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(760.), px(490.)));
+        let wheel = |cx: &mut VisualTestContext, id: &'static str, delta| {
+            let position = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_event(ScrollWheelEvent {
+                position,
+                delta,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        let lines = |n| ScrollDelta::Lines(point(0., n));
+        for id in ["seek", "device", "queue", "playlists"] {
+            wheel(cx, id, lines(-3.));
+        }
+        wheel(cx, "volume", ScrollDelta::Lines(point(3., 0.)));
+        assert!(commands.is_empty());
+        assert_eq!(spot.read_with(cx, |s, _| s.player.volume), 0.5);
+        for (id, delta, expected) in [
+            ("volume", 3., 55),
+            ("mute", -3., 50),
+            ("volume", -60., 0),
+            ("volume", 90., 100),
+        ] {
+            wheel(cx, id, lines(delta));
+            assert_eq!(
+                commands.try_recv().unwrap(),
+                soloist::with("set_volume", "volume", expected)
+            );
+        }
+        wheel(cx, "volume", lines(3.));
+        assert!(commands.is_empty());
+        spot.update(cx, |s, _| {
+            s.live.as_mut().unwrap().devices.remote = Some(Output::parse(&json!({"id":"phone"})));
+        });
+        for _ in 0..3 {
+            wheel(cx, "volume", ScrollDelta::Pixels(point(px(0.), px(-8.))));
+        }
+        assert!(
+            matches!(jobs.try_recv(), Ok(Request::Connect(Job::Control(id, Action::Volume(99)))) if id == "phone")
+        );
+        assert!(commands.is_empty() && jobs.is_empty());
+    }
+
+    #[gpui::test]
     fn connect_uses_device_ids_and_keeps_commands_on_the_selected_output(cx: &mut TestAppContext) {
         use crate::connect::{Action, Event, Job, Output};
         let (mut l, commands, jobs) = mock();
@@ -3901,6 +3956,8 @@ mod tests {
             cx.simulate_click(pos, Modifiers::default());
             cx.run_until_parked()
         };
+        click(cx, "language-picker");
+        cx.simulate_keystrokes("e n");
         click(cx, "language-en");
         assert_eq!(
             spot.read_with(cx, |s, _| s.page_title(Page::Home).to_owned()),
@@ -3917,6 +3974,8 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        click(cx, "language-picker");
+        cx.simulate_keystrokes("u k");
         click(cx, "language-uk");
         assert!(matches!(
             jobs.try_recv(),

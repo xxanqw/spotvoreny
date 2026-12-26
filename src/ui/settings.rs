@@ -79,6 +79,9 @@ fn toggle(
     clickable(id, cmd, cx)
         .debug_selector(move || id.into())
         .group("switch-row")
+        .when(tr::current().info().rtl, |s| {
+            s.flex_row_reverse().text_right()
+        })
         .w_full()
         .flex_none()
         .gap(px(14.))
@@ -151,36 +154,11 @@ fn connection(
 }
 
 impl Spot {
-    pub(super) fn language_picker(&self, cx: &Cx) -> Div {
-        use tr::Language::*;
-        let mut picker = row().flex_none().gap(px(6.));
-        for (id, language, name) in [
-            ("language-uk", Uk, "Українська"),
-            ("language-en", En, "English"),
-        ] {
-            picker = picker.child(
-                pill(
-                    id,
-                    name,
-                    self.player.prefs.settings.language == language,
-                    Cmd::SetLanguage(language),
-                    cx,
-                )
-                .debug_selector(move || id.into()),
-            );
-        }
-        picker
-    }
-
     pub(super) fn settings(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         let inset = ((width - 800.) * 0.5).max(if width < 600. { 16. } else { 28. });
         let inner = width - 2. * inset;
         let short = h < 480.;
-        let mut tabs = row()
-            .w_full()
-            .flex_none()
-            .gap(px(if inner < 430. { 4. } else { 8. }));
-        for (tab, id, glyph, title) in [
+        let items = [
             (
                 SettingsTab::General,
                 "settings-general",
@@ -205,7 +183,20 @@ impl Spot {
                 "keyboard",
                 tr::keyboard(),
             ),
-        ] {
+        ];
+        let wide = items
+            .iter()
+            .map(|(.., title)| text_width(title, 13., window) * 1.12)
+            .sum::<f32>();
+        let icons = wide + 234. < inner;
+        let small = wide + 138. > inner;
+        let mut tabs = row()
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .gap(px(if small { 4. } else { 8. }))
+            .when(tr::current().info().rtl, |s| s.flex_row_reverse());
+        for (tab, id, glyph, title) in items {
             let selected = self.settings_tab == tab;
             let color = if selected { SIDE } else { INK };
             tabs = tabs.child(
@@ -213,13 +204,13 @@ impl Spot {
                     .debug_selector(move || id.into())
                     .flex_none()
                     .gap(px(8.))
-                    .px(px(if inner < 430. { 8. } else { 14. }))
+                    .px(px(if small { 8. } else { 14. }))
                     .h(px(if short { 32. } else { 36. }))
                     .rounded_full()
                     .bg(rgb(if selected { INK } else { LINE }))
                     .hover(move |s| s.bg(rgb(if selected { 0xeeeeee } else { 0x393939 })))
-                    .when(inner >= 560., |s| s.child(icon(glyph, 16., color)))
-                    .child(bold(title, if inner < 430. { 12. } else { 13. }, color)),
+                    .when(icons, |s| s.child(icon(glyph, 16., color)))
+                    .child(bold(title, if small { 12. } else { 13. }, color)),
             );
         }
         let shell = panel(width)
@@ -488,6 +479,7 @@ impl Spot {
                         .flex_wrap()
                         .gap(px(8.))
                         .justify_between()
+                        .when(tr::current().info().rtl, |s| s.flex_row_reverse())
                         .child(setting_name(tr::language()))
                         .child(self.language_picker(cx)),
                 )

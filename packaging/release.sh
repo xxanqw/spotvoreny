@@ -42,7 +42,7 @@ bundle() {
         mkdir -p "$icons"
         rsvg-convert -w "$size" -h "$size" assets/Spotvoreny.svg -o "$icons/spotvoreny.png"
     done
-    install -Dm644 -t "$tree/share/licenses/spotvoreny-bin" LICENSE LICENSE-input assets/OFL.txt
+    install -Dm644 -t "$tree/share/licenses/spotvoreny-bin" LICENSE LICENSE-input assets/OFL.txt locales/LICENSE-UNICODE
     tar -C "$dist" -czf "$dist/$archive" "$name"
     recipe
     cp "$dist/$archive" "$tmp/"

@@ -1,0 +1,13 @@
+{
+  "home_requires_session": "Connect librespot for personalised Spotify recommendations.",
+  "visualizer": "Visualiser",
+  "access_enabled": "Personalised mixes and lyrics are enabled.",
+  "session_hint": "Sign in to the same account for personalised mixes and lyrics.",
+  "invalid_hex": "Enter a colour in #RRGGBB format",
+  "gradient_full": "A gradient can have up to 8 colours",
+  "visualizer_hint": "The player visualiser responds to local Soloist audio via PipeWire.",
+  "custom_colors": "Custom colours",
+  "colors": "Colours",
+  "one_color": "Single colour",
+  "hex_hint": "Enter a HEX code. “Single colour” replaces the whole palette with it."
+}

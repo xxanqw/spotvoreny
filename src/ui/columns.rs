@@ -23,8 +23,7 @@ impl Layout {
                 Album => 80.,
                 Added | Released => 100.,
                 Bpm => 46.,
-                Key if tr::current() == tr::Language::Uk => 99.,
-                Key => 52.,
+                Key => (tr::musical_key().chars().count() as f32 * 7. + 22.).clamp(52., 120.),
                 Waveform => 90.,
                 Duration => continue,
             };

@@ -9,6 +9,8 @@ pub(crate) use footer_text::FooterText;
 mod home;
 mod intro;
 pub(crate) use home::HomeFilter;
+mod languages;
+pub(crate) use languages::LanguagePicker;
 mod lyric;
 mod now_playing;
 pub(crate) use lyric::LyricMotion;
@@ -2583,6 +2585,28 @@ impl Spot {
                 .child(head),
         )
     }
+    fn scroll_volume(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Cx) {
+        let delta = e.delta.pixel_delta(px(36.));
+        if delta.y.abs() <= delta.x.abs() || self.slider.is_some() || self.popup.is_some() {
+            return;
+        }
+        cx.stop_propagation();
+        // GPUI on Linux reports three lines per wheel notch. Match Ctrl+Up/Down
+        // and accumulate fine scrolls until the device can use a whole percent.
+        let change = f32::from(delta.y) * 5. / (3. * 36.);
+        if self.wheel_volume_fraction * change < 0. {
+            self.wheel_volume_fraction = 0.;
+        }
+        let total = self.wheel_volume_fraction + change;
+        self.wheel_volume_fraction = total.fract();
+        let current = (self.player.volume * 100.).round();
+        let next = (current + total.trunc()).clamp(0., 100.);
+        if next != current {
+            self.volume(next / 100.);
+            cx.notify();
+        }
+    }
+
     fn footer(&self, width: f32, cx: &Cx) -> Div {
         let p = &self.player;
         let t = p.track();
@@ -2808,14 +2832,18 @@ impl Spot {
                 row()
                     .gap(px(3.))
                     .w(px(if wide { 114. } else { 78. }))
-                    .child(button(
-                        "mute",
-                        if p.volume > 0. { "vol" } else { "mute" },
-                        19.,
-                        SUB,
-                        Cmd::Mute,
-                        cx,
-                    ))
+                    .on_scroll_wheel(cx.listener(Self::scroll_volume))
+                    .child(
+                        button(
+                            "mute",
+                            if p.volume > 0. { "vol" } else { "mute" },
+                            19.,
+                            SUB,
+                            Cmd::Mute,
+                            cx,
+                        )
+                        .debug_selector(|| "mute".into()),
+                    )
                     .child(slider(
                         Slider::Volume,
                         volume,
@@ -3155,6 +3183,7 @@ impl Spot {
         };
         let mut custom_note = None;
         let title = match menu {
+            Popup::Languages => return self.language_menu(height, cx),
             Popup::ClearSearches => {
                 note = Some(tr::clear_searches_note());
                 tr::clear_searches_title()
@@ -3755,6 +3784,9 @@ impl Render for Spot {
         if self.web.stage != Setup::Player {
             return root
                 .child(self.setup_window(width, height, window, cx))
+                .when(self.popup == Some(Popup::Languages), |s| {
+                    s.child(self.language_menu(height, cx))
+                })
                 .children(splash);
         }
         let filters_moving = self.filter_motion.step(now) | self.controls_motion.step(now);

@@ -1,0 +1,388 @@
+{
+  "af": {
+    "locale": "af-ZA",
+    "name": "Afrikaans",
+    "english": "Afrikaans"
+  },
+  "am": {
+    "locale": "am-ET",
+    "name": "አማርኛ",
+    "english": "Amharic"
+  },
+  "ar": {
+    "locale": "ar",
+    "name": "العربية الفصحى",
+    "english": "Arabic (Standard)",
+    "rtl": true
+  },
+  "ar-EG": {
+    "locale": "ar-EG",
+    "name": "العربية (مصر)",
+    "english": "Arabic (Egypt)",
+    "rtl": true
+  },
+  "ar-MA": {
+    "locale": "ar-MA",
+    "name": "العربية (المغرب)",
+    "english": "Arabic (Morocco)",
+    "rtl": true
+  },
+  "ar-SA": {
+    "locale": "ar-SA",
+    "name": "العربية (السعودية)",
+    "english": "Arabic (Saudi Arabia)",
+    "rtl": true,
+    "base": "ar"
+  },
+  "az": {
+    "locale": "az-AZ",
+    "name": "Azərbaycan",
+    "english": "Azerbaijani"
+  },
+  "bg": {
+    "locale": "bg-BG",
+    "name": "Български",
+    "english": "Bulgarian"
+  },
+  "bho": {
+    "locale": "bho-IN",
+    "name": "भोजपुरी",
+    "english": "Bhojpuri"
+  },
+  "bn": {
+    "locale": "bn-IN",
+    "name": "বাংলা",
+    "english": "Bangla"
+  },
+  "bs": {
+    "locale": "bs-BA",
+    "name": "Bosanski",
+    "english": "Bosnian"
+  },
+  "ca": {
+    "locale": "ca-ES",
+    "name": "Català",
+    "english": "Catalan"
+  },
+  "cs": {
+    "locale": "cs-CZ",
+    "name": "Čeština",
+    "english": "Czech"
+  },
+  "da": {
+    "locale": "da-DK",
+    "name": "Dansk",
+    "english": "Danish"
+  },
+  "de": {
+    "locale": "de-DE",
+    "name": "Deutsch",
+    "english": "German"
+  },
+  "el": {
+    "locale": "el-GR",
+    "name": "Ελληνικά",
+    "english": "Greek"
+  },
+  "en": {
+    "locale": "en-US",
+    "name": "English",
+    "english": "English"
+  },
+  "en-GB": {
+    "locale": "en-GB",
+    "name": "English (United Kingdom)",
+    "english": "English (United Kingdom)",
+    "base": "en"
+  },
+  "es": {
+    "locale": "es-ES",
+    "name": "Español (España)",
+    "english": "Spanish (Spain)"
+  },
+  "es-419": {
+    "locale": "es-419",
+    "name": "Español (Latinoamérica)",
+    "english": "Spanish (Latin America)",
+    "base": "es"
+  },
+  "es-AR": {
+    "locale": "es-AR",
+    "name": "Español (Argentina)",
+    "english": "Spanish (Argentina)",
+    "base": "es"
+  },
+  "es-MX": {
+    "locale": "es-MX",
+    "name": "Español (México)",
+    "english": "Spanish (Mexico)",
+    "base": "es"
+  },
+  "et": {
+    "locale": "et-EE",
+    "name": "Eesti",
+    "english": "Estonian"
+  },
+  "eu": {
+    "locale": "eu-ES",
+    "name": "Euskara",
+    "english": "Basque"
+  },
+  "fa": {
+    "locale": "fa-IR",
+    "name": "فارسی",
+    "english": "Persian",
+    "rtl": true
+  },
+  "fi": {
+    "locale": "fi-FI",
+    "name": "Suomi",
+    "english": "Finnish"
+  },
+  "fil": {
+    "locale": "fil-PH",
+    "name": "Filipino",
+    "english": "Filipino"
+  },
+  "fr": {
+    "locale": "fr-FR",
+    "name": "Français (France)",
+    "english": "French (France)"
+  },
+  "fr-CA": {
+    "locale": "fr-CA",
+    "name": "Français (Canada)",
+    "english": "French (Canada)",
+    "base": "fr"
+  },
+  "gl": {
+    "locale": "gl-ES",
+    "name": "Galego",
+    "english": "Galician"
+  },
+  "gu": {
+    "locale": "gu-IN",
+    "name": "ગુજરાતી",
+    "english": "Gujarati"
+  },
+  "he": {
+    "locale": "he-IL",
+    "name": "עברית",
+    "english": "Hebrew",
+    "rtl": true
+  },
+  "hi": {
+    "locale": "hi-IN",
+    "name": "हिन्दी",
+    "english": "Hindi"
+  },
+  "hr": {
+    "locale": "hr-HR",
+    "name": "Hrvatski",
+    "english": "Croatian"
+  },
+  "hu": {
+    "locale": "hu-HU",
+    "name": "Magyar",
+    "english": "Hungarian"
+  },
+  "id": {
+    "locale": "id-ID",
+    "name": "Indonesia",
+    "english": "Indonesian"
+  },
+  "is": {
+    "locale": "is-IS",
+    "name": "Íslenska",
+    "english": "Icelandic"
+  },
+  "it": {
+    "locale": "it-IT",
+    "name": "Italiano",
+    "english": "Italian"
+  },
+  "ja": {
+    "locale": "ja-JP",
+    "name": "日本語",
+    "english": "Japanese"
+  },
+  "kn": {
+    "locale": "kn-IN",
+    "name": "ಕನ್ನಡ",
+    "english": "Kannada"
+  },
+  "ko": {
+    "locale": "ko-KR",
+    "name": "한국어",
+    "english": "Korean"
+  },
+  "lt": {
+    "locale": "lt-LT",
+    "name": "Lietuvių",
+    "english": "Lithuanian"
+  },
+  "lv": {
+    "locale": "lv-LV",
+    "name": "Latviešu",
+    "english": "Latvian"
+  },
+  "mk": {
+    "locale": "mk-MK",
+    "name": "Македонски",
+    "english": "Macedonian"
+  },
+  "ml": {
+    "locale": "ml-IN",
+    "name": "മലയാളം",
+    "english": "Malayalam"
+  },
+  "mr": {
+    "locale": "mr-IN",
+    "name": "मराठी",
+    "english": "Marathi"
+  },
+  "ms": {
+    "locale": "ms-MY",
+    "name": "Melayu",
+    "english": "Malay"
+  },
+  "nb": {
+    "locale": "nb-NO",
+    "name": "Norsk bokmål",
+    "english": "Norwegian Bokmål"
+  },
+  "ne": {
+    "locale": "ne-NP",
+    "name": "नेपाली",
+    "english": "Nepali"
+  },
+  "nl": {
+    "locale": "nl-NL",
+    "name": "Nederlands",
+    "english": "Dutch"
+  },
+  "or": {
+    "locale": "or-IN",
+    "name": "ଓଡ଼ିଆ",
+    "english": "Odia"
+  },
+  "pa-IN": {
+    "locale": "pa-IN",
+    "name": "ਪੰਜਾਬੀ (ਭਾਰਤ)",
+    "english": "Punjabi (India)"
+  },
+  "pa-PK": {
+    "locale": "pa-PK",
+    "name": "پنجابی (پاکستان)",
+    "english": "Punjabi (Pakistan)",
+    "rtl": true
+  },
+  "pl": {
+    "locale": "pl-PL",
+    "name": "Polski",
+    "english": "Polish"
+  },
+  "pt-BR": {
+    "locale": "pt-BR",
+    "name": "Português (Brasil)",
+    "english": "Portuguese (Brazil)"
+  },
+  "pt-PT": {
+    "locale": "pt-PT",
+    "name": "Português (Portugal)",
+    "english": "Portuguese (Portugal)",
+    "base": "pt-BR"
+  },
+  "ro": {
+    "locale": "ro-RO",
+    "name": "Română",
+    "english": "Romanian"
+  },
+  "ru": {
+    "locale": "ru-RU",
+    "name": "Русский",
+    "english": "Russian"
+  },
+  "sk": {
+    "locale": "sk-SK",
+    "name": "Slovenčina",
+    "english": "Slovak"
+  },
+  "sl": {
+    "locale": "sl-SI",
+    "name": "Slovenščina",
+    "english": "Slovenian"
+  },
+  "sr": {
+    "locale": "sr-RS",
+    "name": "Српски",
+    "english": "Serbian"
+  },
+  "sv": {
+    "locale": "sv-SE",
+    "name": "Svenska",
+    "english": "Swedish"
+  },
+  "sw": {
+    "locale": "sw-KE",
+    "name": "Kiswahili",
+    "english": "Swahili"
+  },
+  "ta": {
+    "locale": "ta-IN",
+    "name": "தமிழ்",
+    "english": "Tamil"
+  },
+  "te": {
+    "locale": "te-IN",
+    "name": "తెలుగు",
+    "english": "Telugu"
+  },
+  "th": {
+    "locale": "th-TH",
+    "name": "ไทย",
+    "english": "Thai"
+  },
+  "tr": {
+    "locale": "tr-TR",
+    "name": "Türkçe",
+    "english": "Turkish"
+  },
+  "uk": {
+    "locale": "uk-UA",
+    "name": "Українська",
+    "english": "Ukrainian"
+  },
+  "ur": {
+    "locale": "ur-PK",
+    "name": "اردو",
+    "english": "Urdu",
+    "rtl": true
+  },
+  "vi": {
+    "locale": "vi-VN",
+    "name": "Tiếng Việt",
+    "english": "Vietnamese"
+  },
+  "zh-CN": {
+    "locale": "zh-CN",
+    "name": "简体中文",
+    "english": "Chinese (Simplified)"
+  },
+  "zh-HK": {
+    "locale": "zh-HK",
+    "name": "繁體中文（香港）",
+    "english": "Chinese (Traditional, Hong Kong)",
+    "base": "zh-TW"
+  },
+  "zh-TW": {
+    "locale": "zh-TW",
+    "name": "繁體中文（台灣）",
+    "english": "Chinese (Traditional, Taiwan)"
+  },
+  "zu": {
+    "locale": "zu-ZA",
+    "name": "IsiZulu",
+    "english": "Zulu"
+  }
+}

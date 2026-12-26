@@ -1,4 +1,8 @@
+#[path = "locales/compile.rs"]
+mod localization;
+
 fn main() {
+    localization::compile();
     println!("cargo:rerun-if-changed=proto/mix.proto");
     println!("cargo:rerun-if-changed=proto/dj.proto");
     println!("cargo:rerun-if-changed=proto/artist_facts.proto");
