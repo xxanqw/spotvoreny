@@ -29,10 +29,12 @@ enum Query {
     Lyrics(String, Option<String>),
     Dj(String, crate::dj::Action),
     DjIdeas(String),
+    Audio(String, String, Vec<crate::playback::Setting>),
     Catalog(u64, LookupKind),
 }
 #[derive(Serialize, Deserialize)]
 enum LookupKind {
+    Smart(String),
     Tune(String, String),
     Page(tr::Language, String, usize, String),
     Mix(crate::mix::Request),
@@ -92,6 +94,14 @@ impl Worker {
     pub async fn dj(&mut self, device: String, action: crate::dj::Action) -> Result<bool> {
         self.exchange(&Query::Dj(device, action)).await
     }
+    pub async fn audio(
+        &mut self,
+        id: String,
+        name: String,
+        changes: Vec<crate::playback::Setting>,
+    ) -> Result<Option<crate::playback::Settings>> {
+        self.exchange(&Query::Audio(id, name, changes)).await
+    }
     pub async fn dj_ideas(&mut self, uri: String) -> Result<Vec<String>> {
         self.exchange(&Query::DjIdeas(uri)).await
     }
@@ -146,6 +156,16 @@ impl CatalogClient {
             LookupKind::Page(language, uri.into(), offset, token.into()),
         )
         .await
+    }
+    pub async fn smart(
+        &self,
+        credentials: &Credentials,
+        uri: String,
+    ) -> Result<Vec<crate::model::Track>> {
+        Ok(self
+            .lookup(credentials, LookupKind::Smart(uri))
+            .await?
+            .tracks)
     }
     pub async fn tune(
         &self,
@@ -270,6 +290,9 @@ pub fn run() -> Result<()> {
                                     )
                                     .await
                             }
+                            LookupKind::Smart(uri) => {
+                                crate::discovery::playlist_recommendations(&session, &uri).await
+                            }
                             LookupKind::Tune(uri, signal) => {
                                 crate::playlist::load(
                                     &session,
@@ -291,6 +314,12 @@ pub fn run() -> Result<()> {
                     }
                 });
                 continue;
+            }
+            Query::Audio(id, name, changes) => {
+                let settings = rt
+                    .block_on(crate::playback::exchange(&session, id, name, changes))
+                    .ok();
+                serde_json::to_writer(&mut output, &settings)?
             }
             Query::DjIdeas(uri) => {
                 let ideas = rt.block_on(async {

@@ -57,7 +57,7 @@ impl Api {
         playlist(&v).context("playlist")
     }
 
-    async fn source_items(&self, source: AddItems) -> Result<Vec<String>> {
+    pub(super) async fn source_items(&self, source: AddItems) -> Result<Vec<String>> {
         let path = match source {
             AddItems::Track(uri) => {
                 ensure!(track_id(&uri).is_some());
@@ -83,9 +83,11 @@ impl Api {
         let mut total = None;
         loop {
             let offset = uris.len().to_string();
-            let page = self
-                .get(&path, &[("limit", "50"), ("offset", &offset)])
-                .await?;
+            let mut params = vec![("limit", "50"), ("offset", &offset)];
+            if path.starts_with("/playlists/") {
+                params.push(("fields", "items(item(uri),track(uri)),next,total,offset"));
+            }
+            let page = self.get(&path, &params).await?;
             if !read_page(&page, &mut uris, &mut total)? {
                 return Ok(uris);
             }

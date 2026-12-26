@@ -219,14 +219,20 @@ impl Spot {
                         if liked { "saved" } else { "save" },
                         19.,
                         if liked { GREEN } else { INK },
-                        Cmd::Like(id),
+                        save_command(id, liked),
                         cx,
                     )
                     .debug_selector(|| "save-current".into())
                     .rounded_full()
                     .tooltip(move |_, cx| {
-                        cx.new(|_| Tip(if liked { tr::unlike() } else { tr::like() }))
-                            .into()
+                        cx.new(|_| {
+                            Tip(if liked {
+                                tr::add_to_playlist()
+                            } else {
+                                tr::like()
+                            })
+                        })
+                        .into()
                     }),
                 )
             });

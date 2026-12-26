@@ -27,6 +27,7 @@ pub enum Collection {
     List(String),
 }
 pub enum Request {
+    Smart(u64, String),
     Tune(usize, Item, String),
     Mix(crate::mix::Request),
     Connect(crate::connect::Job),
@@ -50,6 +51,7 @@ pub enum Request {
     Lyrics(Track, bool),
     Play(Page, String, Value),
     PlayDj(Page, String, String),
+    Audio(u64, String, String, Vec<crate::playback::Setting>),
     JumpDj(String),
     AskDj(String, Option<String>),
     DjIdeas(String),
@@ -117,6 +119,7 @@ pub fn profile_url(id: &str) -> Option<reqwest::Url> {
 }
 
 pub enum Reply {
+    Smart(u64, Vec<Track>),
     Tuned(usize, String, Option<Batch>),
     Mix(crate::mix::Rows, bool),
     Connect(crate::connect::Event),
@@ -147,10 +150,12 @@ pub enum Reply {
     },
     AddFailed(&'static str),
     Changed(String, String, bool),
+    AlreadyAdded(String, String),
     Artist(String, Card),
     ArtistHeader(usize, String, String, String),
     Lyrics(String, Result<Option<Words>, &'static str>),
     Playing(Page),
+    Audio(u64, Result<crate::playback::Settings, &'static str>),
     DjJumped(bool),
     DjSent(Result<(), &'static str>),
     DjIdeas(String, Vec<String>),
@@ -275,6 +280,7 @@ struct Account {
 #[derive(PartialEq, Eq, Hash, Clone)]
 enum Lane {
     Player,
+    Audio,
     Collection(Collection),
     Save(String),
 }
@@ -283,6 +289,7 @@ impl Request {
         use Request::*;
         Some(match self {
             Play(..) | PlayDj(..) | JumpDj(..) | AskDj(..) | Connect(_) => Lane::Player,
+            Audio(..) => Lane::Audio,
             Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
             Like(..) => Lane::Collection(Collection::Liked),
             Edit(..) | Add(_, AddTo::New(_)) => Lane::Collection(Collection::Library),
@@ -597,6 +604,7 @@ impl Account {
             Request::PlayDj(..)
             | Request::JumpDj(..)
             | Request::AskDj(..)
+            | Request::Audio(..)
             | Request::DjIdeas(..) => &self.dj_worker,
             _ => &self.artist_worker,
         }
@@ -658,6 +666,7 @@ impl Api {
             return None;
         }
         let failed = match &job {
+            Request::Smart(key, _) => Some(Reply::Smart(*key, vec![])),
             Request::Tune(n, item, _) => Some(Reply::Tuned(*n, item.uri.clone(), None)),
             Request::Mix(_) => Some(Reply::Mix(vec![], false)),
             Request::Discover(target, offset, _) => {
@@ -665,6 +674,7 @@ impl Api {
             }
             Request::Resolve(uri) => Some(Reply::Resolved(uri.clone(), None)),
             Request::SaveItem(n, item, _) => Some(Reply::SavedItem(*n, item.uri.clone(), None)),
+            Request::Audio(key, ..) => Some(Reply::Audio(*key, Err(tr::request_failed()))),
             Request::JumpDj(_) => Some(Reply::DjJumped(false)),
             Request::AskDj(..) => Some(Reply::DjSent(Err(tr::dj_request_failed()))),
             Request::DjIdeas(uri) => Some(Reply::DjIdeas(uri.clone(), vec![])),
@@ -770,6 +780,38 @@ impl Api {
         }
         card
     }
+    async fn audio(
+        &self,
+        name: String,
+        expected: String,
+        changes: Vec<crate::playback::Setting>,
+    ) -> Result<crate::playback::Settings, &'static str> {
+        let credentials = self.credentials.as_ref().ok_or(tr::connect_librespot())?;
+        let id = if let Some(local) = crate::soloist::device_id() {
+            local
+        } else {
+            let devices = self
+                .get("/me/player/devices", &[])
+                .await
+                .map_err(|_| tr::devices_failed())?;
+            soloist_id(&devices, &name, false)?.to_owned()
+        };
+        if !changes.is_empty() && expected != id {
+            return Err(tr::device_changed());
+        }
+        let mut slot = self.worker.lock().await;
+        let mut worker = take_worker(&mut slot, credentials)
+            .await
+            .map_err(|_| tr::session_failed())?;
+        let error = if changes.is_empty() {
+            tr::load_failed()
+        } else {
+            tr::save_failed()
+        };
+        let result = worker.audio(id, name, changes).await.map_err(|_| error)?;
+        *slot = Some(worker);
+        result.ok_or(error)
+    }
     async fn send_dj(&self, device: &str, action: crate::dj::Action) -> Result<(), &'static str> {
         let credentials = self.credentials.as_ref().ok_or(tr::dj_requires_session())?;
         let mut slot = self.worker.lock().await;
@@ -804,6 +846,12 @@ impl Api {
         };
         let mut next = None;
         let reply = match job {
+            Smart(key, uri) => Reply::Smart(
+                key,
+                self.catalog
+                    .smart(self.credentials.as_ref().context("missing session")?, uri)
+                    .await?,
+            ),
             Tune(n, item, signal) => {
                 let credentials = self
                     .credentials
@@ -1028,6 +1076,22 @@ impl Api {
             }
             Change(id, uri, add) => {
                 ensure!(valid(&id) && track_id(&uri).is_some());
+                // Check only the chosen destination, inside its serialized write lane.
+                // Never fetch the user's entire library when opening the picker.
+                if add {
+                    let cached = self.cache().contains_track(&id, &uri, cache::now());
+                    let present = match cached {
+                        Some(present) => present,
+                        None => self
+                            .source_items(AddItems::Playlist(id.clone()))
+                            .await?
+                            .contains(&uri),
+                    };
+                    if present {
+                        let _ = self.events.send(Reply::AlreadyAdded(id, uri));
+                        return Ok(None);
+                    }
+                }
                 let (method, body) = if add {
                     (Method::POST, json!({"uris":[uri]}))
                 } else {
@@ -1083,6 +1147,7 @@ impl Api {
                     Err(message) => Reply::PlaybackError(message),
                 }
             }
+            Audio(key, name, id, changes) => Reply::Audio(key, self.audio(name, id, changes).await),
             JumpDj(device) => {
                 Reply::DjJumped(self.send_dj(&device, crate::dj::Action::Jump).await.is_ok())
             }

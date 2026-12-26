@@ -633,6 +633,42 @@ fn artist_info(overview: &Value, related: &Value) -> Batch {
     }
     b
 }
+// Spotify's SMART_SHUFFLE metadata extension carries eligibility only.
+// Resolve the playlist's personalized station for actual track candidates.
+pub(crate) async fn playlist_recommendations(session: &Session, uri: &str) -> Result<Batch> {
+    let id = uri
+        .strip_prefix("spotify:playlist:")
+        .filter(|id| valid(id))
+        .context("invalid playlist")?;
+    let ctx = session
+        .spclient()
+        .get_context(&format!("spotify:station:playlist:{id}"))
+        .await?;
+    let keys = station_keys(&ctx).take(50).collect();
+    Ok(Batch {
+        tracks: tracks(session, keys).await,
+        ..Default::default()
+    })
+}
+
+fn station_keys(
+    context: &librespot_protocol::context::Context,
+) -> impl Iterator<Item = SpotifyUri> + '_ {
+    context
+        .pages
+        .iter()
+        .flat_map(|page| &page.tracks)
+        .filter_map(|row| match row.uri.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => SpotifyUri::from_uri(s).ok(),
+            None => row
+                .gid
+                .as_deref()
+                .and_then(|bytes| librespot_core::SpotifyId::from_raw(bytes).ok())
+                .map(|id| SpotifyUri::Track { id }),
+        })
+        .filter(|key| matches!(key, SpotifyUri::Track { .. }))
+}
+
 fn station_tracks(
     seed: &str,
     context: &librespot_protocol::context::Context,
@@ -640,18 +676,8 @@ fn station_tracks(
     let first = SpotifyUri::from_uri(&format!("spotify:track:{seed}"))?;
     let mut keys = vec![first];
     let mut seen = std::collections::HashSet::from([keys[0].to_uri()?]);
-    for row in context.pages.iter().flat_map(|page| &page.tracks) {
-        let key = match row.uri.as_deref().filter(|s| !s.is_empty()) {
-            Some(s) => SpotifyUri::from_uri(s).ok(),
-            None => row
-                .gid
-                .as_deref()
-                .and_then(|bytes| librespot_core::SpotifyId::from_raw(bytes).ok())
-                .map(|id| SpotifyUri::Track { id }),
-        };
-        if let Some(key @ SpotifyUri::Track { .. }) = key
-            && seen.insert(key.to_uri()?)
-        {
+    for key in station_keys(context) {
+        if seen.insert(key.to_uri()?) {
             keys.push(key);
         }
     }

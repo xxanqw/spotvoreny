@@ -158,6 +158,10 @@ fn playlists_reuse_snapshots_across_restarts_and_refresh_on_change() {
     };
     let mut db = library(T, "a");
     assert_eq!(load(&mut db, T, list.clone(), 75, 0).0, 2);
+    let uri = format!("spotify:track:{:022}", 73);
+    assert_eq!(db.contains_track(ID, &uri, T), Some(true));
+    assert_eq!(db.contains_track(ID, "missing", T), Some(false));
+    assert_eq!(db.contains_track(ID, &uri, T + LIBRARY_TTL), None);
     let mut db = open(&dir, "me");
     assert_eq!(
         db.begin(&Collection::Library, T + 1, &tx, false),
@@ -172,6 +176,7 @@ fn playlists_reuse_snapshots_across_restarts_and_refresh_on_change() {
     );
     assert!(db.check_revision(&list, "a", T + 86400 + LIBRARY_TTL));
     let mut db = library(T + 2 * 86400, "b");
+    assert_eq!(db.contains_track(ID, &uri, T + 2 * 86400), None);
     assert_eq!(load(&mut db, T + 2 * 86400, list.clone(), 74, 0).0, 2);
     db.change_list(Some(ID));
     assert_eq!(db.begin(&list, T + 2 * 86400, &tx, false), Plan::Fetch);

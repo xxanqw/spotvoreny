@@ -312,6 +312,16 @@ impl Cache {
             None
         }
     }
+    pub fn contains_track(&self, id: &str, uri: &str, time: u64) -> Option<bool> {
+        let list = Collection::List(id.into());
+        let saved = self.store.read::<Saved>(&list.key())?;
+        let current = match self.revision(&list, time) {
+            Some(version) => saved.revision.as_ref() == Some(&version),
+            None => fresh(saved.checked, time, LIBRARY_TTL),
+        };
+        current.then(|| saved.tracks.iter().any(|t| t.uri == uri))
+    }
+
     // A hit finishes this job before the network path. During a refresh keep
     // the old list usable until the last new page has arrived.
     pub fn begin(

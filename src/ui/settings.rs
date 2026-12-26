@@ -1,9 +1,12 @@
 use super::*;
+mod audio;
+mod presets;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     #[default]
     General,
+    Playback,
     Visualizer,
     Connections,
     Keyboard,
@@ -166,6 +169,12 @@ impl Spot {
                 tr::general(),
             ),
             (
+                SettingsTab::Playback,
+                "settings-playback",
+                "vol",
+                tr::playback(),
+            ),
+            (
                 SettingsTab::Visualizer,
                 "settings-visualizer",
                 "eq",
@@ -188,8 +197,9 @@ impl Spot {
             .iter()
             .map(|(.., title)| text_width(title, 13., window) * 1.12)
             .sum::<f32>();
-        let icons = wide + 234. < inner;
-        let small = wide + 138. > inner;
+        let icons = wide + 300. < inner;
+        let small = wide + 180. > inner;
+        let compact = wide + 100. > inner;
         let mut tabs = row()
             .w_full()
             .flex_none()
@@ -209,8 +219,16 @@ impl Spot {
                     .rounded_full()
                     .bg(rgb(if selected { INK } else { LINE }))
                     .hover(move |s| s.bg(rgb(if selected { 0xeeeeee } else { 0x393939 })))
-                    .when(icons, |s| s.child(icon(glyph, 16., color)))
-                    .child(bold(title, if small { 12. } else { 13. }, color)),
+                    .when(icons || compact, |s| s.child(icon(glyph, 16., color)))
+                    .when(!compact, |s| {
+                        s.child(
+                            bold(title, if small { 12. } else { 13. }, color)
+                                .max_w(px((inner - 200.).max(60.))),
+                        )
+                    })
+                    .when(compact, |s| {
+                        s.tooltip(move |_, cx| cx.new(|_| Tip(title)).into())
+                    }),
             );
         }
         let shell = panel(width)
@@ -225,7 +243,22 @@ impl Spot {
                     .child(
                         row()
                             .justify_between()
-                            .child(bold(tr::settings(), if short { 23. } else { 30. }, INK))
+                            .child(
+                                bold(
+                                    if compact {
+                                        format!(
+                                            "{} · {}",
+                                            tr::settings(),
+                                            items[self.settings_tab as usize].3
+                                        )
+                                    } else {
+                                        tr::settings().into()
+                                    },
+                                    if short { 23. } else { 30. },
+                                    INK,
+                                )
+                                .min_w_0(),
+                            )
                             .when(!self.back.is_empty(), |s| {
                                 s.child(
                                     button(
@@ -246,6 +279,7 @@ impl Spot {
             );
         let body = col()
             .id(("settings-body", self.settings_tab as usize))
+            .debug_selector(|| "settings-body".into())
             .track_scroll(&self.settings_scroll[self.settings_tab as usize])
             .flex_1()
             .min_h_0()
@@ -261,6 +295,11 @@ impl Spot {
                 .child(self.player_panel_settings(cx))
                 .when(self.live.is_some(), |s| s.child(self.lyric_settings(cx)))
                 .child(about_app()),
+            SettingsTab::Playback => {
+                return shell
+                    .child(body.child(self.audio_settings(cx)))
+                    .child(self.audio_footer(inset, inner, cx));
+            }
             SettingsTab::Connections => body.child(self.connections(inner, cx)),
             SettingsTab::Visualizer => body.child(self.visual_settings(inner, window, cx)),
             SettingsTab::Keyboard => body.child(shortcuts()),

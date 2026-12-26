@@ -123,6 +123,30 @@ fn read_endpoint(dir: &Path) -> Option<SocketAddr> {
         .ok()?;
     (addr.is_loopback() && port != 0).then_some(SocketAddr::new(addr, port))
 }
+// Managed Soloist stores its Connect UUID alongside ws.port. A custom
+// endpoint may refer to another instance, so resolve that one via Connect.
+pub fn device_id() -> Option<String> {
+    if std::env::var_os("SPOTVORENY_SOLOIST_ADDR").is_some() {
+        return None;
+    }
+    let dir = engine::directory();
+    let data = if dir.join("enabled").exists() {
+        dir.join("data")
+    } else {
+        engine::data_root().join("soloist")
+    };
+    let raw = std::fs::read_to_string(data.join(".device_id")).ok()?;
+    let id = raw.trim();
+    (id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        }))
+    .then(|| id.into())
+}
 fn endpoint() -> Option<SocketAddr> {
     if let Ok(value) = std::env::var("SPOTVORENY_SOLOIST_ADDR") {
         return value

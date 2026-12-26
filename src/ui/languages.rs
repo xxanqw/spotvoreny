@@ -208,6 +208,7 @@ mod tests {
             let page = cx.debug_bounds("settings-page").unwrap();
             for id in [
                 "settings-general",
+                "settings-playback",
                 "settings-visualizer",
                 "settings-connections",
                 "settings-keyboard",

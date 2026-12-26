@@ -15,9 +15,11 @@ use scroll::{Motion, Pane};
 mod account;
 mod assets;
 mod engine;
+mod equalizer;
 mod input;
 mod mix;
 mod model;
+mod playback;
 mod playlist;
 mod release;
 mod scroll;
@@ -38,6 +40,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Popup {
+    Eq(equalizer::Dialog),
     Languages,
     Dj(Page),
     PlaylistPreview(usize),
@@ -52,7 +55,7 @@ enum Popup {
     Media(Page),
     List,
     Edit(Option<usize>),
-    Add(AddSource),
+    Saved(Id),
     New(AddSource),
 }
 
@@ -98,6 +101,9 @@ enum Destination {
 }
 #[derive(Clone, Copy, Debug)]
 enum Command {
+    PickEq(equalizer::Choice),
+    ConfirmEq,
+    Audio(playback::Action),
     Visual(ui::Edit),
     SettingsTab(ui::SettingsTab),
     SetLanguage(tr::Language),
@@ -149,6 +155,10 @@ enum Command {
     PlaySingle(Id),
     History(bool),
     LibraryCategory(LibraryFilter),
+    QueueHistory(bool),
+    Submenu(ui::Flyout),
+    ToggleSaved(Page),
+    ApplySaved,
     Fold,
     Like(Id),
     Toggle,
@@ -168,6 +178,7 @@ enum Command {
     DjIdea(usize),
     DjSend(bool),
     Prev,
+    ListShuffle,
     Shuffle,
     Repeat,
     Mute,
@@ -245,6 +256,8 @@ enum Slider {
     Volume,
     Fps,
     Bars,
+    Crossfade,
+    Gain(usize),
 }
 struct SliderDrag {
     kind: Slider,
@@ -253,8 +266,22 @@ struct SliderDrag {
     track: Id,
 }
 impl SliderDrag {
-    fn update(&mut self, x: Pixels) {
-        self.value = ((x - self.rect.left()) / self.rect.size.width.max(px(1.))).clamp(0., 1.);
+    fn update(&mut self, point: Point<Pixels>) {
+        self.value = if matches!(self.kind, Slider::Gain(_)) {
+            (self.rect.bottom() - point.y) / self.rect.size.height.max(px(1.))
+        } else {
+            (point.x - self.rect.left()) / self.rect.size.width.max(px(1.))
+        }
+        .clamp(0., 1.);
+    }
+    fn audio_setting(&self) -> Option<playback::Setting> {
+        match self.kind {
+            Slider::Gain(i) => Some(playback::Setting::Gain(i, (self.value * 24.).round() - 12.)),
+            Slider::Crossfade => Some(playback::Setting::DurationMs(
+                (self.value * 120.).round() as i32 * 100,
+            )),
+            _ => None,
+        }
     }
 }
 struct Spot {
@@ -280,6 +307,9 @@ struct Spot {
     now_track: Option<Id>,
     pending_link: Option<(Id, Destination)>,
     queue: bool,
+    queue_history: bool,
+    playlist_menu: ui::PlaylistMenu,
+    library_search: Entity<TextInput>,
     large: bool,
     popup: Option<Popup>,
     anchor: Point<Pixels>,
@@ -295,10 +325,13 @@ struct Spot {
     slider: Option<SliderDrag>,
     wheel_volume_fraction: f32,
     lyric_motion: ui::LyricMotion,
+    eq_input: Entity<TextInput>,
+    eq_selected: Option<equalizer::Choice>,
     color_input: Entity<TextInput>,
     languages: ui::LanguagePicker,
     settings_tab: ui::SettingsTab,
-    settings_scroll: [ScrollHandle; 4],
+    audio: playback::Panel,
+    settings_scroll: [ScrollHandle; 5],
     drag_scroll: Option<(Pane, Pixels, f32)>,
     library_filter: LibraryFilter,
     filter_motion: Motion,
@@ -320,6 +353,12 @@ impl Spot {
         focus.focus(window);
         let search = cx.new(|cx| TextInput::new(tr::search_prompt, cx));
         let filter = cx.new(|cx| TextInput::new(tr::find_track, cx));
+        let library_search = cx.new(|cx| TextInput::new(tr::search, cx));
+        cx.subscribe(&library_search, |s, _, _: &input::TextChanged, cx| {
+            s.filter_library(cx);
+            cx.notify();
+        })
+        .detach();
         let editor = cx.new(|cx| TextInput::new(tr::playlist_name, cx));
         let dj_input = cx.new(|cx| TextInput::new(tr::dj_prompt, cx));
         cx.subscribe(&dj_input, |s, _, _: &input::TextChanged, cx| {
@@ -378,6 +417,9 @@ impl Spot {
             now_track: None,
             pending_link: None,
             queue: false,
+            queue_history: false,
+            playlist_menu: ui::PlaylistMenu::new(cx),
+            library_search,
             large: false,
             popup: None,
             anchor: Point::default(),
@@ -394,8 +436,11 @@ impl Spot {
             wheel_volume_fraction: 0.,
             lyric_motion: Default::default(),
             languages: ui::LanguagePicker::new(cx),
+            audio: Default::default(),
             settings_tab: Default::default(),
             settings_scroll: Default::default(),
+            eq_input: cx.new(|cx| TextInput::new(tr::title, cx)),
+            eq_selected: None,
             color_input: cx.new(|cx| TextInput::new(|| "#RRGGBB", cx)),
             drag_scroll: None,
             library_filter: LibraryFilter::All,
@@ -511,13 +556,7 @@ impl Spot {
             return;
         }
         self.library_order = self.player.catalog.library(&self.player.prefs.playlists);
-        self.filtered_library.clear();
-        self.filtered_library.extend(
-            self.library_order
-                .iter()
-                .copied()
-                .filter(|(page, _)| self.library_filter.matches(*page, &self.player.catalog)),
-        );
+        self.update_library_results(cx);
         self.profile_order.clear();
         if self.page == Page::Profile {
             let lists = &self.player.prefs.playlists;
@@ -536,6 +575,9 @@ impl Spot {
                         .unwrap_or(Page::Media(n));
                     (page, false)
                 }));
+        }
+        if let Some(l) = &mut self.live {
+            l.smart.refresh(&self.player);
         }
         self.rows = self.visible(cx);
         if matches!(self.popup, Some(Popup::PlaylistPreview(i)) if i >= self.rows.len()) {
@@ -595,18 +637,20 @@ impl Spot {
         self.save();
         cx.notify();
     }
-    fn save(&mut self) {
-        self.dirty = true;
+    fn persist_preferences(&self) -> anyhow::Result<()> {
         // Simulated UI actions must never overwrite the desktop user's preferences.
         if cfg!(test) {
-            return;
+            return Ok(());
         }
-        let result = if self.live.is_some() {
+        if self.live.is_some() {
             self.player.prefs.settings.save()
         } else {
             self.player.prefs.save()
-        };
-        if let Err(err) = result {
+        }
+    }
+    fn save(&mut self) {
+        self.dirty = true;
+        if let Err(err) = self.persist_preferences() {
             eprintln!("{err}");
             self.message(tr::save_failed())
         }
@@ -624,6 +668,15 @@ impl Spot {
         };
         if self.live.is_some() && self.page == Page::Library {
             return vec![];
+        }
+        if let Some(order) = self
+            .live
+            .as_ref()
+            .and_then(|l| l.smart.order(&self.player, self.page))
+        {
+            return self
+                .player
+                .filter_ids(order.to_vec(), term, self.sort, self.desc);
         }
         let mut rows = self.player.ids(self.page, term, self.sort, self.desc);
         if let Page::Media(n) = self.page
@@ -758,6 +811,12 @@ impl Spot {
         if self.page != Page::Settings || self.live.as_ref().is_some_and(|l| l.full_lyrics) {
             self.go(Page::Settings, cx);
         }
+        if tab == ui::SettingsTab::Playback
+            && self.settings_tab != tab
+            && self.audio.draft == self.audio.saved.fields
+        {
+            self.audio_action(playback::Action::Reload);
+        }
         self.settings_tab = tab;
     }
     fn travel(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -852,6 +911,19 @@ impl Spot {
             self.dispatch(Command::CyclePhoto(n, key == "right"), w, cx);
             return;
         }
+        if self.popup.is_none() && self.library_search.focus_handle(cx).is_focused(w) {
+            if key == "escape" || key == "enter" {
+                if key == "escape" {
+                    self.library_search.update(cx, |f, cx| f.set("", cx));
+                } else if let Some(&(page, _)) = self.filtered_library.first() {
+                    self.dispatch(Command::Go(page), w, cx);
+                }
+                self.focus.focus(w);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if self.search_history_open(w, cx) {
             match key {
                 "escape" => {
@@ -919,6 +991,11 @@ impl Spot {
             return;
         }
         if self.popup.is_some() {
+            if key == "enter" && matches!(self.popup, Some(Popup::Eq(equalizer::Dialog::Save))) {
+                cx.stop_propagation();
+                self.dispatch(Command::ConfirmEq, w, cx);
+                return;
+            }
             if key == "enter" && matches!(self.popup, Some(Popup::Dj(_))) {
                 cx.stop_propagation();
                 self.dispatch(Command::DjSend(false), w, cx);
@@ -992,6 +1069,15 @@ impl Spot {
             }
             "enter"
                 if self.queue
+                    && self.queue_history
+                    && let Some((i, id)) = self.queue_selection
+                    && self.player.recent.get(i) == Some(&id) =>
+            {
+                self.dispatch(Command::PlaySingle(id), w, cx)
+            }
+            "enter"
+                if self.queue
+                    && !self.queue_history
                     && let Some((i, id)) = self.queue_selection
                     && self
                         .player
@@ -1086,7 +1172,7 @@ impl Spot {
                     .cloned()
                     .unwrap_or_else(|| (t.artist_id.clone(), t.artist.clone()));
                 let uri = if demo {
-                    format!("demo:artist:{}", t.artist)
+                    format!("demo:artist:{name}")
                 } else if account::valid(&key) {
                     format!("spotify:artist:{key}")
                 } else {
@@ -1225,6 +1311,22 @@ impl Spot {
                 _ => {}
             }
         }
+        match cmd {
+            Submenu(child) => {
+                self.open_submenu(child, w, cx);
+                return;
+            }
+            ToggleSaved(page) => {
+                if let Some(Popup::Saved(id)) = self.popup {
+                    self.toggle_saved(id, page);
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.playlist_menu.dismiss.take();
+        self.playlist_menu.child = None;
         self.remember_result(cmd);
         if let Go(page @ Page::Media(n)) = cmd
             && self.player.catalog.entries[n].item.kind == Kind::Audiobook
@@ -1265,6 +1367,25 @@ impl Spot {
             | RetryLyrics | Authorize | WebDashboard | CopyRedirect | Logout | Dashboard
             | PasteKey | Update | Restart | Transfer(_) | Lyrics | SideLyrics | OpenArtist
             | OpenTrack(_) | DjJump | DjIdea(_) | DjSend(_) => {}
+            Submenu(_) | ToggleSaved(_) => unreachable!(),
+            ApplySaved => {
+                if let Some(Popup::Saved(id)) = popup {
+                    self.apply_saved(id);
+                }
+            }
+            QueueHistory(history) => {
+                self.queue_history = history;
+                self.queue_selection = None;
+                self.motion[Pane::Queue as usize].reset();
+                if history
+                    && let Some(l) = &mut self.live
+                    && !l.loading_recent
+                    && !l.profile.is_empty()
+                {
+                    l.loading_recent = true;
+                    l.request(account::Request::Load(account::Collection::Recent, 0));
+                }
+            }
             LibraryCategory(filter) => {
                 self.library_filter = if self.library_filter == filter {
                     LibraryFilter::All
@@ -1317,6 +1438,13 @@ impl Spot {
                 self.save_searches();
             }
             PlaySingle(id) => self.player.start(Page::Search, vec![id], id),
+            PickEq(choice) => self.pick_eq(choice),
+            ConfirmEq => {
+                if let Some(Popup::Eq(dialog)) = popup {
+                    self.confirm_eq(dialog, w, cx);
+                }
+            }
+            Audio(action) => self.audio_action(action),
             SettingsTab(tab) => self.open_settings(tab, cx),
             SetLanguage(language) => self.set_language(language, cx),
             Visual(edit) => self.edit_visualizer(edit, cx),
@@ -1556,7 +1684,7 @@ impl Spot {
             }
             Next => self.player.advance(false),
             Prev => self.player.back(),
-            Shuffle => self.player.toggle_shuffle(),
+            ListShuffle | Shuffle => self.player.toggle_shuffle(),
             Repeat => {
                 use model::Repeat::*;
                 self.player.repeat = match self.player.repeat {
@@ -1580,6 +1708,8 @@ impl Spot {
                 }
             }
             Queue => {
+                self.queue_history = false;
+                self.motion[Pane::Queue as usize].reset();
                 self.queue_selection = None;
                 self.large = false;
                 if let Some(l) = &mut self.live {
@@ -1668,6 +1798,16 @@ impl Spot {
                 self.motion[Pane::Menu as usize].reset();
                 self.popup = Some(menu);
                 let title = match menu {
+                    Popup::Saved(_) => {
+                        self.playlist_menu.reset(cx);
+                        self.playlist_menu.field.focus_handle(cx).focus(w);
+                        return;
+                    }
+                    Popup::Eq(equalizer::Dialog::Save) => {
+                        self.eq_input.update(cx, |field, _| field.reset());
+                        self.eq_input.focus_handle(cx).focus(w);
+                        return;
+                    }
                     Popup::Languages => {
                         self.languages.open(w, cx);
                         return;
@@ -1756,6 +1896,12 @@ impl Spot {
                 ) {
                     return;
                 }
+                if let AddSource::Track(id) = source
+                    && self.player.prefs.playlists[index].tracks.contains(&id)
+                {
+                    self.message(tr::already_added());
+                    return;
+                }
                 if let Some(l) = &mut self.live {
                     let list = l.list_id(&self.player, index);
                     if let AddSource::Track(id) = source {
@@ -1773,9 +1919,7 @@ impl Spot {
                 }
                 let tracks = source.demo_tracks(&self.player);
                 let ids = &mut self.player.prefs.playlists[index].tracks;
-                if matches!(source, AddSource::Track(id) if ids.contains(&id)) {
-                    self.message(tr::already_added())
-                } else if tracks.is_empty() {
+                if tracks.is_empty() {
                     self.message(tr::empty_playlist())
                 } else {
                     ids.extend(tracks);
@@ -2531,7 +2675,9 @@ mod tests {
             cx.debug_bounds("library-Recent").unwrap().top()
         );
         assert_eq!(first.left(), strip.left());
-        assert!(list.top() >= first.bottom() && list.top() < first.bottom() + px(32.));
+        let search = cx.debug_bounds("library-search").unwrap();
+        assert!(search.top() >= first.bottom() && search.top() < first.bottom() + px(20.));
+        assert!(list.top() >= search.bottom() && list.top() < search.bottom() + px(20.));
         let scroll = |cx: &mut VisualTestContext, delta| {
             cx.simulate_event(ScrollWheelEvent {
                 position: strip.center(),

@@ -1,10 +1,12 @@
 mod artist;
+mod collections;
 mod columns;
 mod discover;
 mod dj_panel;
 mod emoji;
 mod footer_text;
 mod playlists;
+pub(crate) use collections::{Flyout, PlaylistMenu};
 pub(crate) use footer_text::FooterText;
 mod home;
 mod intro;
@@ -348,13 +350,20 @@ fn play(id: &'static str, active: bool, hero: bool, cx: &Cx) -> Stateful<Div> {
             SIDE,
         ))
 }
+fn save_command(id: Id, liked: bool) -> Cmd {
+    if liked {
+        Cmd::Open(Popup::Saved(id))
+    } else {
+        Cmd::Like(id)
+    }
+}
 fn heart(id: Id, liked: bool, cx: &Cx) -> Stateful<Div> {
     button(
         ("like", id),
         if liked { "saved" } else { "save" },
         18.,
         if liked { GREEN } else { SUB },
-        Cmd::Like(id),
+        save_command(id, liked),
         cx,
     )
 }
@@ -555,8 +564,12 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
         Slider::Volume => "volume",
         Slider::Fps => "vis-fps",
         Slider::Bars => "vis-bars-slider",
+        Slider::Crossfade => "audio-duration",
+        Slider::Gain(i) => [
+            "eq-60", "eq-150", "eq-400", "eq-1000", "eq-2400", "eq-15000",
+        ][i],
     };
-    row()
+    let control = row()
         .on_children_prepainted(move |children, _, _| {
             if let Some(b) = children.first() {
                 track.set(*b)
@@ -565,9 +578,6 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
         .id(id)
         .group(id)
         .debug_selector(|| id.into())
-        .h(px(20.))
-        .flex_1()
-        .min_w_0()
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -578,45 +588,79 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
                     value: percent,
                     track: s.player.current,
                 };
-                drag.update(e.position.x);
+                drag.update(e.position);
                 s.slider = Some(drag);
                 cx.stop_propagation();
                 cx.notify()
             }),
-        )
-        .child(
+        );
+    if matches!(kind, Slider::Gain(_)) {
+        return control.w(px(36.)).h(px(96.)).justify_center().child(
             div()
-                .w_full()
-                .h(px(4.))
+                .relative()
+                .w(px(5.))
+                .h_full()
                 .rounded_full()
-                .bg(rgb(0x47474c))
+                .bg(rgb(0x484848))
                 .child(
                     div()
-                        .relative()
-                        .h_full()
+                        .absolute()
+                        .bottom_0()
+                        .w_full()
+                        .h(relative(percent))
                         .rounded_full()
-                        .w(relative(percent.clamp(0., 1.)))
-                        .bg(rgb(if dragging { GREEN } else { INK }))
-                        .group_hover(id, |s| s.bg(rgb(GREEN)))
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(-6.))
-                                .top(px(-4.))
-                                .size(px(12.))
-                                .rounded_full()
-                                .bg(rgb(INK))
-                                .opacity(
-                                    if dragging || matches!(kind, Slider::Fps | Slider::Bars) {
-                                        1.
-                                    } else {
-                                        0.
-                                    },
-                                )
-                                .group_hover(id, |s| s.opacity(1.)),
-                        ),
+                        .bg(rgb(GREEN)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(relative(percent))
+                        .left(px(-3.5))
+                        .size(px(12.))
+                        .mb(px(-6.))
+                        .rounded_full()
+                        .bg(rgb(INK)),
                 ),
-        )
+        );
+    }
+    control.h(px(20.)).flex_1().min_w_0().child(
+        div()
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(rgb(0x47474c))
+            .child(
+                div()
+                    .relative()
+                    .h_full()
+                    .rounded_full()
+                    .w(relative(percent.clamp(0., 1.)))
+                    .bg(rgb(if dragging { GREEN } else { INK }))
+                    .group_hover(id, |s| s.bg(rgb(GREEN)))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-6.))
+                            .top(px(-4.))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(rgb(INK))
+                            .opacity(
+                                if dragging
+                                    || matches!(
+                                        kind,
+                                        Slider::Fps | Slider::Bars | Slider::Crossfade
+                                    )
+                                {
+                                    1.
+                                } else {
+                                    0.
+                                },
+                            )
+                            .group_hover(id, |s| s.opacity(1.)),
+                    ),
+            ),
+    )
 }
 
 fn artwork(image: &str, art: usize, d: f32, remote: bool) -> Div {
@@ -1403,7 +1447,7 @@ impl Spot {
     fn sidebar(&mut self, width: f32, height: f32, window: &Window, cx: &Cx) -> Div {
         let folded = width <= 72.;
         let order = &self.filtered_library;
-        let filter_height = if folded { 0. } else { 44. };
+        let filter_height = if folded { 0. } else { 84. };
         let h = height - 60. - filter_height;
         let pending = self.filtered_pending();
         let m = &mut self.motion[Pane::Library as usize];
@@ -1514,16 +1558,23 @@ impl Spot {
                     }),
             )
             .when(!folded, |s| {
+                s.child(div().flex_none().h(px(44.)).pl(px(8.)).child(filter_strip(
+                    self.library_filter,
+                    &mut self.filter_motion,
+                    width - 16.,
+                    window,
+                    cx,
+                )))
+            })
+            .when(!folded, |s| {
                 s.child(
                     div()
                         .flex_none()
-                        .h(px(filter_height))
-                        .pl(px(8.))
-                        .child(filter_strip(
-                            self.library_filter,
-                            &mut self.filter_motion,
-                            width - 16.,
-                            window,
+                        .h(px(40.))
+                        .px(px(16.))
+                        .child(collections::search_field(
+                            "library-search",
+                            &self.library_search,
                             cx,
                         )),
                 )
@@ -1671,6 +1722,37 @@ impl Spot {
                     ),
             )
     }
+    fn shuffle_button(&self, toolbar: bool, cx: &Cx) -> Stateful<Div> {
+        let p = &self.player;
+        let page = if toolbar { self.page } else { p.source };
+        let (id, cmd, size) = if toolbar {
+            ("mix", Cmd::ListShuffle, 24.)
+        } else {
+            ("shuffle", Cmd::Shuffle, 18.)
+        };
+        let live = self.live.as_ref();
+        let enhanced = live.is_some_and(|l| l.smart.enhanced(p, page));
+        let busy = live.is_some_and(|l| l.smart.loading(p, page));
+        let active = live.is_some_and(|l| l.smart.order(p, page).is_some())
+            || (p.shuffle && (page == p.source || !live.is_some_and(|l| l.owned(p, page))));
+        button(
+            id,
+            if busy { "more" } else { "shuffle" },
+            size,
+            if active || busy { GREEN } else { SUB },
+            cmd,
+            cx,
+        )
+        .relative()
+        .debug_selector(move || id.into())
+        .when(active, |s| s.child(active_dot()))
+        .when(enhanced, |s| {
+            s.child(bold("✦", 13., GREEN).absolute().top(px(-3.)).right_0())
+        })
+        .when(busy || enhanced, |s| {
+            s.tooltip(|_, cx| cx.new(|_| Tip("Smart Shuffle")).into())
+        })
+    }
     fn toolbar(&self, width: f32, cx: &Cx) -> Div {
         let active = self.player.playing && self.player.source == self.page;
         let media = if let Page::Media(n) = self.page {
@@ -1704,20 +1786,7 @@ impl Spot {
             })
             .when(
                 !self.live.as_ref().is_some_and(live::Live::dj_active),
-                |s| {
-                    s.child(
-                        button(
-                            "mix",
-                            "shuffle",
-                            24.,
-                            if self.player.shuffle { GREEN } else { SUB },
-                            Cmd::Shuffle,
-                            cx,
-                        )
-                        .relative()
-                        .when(self.player.shuffle, |s| s.child(active_dot())),
-                    )
-                },
+                |s| s.child(self.shuffle_button(true, cx)),
             )
             .when_some(media, |s, n| {
                 s.when_some(self.player.playlist_saved(n), |el, saved| {
@@ -2266,13 +2335,23 @@ impl Spot {
             } else {
                 Cmd::Choose(index)
             };
+            let suggested = self
+                .live
+                .as_ref()
+                .is_some_and(|l| l.smart.suggested(p, self.page, id));
             let number = row()
                 .group_hover("track-row", |s| s.opacity(0.))
                 .justify_center()
                 .w(number_width)
                 .flex_none()
                 .when(active && p.playing, |s| s.child(icon("eq", 18., GREEN)))
-                .when(!(active && p.playing), |s| {
+                .when(suggested && !(active && p.playing), |s| {
+                    s.child(
+                        bold("✦", 18., GREEN)
+                            .debug_selector(move || format!("smart-track-{index}")),
+                    )
+                })
+                .when(!suggested && !(active && p.playing), |s| {
                     s.child(
                         label(
                             (index + 1).to_string(),
@@ -2636,18 +2715,7 @@ impl Spot {
                 // Balance the DJ control so Play stays centered over the seek bar.
                 div().size(px(32.)).flex_none().into_any_element()
             } else {
-                button(
-                    "shuffle",
-                    "shuffle",
-                    18.,
-                    if p.shuffle { GREEN } else { SUB },
-                    Cmd::Shuffle,
-                    cx,
-                )
-                .debug_selector(|| "shuffle".into())
-                .relative()
-                .when(p.shuffle, |s| s.child(active_dot()))
-                .into_any_element()
+                self.shuffle_button(false, cx).into_any_element()
             })
             .child(transport("prev", Cmd::Prev))
             .child(if speaking {
@@ -2892,6 +2960,12 @@ impl Spot {
                                         .into_any_element()
                                 },
                             ))
+                            .when(
+                                self.live
+                                    .as_ref()
+                                    .is_some_and(|l| l.smart.suggested(p, p.source, p.current)),
+                                |s| s.child(bold("✦", 17., GREEN).flex_none()),
+                            )
                             .child(self.footer_text.clone()),
                     )
                     .when(!t.uri.starts_with("spotify:episode:"), |s| {
@@ -2911,16 +2985,29 @@ impl Spot {
     }
     fn queue_panel(&mut self, width: f32, h: f32, window: &Window, cx: &Cx) -> Div {
         let p = &self.player;
-        let count = p.manual.len() + p.upcoming.len();
+        let history = self.queue_history;
+        let count = if history {
+            p.recent.len()
+        } else {
+            p.manual.len() + p.upcoming.len()
+        };
+        let removable = !history && self.live.is_none();
         let m = &mut self.motion[Pane::Queue as usize];
-        let h = h - 184.;
+        let h = h - if history { 58. } else { 184. };
         m.constrain(56. * count as f32, h);
         let mut v = viewport(Pane::Queue, h, cx);
         for i in scroll::visible(-m.y, h, 56., count) {
-            let id = if i < p.manual.len() {
+            let id = if history {
+                p.recent[i]
+            } else if i < p.manual.len() {
                 p.manual[i]
             } else {
                 p.upcoming[i - p.manual.len()]
+            };
+            let play = if history {
+                Cmd::PlaySingle(id)
+            } else {
+                Cmd::QueueJump(i)
             };
             v = v.child(
                 at(56. * i as f32 - m.y, 56.).px(px(8.)).child(
@@ -2939,11 +3026,17 @@ impl Spot {
                             s.selected = None;
                             s.focus.focus(w);
                             if e.click_count() == 2 {
-                                s.dispatch(Cmd::QueueJump(i), w, cx)
+                                s.dispatch(play, w, cx)
                             }
                             cx.notify()
                         }))
-                        .debug_selector(|| format!("queued-{i}"))
+                        .debug_selector(move || {
+                            if history {
+                                format!("history-{i}")
+                            } else {
+                                format!("queued-{i}")
+                            }
+                        })
                         .size_full()
                         .px(px(8.))
                         .child(song(
@@ -2952,11 +3045,11 @@ impl Spot {
                             false,
                             false,
                             None,
-                            width - 32. - if self.live.is_none() { 32. } else { 0. },
+                            width - 32. - if removable { 32. } else { 0. },
                             window,
                         ))
                         .child(
-                            clickable(("queue-play", i), Cmd::QueueJump(i), cx)
+                            clickable(("queue-play", i), play, cx)
                                 .absolute()
                                 .left(px(8.))
                                 .top(px(7.5))
@@ -2967,23 +3060,62 @@ impl Spot {
                                 .group_hover("queued", |s| s.opacity(1.))
                                 .child(icon("play", 17., INK)),
                         )
-                        .when(self.live.is_none(), |s| {
+                        .when(removable, |s| {
                             s.child(button("remove", "close", 15., SUB, Cmd::QueueRemove(i), cx))
                         }),
                 ),
             )
         }
-        panel(width)
-            .occlude()
-            .child(
-                row()
-                    .h(px(58.))
-                    .w_full()
-                    .px(px(16.))
-                    .justify_between()
-                    .child(bold(tr::queue(), 18., INK))
-                    .child(button("dismiss", "close", 19., SUB, Cmd::Queue, cx)),
-            )
+        if history && count == 0 {
+            if self.live.as_ref().is_some_and(|l| l.loading_recent) {
+                for i in 0..4 {
+                    v = v.child(
+                        at(i as f32 * 56., 56.)
+                            .px(px(16.))
+                            .child(skeleton::track(i, 41.)),
+                    );
+                }
+            } else {
+                v = v.child(label(tr::empty_history(), 14., SUB).m(px(16.)));
+            }
+        }
+        let available = (width - 110.).max(60.);
+        let queue_width = (text_width(tr::queue(), 14., window) * 1.15).min(available * 0.48);
+        let history_width = available - queue_width;
+        let history_title = if text_width(tr::recently_played(), 14., window) * 1.12 > history_width
+        {
+            tr::recent()
+        } else {
+            tr::recently_played()
+        };
+        let tab = |id: &'static str, text: &'static str, recent: bool| {
+            let active = recent == history;
+            let room = if recent { history_width } else { queue_width };
+            let title = single_line_weight(text, room, 14., FontWeight::BOLD, window);
+            clickable(id, Cmd::QueueHistory(recent), cx)
+                .debug_selector(move || id.into())
+                .min_w_0()
+                .h(px(36.))
+                .rounded_none()
+                .when(active, |s| s.border_b_2().border_color(rgb(GREEN)))
+                .child(bold(title, 14., if active { INK } else { SUB }).min_w_0())
+        };
+        let panel = panel(width).occlude().child(
+            row()
+                .h(px(58.))
+                .w_full()
+                .px(px(16.))
+                .gap(px(14.))
+                .flex_none()
+                .child(tab("queue-tab", tr::queue(), false).flex_none())
+                .child(tab("history-tab", history_title, true))
+                .child(space())
+                .child(button("dismiss", "close", 19., SUB, Cmd::Queue, cx)),
+        );
+        if history {
+            return panel.child(v.child(thumb(m, h, Pane::Queue, cx)));
+        }
+        panel
             .child(bold(tr::now_playing(), 15., INK).pl(px(16.)).h(px(26.)))
             .child(row().h(px(60.)).px(px(16.)).child(song(
                 p.track(),
@@ -3177,12 +3309,13 @@ impl Spot {
             (
                 "plus",
                 tr::add_to_playlist().into(),
-                Cmd::Open(Popup::Add(source)),
+                Cmd::Submenu(Flyout::Add(source)),
                 false,
             )
         };
         let mut custom_note = None;
         let title = match menu {
+            Popup::Eq(dialog) => return self.eq_dialog(dialog, height, cx),
             Popup::Languages => return self.language_menu(height, cx),
             Popup::ClearSearches => {
                 note = Some(tr::clear_searches_note());
@@ -3282,7 +3415,11 @@ impl Spot {
                     lines.push((
                         "artist",
                         tr::go_artist().into(),
-                        Cmd::Visit(id, Destination::Artist(0)),
+                        if p.tracks[id].artists.len() > 1 {
+                            Cmd::Submenu(Flyout::Artists(id))
+                        } else {
+                            Cmd::Visit(id, Destination::Artist(0))
+                        },
                         false,
                     ));
                     lines.push((
@@ -3386,7 +3523,7 @@ impl Spot {
                 ));
                 self.page_title(self.page)
             }
-            Popup::Add(_) => tr::add_to_playlist(),
+            Popup::Saved(id) => return self.saved_menu(id, width, height, cx),
             Popup::Columns => {
                 return self.menu_overlay(self.column_menu(width, height, cx), false, cx);
             }
@@ -3442,28 +3579,13 @@ impl Spot {
             }
         };
         let note = custom_note.or_else(|| note.map(str::to_owned));
-        let compact = matches!(menu, Popup::Track(_) | Popup::Add(_) | Popup::Media(_));
+        let compact = matches!(menu, Popup::Track(_) | Popup::Media(_));
         let divider = |cmd: Cmd| {
             matches!(
                 cmd,
                 Cmd::Visit(_, Destination::Radio) | Cmd::CopyLink(Link::Track(_))
             )
         };
-        let destinations: Vec<_> = if let Popup::Add(source) = menu {
-            p.prefs
-                .playlists
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    source.accepts(p, *i, self.live.as_ref().map(|l| l.user_id.as_str()))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let menu_h = 288_f32
-            .min((height - 110.).max(32.))
-            .min(destinations.len() as f32 * 32.);
         let mw = if matches!(menu, Popup::Description(_)) {
             (width - 72.).min(540.)
         } else if modal {
@@ -3473,9 +3595,7 @@ impl Spot {
         } else {
             294.
         };
-        let mh = if matches!(menu, Popup::Add(_)) {
-            menu_h + 81.
-        } else if compact {
+        let mh = if compact {
             8. + lines.len() as f32 * 32.
                 + lines.iter().filter(|line| divider(line.2)).count() as f32 * 9.
         } else if modal {
@@ -3529,61 +3649,34 @@ impl Spot {
                         .child(button("close", "close", 17., SUB, Cmd::Close, cx)),
                 )
             });
-        if let Popup::Add(source) = menu {
-            let back = match source {
-                AddSource::Track(id) => Popup::Track(id),
-                AddSource::Playlist(page) => Popup::Media(page),
-            };
-            let m = &mut self.motion[Pane::Menu as usize];
-            let n = destinations.len();
-            m.constrain(n as f32 * 32., menu_h);
-            let mut list = viewport(Pane::Menu, menu_h, cx);
-            for i in scroll::visible(-m.y, menu_h, 32., n) {
-                let (index, pl) = destinations[i];
-                list = list.child(
-                    at(i as f32 * 32. - m.y, 32.).child(
-                        action(("add-to", index), Cmd::AddTo(source, index), cx)
-                            .debug_selector(|| format!("add-to-{index}"))
-                            .size_full()
-                            .px(px(9.))
-                            .gap(px(10.))
-                            .child(icon("note", 15., SUB))
-                            .child(label(pl.title.clone(), 13., INK).flex_1()),
-                    ),
-                );
-            }
-            card = card
-                .child(
-                    action("back-to-source", Cmd::Open(back), cx)
-                        .debug_selector(|| "menu-back".into())
-                        .h(px(32.))
-                        .gap(px(10.))
-                        .px(px(9.))
-                        .child(icon("left", 15., SUB))
-                        .child(bold(tr::add_to_playlist(), 13., INK)),
-                )
-                .child(
-                    action("new-playlist", Cmd::Open(Popup::New(source)), cx)
-                        .debug_selector(|| "new-playlist".into())
-                        .h(px(32.))
-                        .flex_none()
-                        .gap(px(10.))
-                        .px(px(9.))
-                        .child(icon("plus", 15., INK))
-                        .child(label(tr::add_new(), 13., INK)),
-                )
-                .when(n > 0, |s| {
-                    s.child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgba(0xffffff21)))
-                        .child(list.child(thumb(m, menu_h, Pane::Menu, cx)))
-                })
-        }
+        let mut offset = if compact { 4. } else { 49. };
+        let mut child = None;
         for (i, (name, title, cmd, on)) in lines.into_iter().enumerate() {
             let color = if on { GREEN } else { INK };
             if compact && divider(cmd) {
+                offset += 9.;
                 card = card.child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgba(0xffffff21)));
             }
+            let submenu = if let Cmd::Submenu(item) = cmd {
+                Some(item)
+            } else {
+                None
+            };
+            let active = submenu.is_some() && self.playlist_menu.child == submenu;
+            if active {
+                child = Some((submenu.unwrap(), y + offset));
+            }
+            offset += if compact { 32. } else { 40. };
             card = card.child(
                 clickable(("option", i), cmd, cx)
+                    .when(active, |s| s.bg(rgb(0x3e3e3e)))
+                    .when(compact || menu == Popup::List, |s| {
+                        s.on_hover(cx.listener(move |s, on: &bool, w, cx| {
+                            if *on && s.popup == Some(menu) {
+                                s.hover_submenu(submenu, w, cx);
+                            }
+                        }))
+                    })
                     .when(!compact, |s| s.hover(|s| s.bg(rgba(0xffffff11))))
                     .debug_selector(|| {
                         if matches!(cmd, Cmd::CopyLink(_)) {
@@ -3613,9 +3706,7 @@ impl Spot {
                         .flex_1(),
                     )
                     .when(on && !compact, |s| s.child(icon("check", 16., GREEN)))
-                    .when(matches!(cmd, Cmd::Open(Popup::Add(_))), |s| {
-                        s.child(icon("right", 14., SUB))
-                    }),
+                    .when(submenu.is_some(), |s| s.child(icon("right", 14., SUB))),
             );
         }
         if let Some(text) = note {
@@ -3688,7 +3779,11 @@ impl Spot {
                     ),
             );
         }
-        self.menu_overlay(card, modal, cx)
+        let overlay = self.menu_overlay(card, modal, cx);
+        if let Some((child, top)) = child {
+            return overlay.child(self.submenu(child, (x, top, mw), (width, height), cx));
+        }
+        overlay
     }
     fn menu_overlay(&self, card: Stateful<Div>, modal: bool, cx: &Cx) -> Div {
         div()
@@ -3852,7 +3947,7 @@ impl Render for Spot {
                     cx.notify()
                 }
             } else if let Some(drag) = &mut s.slider {
-                drag.update(e.position.x);
+                drag.update(e.position);
                 if drag.kind == Slider::Volume
                     && s.live.as_ref().is_none_or(|l| l.devices.remote.is_none())
                     && (s.player.volume - drag.value).abs() >= 0.01
@@ -3876,13 +3971,18 @@ impl Render for Spot {
                     cx.notify();
                 }
                 if let Some(mut drag) = s.slider.take() {
-                    drag.update(e.position.x);
+                    drag.update(e.position);
                     match drag.kind {
                         Slider::Volume => s.volume(drag.value),
                         Slider::Seek if drag.track == s.player.current => {
                             s.seek_ms((drag.value * s.player.track().seconds as f32 * 1000.) as u64)
                         }
                         Slider::Seek => (),
+                        Slider::Gain(_) | Slider::Crossfade => {
+                            if let Some(setting) = drag.audio_setting() {
+                                s.audio_action(playback::Action::Edit(setting));
+                            }
+                        }
                         Slider::Bars => s.edit_visualizer(
                             Edit::Bars(visualizer::Style::bars_from_fraction(drag.value)),
                             cx,

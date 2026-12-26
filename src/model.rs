@@ -62,6 +62,8 @@ pub struct Settings {
     pub columns: crate::mix::Columns,
     pub language: tr::Language,
     pub visualizer: crate::visualizer::Style,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub eq_presets: Vec<crate::equalizer::Preset>,
     pub instant_scroll: bool,
     pub disable_lrclib: bool,
     pub disable_canvas: bool,
