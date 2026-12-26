@@ -1,0 +1,16 @@
+// Fields used by Spotify DJ's prompt signal and suggestion service.
+syntax = "proto2";
+
+message PromptSignalPayload {
+    optional string user_prompt = 1;
+    required uint32 input_type = 2;
+}
+
+message SuggestionRequest {
+    required string track_uri = 1;
+    required uint32 model = 2;
+}
+
+message SuggestionResponse {
+    repeated string prompts = 1;
+}

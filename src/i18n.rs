@@ -173,6 +173,16 @@ messages! {
     local_error: "Помилка локального з’єднання.", "Local connection error.";
     spotify_cancelled: "Вхід у Spotify скасовано.", "Spotify sign-in cancelled.";
 
+    made_for: "Зроблено для", "Made for";
+    public_playlist: "Публічний плейліст", "Public Playlist";
+    saves: "збережень", "saves";
+    playlist_preview: "Переглянути треки плейліста", "Browse playlist tracks";
+    hide_in_playlist: "Приховати в цьому плейлісті на цьому пристрої", "Hide in this playlist on this device";
+    track_hidden: "Трек приховано на цьому пристрої. Повернути можна в меню плейліста.", "Track hidden on this device. Restore it from the playlist menu.";
+    restore_hidden: "Показати приховані треки", "Restore hidden tracks";
+    tune_failed: "Не вдалося оновити рекомендації", "Could not update recommendations";
+    reset_mix: "Скинути фільтр", "Reset filter";
+    updating_mix: "Оновлення добірки…", "Updating recommendations…";
     made_for_you: "Зроблено для тебе", "Made For You";
     top_mixes: "Твої найкращі мікси", "Your top mixes";
     new_releases: "Нові релізи", "New releases";
@@ -290,7 +300,11 @@ messages! {
     custom_order: "Власний порядок", "Custom order";
     title: "Назва", "Title";
     duration: "Тривалість", "Duration";
+    columns: "Стовпці", "Columns";
+    waveform: "Форма хвилі", "Waveform";
+    musical_key: "Тональність", "Key";
     date_added: "Дата додавання", "Date added";
+    added_column: "Додано", "Added";
     idle: "Нічого не грає", "Nothing playing";
     single: "Сингл", "Single";
     compilation: "Збірка", "Compilation";
@@ -493,6 +507,18 @@ messages! {
     dj_talking: "DJ говорить", "DJ speaking";
     changing_theme: "Змінюємо тему…", "Changing theme…";
     dj_theme: "Змінити тему DJ", "Change DJ theme";
+    dj_ask: "Запит до DJ", "Ask DJ";
+    dj_change: "Змінити тему", "Change theme";
+    dj_prompt: "Введи запит англійською", "Type your request in English";
+    dj_pick: "На вибір DJ", "Let DJ pick";
+    dj_send: "Надіслати запит", "Send request";
+    dj_sending: "Надсилаємо запит…", "Sending request…";
+    dj_sent: "Запит надіслано. Чекаємо на відповідь DJ…", "Request sent. Waiting for DJ…";
+    dj_applied: "DJ отримав твій запит", "DJ received your request";
+    dj_no_confirmation: "DJ не підтвердив запит. Перевір відтворення.", "DJ didn’t confirm the request. Check playback.";
+    dj_request_failed: "Не вдалося передати запит DJ. Перевір відтворення.", "Couldn’t send the DJ request. Check playback.";
+    dj_length: "Скороти запит до 500 символів", "Shorten your request to 500 characters";
+    dj_start_hint: "Надсилання запустить DJ на Soloist", "Sending will start DJ on Soloist";
     copy_link: "Скопіювати посилання", "Copy link";
     remove_library: "Вилучити з медіатеки", "Remove from Your Library";
     add_library: "Додати до медіатеки", "Add to Your Library";
@@ -556,6 +582,37 @@ pub fn track_count(n: usize) -> String {
         Language::En => "tracks",
     };
     format!("{n} {noun}")
+}
+
+pub fn short_date(date: &str) -> String {
+    let mut parts = date.split('-');
+    let year = parts.next().unwrap_or_default();
+    let Some(i) = parts
+        .next()
+        .and_then(|m| m.parse::<usize>().ok())
+        .filter(|i| (1..=12).contains(i))
+    else {
+        return year.into();
+    };
+    let day = parts
+        .next()
+        .and_then(|d| d.parse::<u8>().ok())
+        .filter(|d| (1..=31).contains(d));
+    match current() {
+        Language::En => {
+            let m = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ][i - 1];
+            day.map_or_else(|| format!("{m} {year}"), |d| format!("{m} {d}, {year}"))
+        }
+        Language::Uk => {
+            let m = [
+                "січ", "лют", "бер", "квіт", "трав", "черв", "лип", "серп", "вер", "жовт", "лист",
+                "груд",
+            ][i - 1];
+            day.map_or_else(|| format!("{m}. {year}"), |d| format!("{d} {m}. {year}"))
+        }
+    }
 }
 
 pub fn date(date: &str) -> String {

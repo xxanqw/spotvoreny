@@ -81,6 +81,10 @@ pub struct HomeSection {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<Box<crate::playlist::Info>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mix: crate::mix::Rows,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home: Vec<HomeSection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -175,6 +179,8 @@ impl ArtistTab {
 
 #[derive(Default)]
 pub struct Details {
+    pub playlist: Option<Box<crate::playlist::Info>>,
+    pub tuning: bool,
     pub verified: bool,
     pub world_rank: Option<u32>,
     pub gallery: Vec<String>,
@@ -240,6 +246,7 @@ impl LibraryFilter {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub mix: crate::mix::Library,
     pub plays: std::collections::HashMap<String, u64>,
     pub home: PageData,
     pub sections: Vec<(String, PageData)>,
@@ -519,6 +526,7 @@ impl Catalog {
                 }
                 entry.details.bio = batch.bio;
                 entry.details.banner = batch.banner;
+                entry.details.playlist = batch.playlist;
                 entry.details.follow = batch.follow;
                 if entry.item.kind == Kind::Artist {
                     let detail = &mut entry.details;
@@ -579,6 +587,7 @@ impl Catalog {
                     Page::Liked
                 } else if item.kind != Kind::Dj
                     && let Some(&i) = web.get(uri)
+                    && lists[i].owner_id != "spotify"
                 {
                     Page::List(i)
                 } else {
@@ -588,6 +597,15 @@ impl Catalog {
             }
         }
         for (i, p) in lists.iter().enumerate() {
+            // A completed libraryV3 snapshot includes Spotify mixes. A stale
+            // /me/playlists page must not resurrect one after an unsave.
+            if p.owner_id == "spotify"
+                && self.saved.loaded
+                && !self.saved.busy
+                && self.saved.error.is_none()
+            {
+                continue;
+            }
             if !seen.contains(p.uri.as_str()) {
                 let page = if crate::dj::is_dj(&p.uri)
                     && let Some(n) = self.entries.iter().position(|e| e.item.uri == p.uri)

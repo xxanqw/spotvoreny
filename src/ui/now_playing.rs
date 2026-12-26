@@ -146,7 +146,13 @@ impl Spot {
             .filter(|v| v.read(cx).picture.is_some())
     }
 
-    pub(super) fn now_playing(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
+    pub(super) fn now_playing(
+        &mut self,
+        width: f32,
+        h: f32,
+        window: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
         let p = &self.player;
         let t = p.track();
         let id = p.current;
@@ -154,6 +160,7 @@ impl Spot {
         let valid = self.live.is_none() || !t.uri.is_empty();
         let liked = self.likes.contains(&id);
         let video = self.ready_canvas(cx);
+        let has_video = video.is_some();
         let height = (width * 1.37).min((h - 12.).max(306.));
         let m = &self.motion[Pane::Now as usize];
         let title = clickable(
@@ -190,7 +197,8 @@ impl Spot {
                             t,
                             Some((id, cx)),
                             14.,
-                            if video.is_some() { INK } else { SUB },
+                            if has_video { INK } else { SUB },
+                            None,
                         )
                         .max_w_full(),
                     ),
@@ -199,7 +207,7 @@ impl Spot {
                 el.child(
                     share_button("share-current", Link::Track(id), INK, cx)
                         .rounded_full()
-                        .when(video.is_none(), |el| {
+                        .when(!has_video, |el| {
                             el.opacity(0.).group_hover("now-panel", |s| s.opacity(1.))
                         }),
                 )
@@ -265,21 +273,16 @@ impl Spot {
                 } else {
                     None
                 };
-                content = content.child(lyric::preview(words, l.last_line, tone, width, cx));
+                content = content.child(self.lyric_motion.preview(
+                    words,
+                    l.last_line,
+                    tone,
+                    width,
+                    window,
+                    cx,
+                ));
             } else if l.loading {
-                content = content.child(
-                    col()
-                        .mx(px(16.))
-                        .mb(px(16.))
-                        .p(px(16.))
-                        .flex_none()
-                        .gap(px(14.))
-                        .rounded(px(8.))
-                        .bg(rgb(0x202020))
-                        .child(skeleton::line(0.5, 15.))
-                        .child(skeleton::line(0.85, 16.))
-                        .child(skeleton::line(0.65, 16.)),
-                );
+                content = content.child(lyric::preview_loading(width));
             }
         }
         if let Some(card) = self.live.as_ref().and_then(|l| l.card.as_ref()) {
@@ -361,7 +364,7 @@ impl Spot {
                     .tooltip(|_, cx| cx.new(|_| Tip(tr::expand())).into()),
             );
         let weak = cx.weak_entity();
-        let fade_start = if video.is_some() { height - 200. } else { 0. };
+        let fade_start = if has_video { height - 200. } else { 0. };
         let view = viewport(Pane::Now, h, cx)
             .group("now-panel")
             .on_children_prepainted(move |bounds, _, cx| {
@@ -377,7 +380,7 @@ impl Spot {
                 }
             })
             .child(content)
-            .when(video.is_some(), |el| {
+            .when(has_video, |el| {
                 el.child(at(0., 96.).child(gradient(180., 0x000000ad, 0x00000000)))
             })
             .when(m.y > fade_start, |el| {

@@ -1,0 +1,22 @@
+// Extended metadata fields absent from librespot-protocol 0.8.
+syntax = "proto3";
+
+message AudioAttributes {
+    double bpm = 1;
+    Key key = 2;
+}
+
+message Key {
+    Camelot camelot = 3;
+}
+
+message Camelot {
+    string value = 1;
+    string color = 2;
+}
+
+message ThreeBandWaveforms {
+    repeated int32 lows = 3;
+    repeated int32 mids = 4;
+    repeated int32 highs = 5;
+}

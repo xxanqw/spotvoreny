@@ -1,4 +1,7 @@
 {
+  "dj-pointer": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 9'><path fill='white' d='M0 0h20c-4 0-8 9-10 9S4 0 0 0Z'/></svg>",
+  "ask-dj": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2' fill='none' stroke-linejoin='round' stroke-linecap='round'><path d='M8 3h8a6 6 0 0 1 6 6v4a6 6 0 0 1-6 6h-5l-6 3v-4a6 6 0 0 1-3-5V9a6 6 0 0 1 6-6Z'/><path d='M8 10v2m4-5v8m4-6v4'/></svg>",
+  "dj-send": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'><path d='M12 20V4m-7 7 7-7 7 7'/></svg>",
   "logout": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2' fill='none' stroke-linejoin='round' stroke-linecap='round'><path d='M10 3H4v18h6M10 12h11m-5-5 5 5-5 5'/></svg>",
   "hide-panel": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2' fill='none' stroke-linejoin='round'><rect x='2.5' y='3' width='19' height='18' rx='1'/><path d='M15 3v18M7 8l4 4-4 4'/></svg>",
   "open-panel": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'><path d='M14 4h6v6m0-6-7 7M10 20H4v-6m0 6 7-7'/></svg>",

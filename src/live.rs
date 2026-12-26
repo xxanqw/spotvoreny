@@ -6,6 +6,25 @@ use serde_json::{Value, json};
 use soloist::{Control, Event, command, with};
 use std::collections::HashMap;
 
+fn context_page(p: &Player, uri: &str, metadata_ready: bool) -> Option<Page> {
+    if uri.is_empty() {
+        return None;
+    }
+    let web = p.prefs.playlists.iter().position(|list| list.uri == uri);
+    if let Some(i) = web
+        && !crate::dj::is_dj(uri)
+        && (!metadata_ready || p.prefs.playlists[i].owner_id != "spotify")
+    {
+        return Some(Page::List(i));
+    }
+    p.catalog
+        .entries
+        .iter()
+        .position(|e| e.item.uri == uri && (e.item.kind.context() || e.item.kind == Kind::Dj))
+        .map(Page::Media)
+        .or_else(|| web.map(Page::List))
+}
+
 #[derive(Clone, Copy)]
 enum DjStart {
     Request,
@@ -22,11 +41,15 @@ pub struct Live {
     adding: bool,
     pub avatar: String,
     pub metadata_ready: bool,
+    pub mix_queue: Vec<Id>,
+    pub mix_busy: std::cell::Cell<bool>,
+    pub mix_retry: Option<std::time::Instant>,
     dj_pending: Option<DjStart>,
     pub issue: Option<auth::SessionIssue>,
     pub retrying: bool,
     dj_narration: bool,
     pub dj_jumping: bool,
+    pub requests: dj::Requests,
     pub busy: bool,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     pub full_lyrics: bool,
@@ -106,11 +129,15 @@ impl Live {
             adding: false,
             avatar: String::new(),
             metadata_ready: false,
+            mix_busy: Default::default(),
+            mix_queue: Vec::new(),
+            mix_retry: None,
             dj_pending: None,
             issue: None,
             retrying: false,
             dj_narration: false,
             dj_jumping: false,
+            requests: Default::default(),
             cancel: None,
             busy: false,
             status: Default::default(),
@@ -187,6 +214,9 @@ impl Live {
             if t.date.is_empty() {
                 t.date = existing.date.clone()
             }
+            if t.release_date.is_empty() {
+                t.release_date = std::mem::take(&mut existing.release_date);
+            }
             if t.image.is_empty() {
                 t.image = existing.image.clone()
             }
@@ -232,6 +262,9 @@ impl Live {
     pub fn dj_timed_out(&mut self, now: std::time::Instant) -> bool {
         if matches!(self.dj_pending, Some(DjStart::Accepted(deadline)) if now >= deadline) {
             self.dj_pending = None;
+            if matches!(self.requests.state, dj::State::Starting(_)) {
+                self.requests.state = dj::State::Error(tr::dj_unconfirmed());
+            }
             self.socket(command("get_state"));
             return true;
         }
@@ -243,6 +276,53 @@ impl Live {
     }
     pub fn dj_speaking(&self) -> bool {
         self.dj_narration && crate::dj::is_dj(&self.status.context)
+    }
+    fn send_prompt(&mut self, text: Option<String>) {
+        self.requests.state = dj::State::Sending;
+        self.request(Request::AskDj(self.status.name.clone(), text));
+    }
+    pub fn load_dj_ideas(&mut self, track: &str) {
+        if self.requests.track == track && !self.requests.ideas.is_empty() {
+            return;
+        }
+        self.requests.track = track.to_owned();
+        self.requests.ideas = dj::default_ideas();
+        self.requests.loading = self.metadata_ready && account::track_id(track).is_some();
+        if self.requests.loading {
+            self.request(Request::DjIdeas(track.to_owned()));
+        }
+    }
+
+    pub fn ask_dj(&mut self, page: Page, player: &Player, text: Option<String>) {
+        if self.requests.busy() {
+            return;
+        }
+        let error = if self.devices.pending.is_some() {
+            tr::switching_device()
+        } else if self.devices.remote.is_some() || !self.status.logged_in {
+            tr::dj_device()
+        } else if !self.metadata_ready {
+            tr::dj_requires_session()
+        } else if self.dj_speaking() {
+            tr::dj_talking()
+        } else if self.dj_pending.is_some() || self.dj_jumping {
+            tr::dj_starting()
+        } else if dj::is_dj(&self.status.context) && self.status.active {
+            self.send_prompt(text);
+            return;
+        } else if let Some(uri) = player.dj_uri(page) {
+            self.requests.state = dj::State::Starting(text);
+            self.dj_pending = Some(DjStart::Request);
+            self.request(Request::PlayDj(
+                page,
+                self.status.name.clone(),
+                uri.to_owned(),
+            ));
+            return;
+        } else {
+            tr::dj_request_failed()
+        };
+        self.requests.state = dj::State::Error(error);
     }
     fn socket(&self, msg: Value) -> bool {
         self.status.logged_in && self.link.socket.try_send(msg).is_ok()
@@ -349,6 +429,7 @@ impl Live {
                 Device::Offline
             };
             if !status.logged_in {
+                self.requests = Default::default();
                 self.pending_liked = None;
                 self.dj_pending = None;
                 self.dj_narration = false;
@@ -422,23 +503,15 @@ impl Live {
             status.context = uri.into();
             if crate::dj::is_dj(uri) {
                 p.upcoming.clear();
-                if let Some(i) = p.catalog.entries.iter().position(|e| e.item.uri == uri) {
-                    p.source = Page::Media(i)
-                }
-            } else if !uri.is_empty()
-                && let Some(i) = p.prefs.playlists.iter().position(|pl| pl.uri == uri)
-            {
-                p.source = Page::List(i)
-            } else if let Some(i) = p
-                .catalog
-                .entries
-                .iter()
-                .position(|e| e.item.uri == uri && e.item.kind.context())
-            {
-                p.source = Page::Media(i);
+            }
+            if let Some(source) = context_page(p, uri, self.metadata_ready) {
+                p.source = source;
             }
         }
-        if crate::dj::is_dj(&status.context) && p.playing {
+        if crate::dj::is_dj(&status.context)
+            && p.playing
+            && (status.active || !matches!(self.requests.state, dj::State::Starting(_)))
+        {
             self.dj_pending = None;
         }
         // A track event can precede its DJ context. Only apply the restriction
@@ -447,6 +520,19 @@ impl Live {
             self.dj_narration = speaking;
         } else if !crate::dj::is_dj(&status.context) && v.get("context").is_some() {
             self.dj_narration = false;
+        }
+        if dj::is_dj(&status.context) {
+            self.requests.observe(&v);
+            if status.active
+                && p.playing
+                && self.devices.pending.is_none()
+                && let dj::State::Starting(text) = &mut self.requests.state
+            {
+                let text = text.take();
+                self.send_prompt(text);
+            }
+        } else if self.dj_pending.is_none() && self.requests.busy() {
+            self.requests.state = dj::State::Error(tr::dj_request_failed());
         }
         if let Some(t) = entity(&v["item"]) {
             let incomplete = p.track().artist.is_empty() || p.track().seconds <= 1;
@@ -547,6 +633,9 @@ impl Spot {
                             }
                             Event::Frame(v) => {
                                 l.frame(v, &mut s.player);
+                                if matches!(s.popup, Some(Popup::Dj(_))) {
+                                    l.load_dj_ideas(&s.player.track().uri);
+                                }
                                 if l.dj_active() {
                                     s.queue = false;
                                     s.queue_selection = None;
@@ -574,6 +663,7 @@ impl Spot {
                                     return;
                                 }
                                 l.dj_pending = None;
+                                l.requests = Default::default();
                                 l.dj_narration = false;
                                 l.status.context.clear();
                                 l.status.active = false;
@@ -632,6 +722,11 @@ impl Spot {
                     .map(|t| l.intern(p, t))
                     .collect();
                 p.catalog.apply(target, offset, batch, tracks);
+                if target == Target::Library
+                    && let Some(source) = context_page(p, &l.status.context, l.metadata_ready)
+                {
+                    p.source = source;
+                }
                 if preview {
                     // Reserve the first page until the authoritative response.
                     // Don't allow pagination against the previous snapshot.
@@ -654,6 +749,30 @@ impl Spot {
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
         match reply {
+            Reply::Mix(rows, complete) => {
+                l.mix_busy.set(false);
+                l.mix_retry =
+                    (!complete).then(|| std::time::Instant::now() + Duration::from_secs(30));
+                p.catalog.mix.extend(rows);
+                if let Some(part) = self.sort.part()
+                    && !l.mix_queue.is_empty()
+                {
+                    while let Some(&id) = l.mix_queue.last() {
+                        if p.tracks
+                            .get(id)
+                            .is_some_and(|t| p.catalog.mix.missing(part, t))
+                        {
+                            break;
+                        }
+                        l.mix_queue.pop();
+                    }
+                    // Apply the new order once, not as each batch comes in.
+                    if l.mix_queue.is_empty() || !complete {
+                        self.selected = None;
+                        self.dirty = true;
+                    }
+                }
+            }
             Reply::Connect(event) => {
                 if let Some(message) = l.device_event(event, p) {
                     self.message(message);
@@ -670,6 +789,31 @@ impl Spot {
                     if entry.item.subtitle.is_empty() {
                         entry.item.subtitle = stats;
                     }
+                }
+            }
+            Reply::Tuned(n, uri, result) => {
+                let Some(e) = p.catalog.entries.get_mut(n) else {
+                    return;
+                };
+                if !e.details.tuning || e.item.uri != uri {
+                    return;
+                }
+                e.details.tuning = false;
+                if let Some(mut batch) = result {
+                    if let Some(info) = batch.playlist.as_mut() {
+                        info.saves = e.details.playlist.as_ref().and_then(|old| old.saves);
+                    }
+                    let tracks = std::mem::take(&mut batch.tracks)
+                        .into_iter()
+                        .map(|t| l.intern(p, t))
+                        .collect();
+                    p.catalog.apply(Target::Detail(n), 0, batch, tracks);
+                    if self.page == Page::Media(n) {
+                        self.controls_motion.reset();
+                        self.invalidate();
+                    }
+                } else if self.page == Page::Media(n) {
+                    self.message(tr::tune_failed());
                 }
             }
             Reply::Preview(target, batch) => self.catalog_reply(target, 0, Ok(batch), true),
@@ -747,11 +891,15 @@ impl Spot {
                 self.message(tr::session_ready());
             }
             Reply::Profile(identity, connected) => {
+                l.requests = Default::default();
+                self.dj_input.update(cx, |f, _| f.reset());
                 l.devices = Default::default();
                 l.issue = None;
                 l.retrying = false;
                 l.dj_pending = None;
                 l.metadata_ready = connected;
+                l.mix_busy.set(false);
+                l.mix_retry = None;
                 if !l.profile.is_empty() {
                     l.full_lyrics = false;
                     l.side_lyrics = false;
@@ -820,6 +968,8 @@ impl Spot {
                 }
             }
             Reply::LoggedOut => {
+                l.requests = Default::default();
+                self.dj_input.update(cx, |f, _| f.reset());
                 l.devices = Default::default();
                 l.issue = None;
                 l.retrying = false;
@@ -834,6 +984,7 @@ impl Spot {
                 l.profile.clear();
                 l.avatar.clear();
                 l.metadata_ready = false;
+                l.mix_queue.clear();
                 l.loading_library = false;
                 l.loading_recent = false;
                 l.loading_list = None;
@@ -934,22 +1085,8 @@ impl Spot {
                 }
                 p.prefs.playlists.extend(lists);
                 self.dirty = true;
-                if crate::dj::is_dj(&l.status.context) {
-                    if let Some(i) = p
-                        .catalog
-                        .entries
-                        .iter()
-                        .position(|e| e.item.uri == l.status.context)
-                    {
-                        p.source = Page::Media(i)
-                    }
-                } else if let Some(i) = p
-                    .prefs
-                    .playlists
-                    .iter()
-                    .position(|list| list.uri == l.status.context)
-                {
-                    p.source = Page::List(i)
+                if let Some(source) = context_page(p, &l.status.context, l.metadata_ready) {
+                    p.source = source;
                 }
             }
             Reply::Tracks(collection, offset, tracks, done) => {
@@ -1128,6 +1265,22 @@ impl Spot {
                     l.artist_loading = false;
                 }
             }
+            Reply::DjIdeas(track, ideas) => {
+                if l.requests.track == track {
+                    l.requests.loading = false;
+                    if !ideas.is_empty() {
+                        l.requests.ideas = ideas;
+                    }
+                }
+            }
+            Reply::DjSent(result) => {
+                l.requests.submitted(result);
+                if let Err(message) = result
+                    && !matches!(self.popup, Some(Popup::Dj(_)))
+                {
+                    self.message(message);
+                }
+            }
             Reply::DjJumped(accepted) => {
                 l.dj_jumping = false;
                 if !accepted && l.dj_active() {
@@ -1156,6 +1309,9 @@ impl Spot {
                 }
             }
             Reply::PlaybackError(msg) => {
+                if matches!(l.requests.state, dj::State::Starting(_)) {
+                    l.requests.state = dj::State::Error(msg);
+                }
                 if l.dj_pending.is_some() && !crate::dj::is_dj(&l.status.context) {
                     l.socket(command("get_queue"));
                 }
@@ -1468,7 +1624,11 @@ impl Spot {
                 self.popup = Some(Popup::Device)
             }
             DjJump => {
-                if l.dj_pending.is_some() || l.dj_jumping || !crate::dj::is_dj(&l.status.context) {
+                if l.dj_pending.is_some()
+                    || l.dj_jumping
+                    || l.requests.busy()
+                    || !crate::dj::is_dj(&l.status.context)
+                {
                     return true;
                 }
                 if remote {
@@ -1508,6 +1668,25 @@ impl Spot {
                         self.rows.as_slice(),
                         self.filter_open || self.sort != model::Sort::Custom || self.desc,
                     ),
+                };
+                let filtered;
+                let (rows, custom) = if let Page::Media(n) = page
+                    && !p.prefs.settings.hidden_tracks.is_empty()
+                    && let Some(hidden) = p
+                        .prefs
+                        .settings
+                        .hidden_tracks
+                        .get(&format!("{}/{}", l.user_id, p.catalog.entries[n].item.uri))
+                    && !hidden.is_empty()
+                {
+                    filtered = rows
+                        .iter()
+                        .copied()
+                        .filter(|&id| !hidden.contains(&p.tracks[id].uri))
+                        .collect::<Vec<_>>();
+                    (filtered.as_slice(), true)
+                } else {
+                    (rows, custom)
                 };
                 if let PlayFrom(_, _) = cmd
                     && let Some(dj) = p.dj_uri(page).map(str::to_owned)
@@ -2558,6 +2737,33 @@ mod tests {
         });
     }
     #[test]
+    fn dj_request_starts_once_then_waits_for_the_active_device() {
+        let (mut l, _, jobs) = mock();
+        let mut p = Player::empty();
+        l.metadata_ready = true;
+        l.status.logged_in = true;
+        l.status.name = "Soloist".into();
+        let page = Page::Media(p.catalog.add(crate::Item {
+            kind: crate::Kind::Dj,
+            name: "DJ".into(),
+            uri: crate::dj::DJ.into(),
+            image: String::new(),
+            art: 0,
+            subtitle: String::new(),
+        }));
+        l.ask_dj(page, &p, Some("rock".into()));
+        assert!(matches!(jobs.try_recv(), Ok(Request::PlayDj(p, _, _)) if p == page));
+        l.frame(
+            json!({"context":{"uri":crate::dj::DJ},"status":"playing","is_active":false}),
+            &mut p,
+        );
+        assert!(jobs.is_empty());
+        l.frame(json!({"is_active":true}), &mut p);
+        l.frame(json!({"is_active":true}), &mut p);
+        assert!(matches!(jobs.try_recv(), Ok(Request::AskDj(_, Some(text))) if text=="rock"));
+        assert!(jobs.is_empty());
+    }
+    #[test]
     fn dj_waits_for_playback_or_reports_timeout() {
         use super::DjStart;
         let (mut l, commands, _) = mock();
@@ -2631,14 +2837,66 @@ mod tests {
         };
         let play = cx.debug_bounds("play").unwrap().center();
         assert!(cx.debug_bounds("shuffle").is_none());
-        let next = cx.debug_bounds("next").unwrap().center();
-        cx.simulate_click(
-            point(play.x - 2. * (next.x - play.x), play.y),
-            Modifiers::default(),
+        assert!(cx.debug_bounds("dj-ask").is_none());
+        click(cx, "dj-jump");
+        let check_anchor = |cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds("dj-jump").unwrap();
+            let panel = cx.debug_bounds("dj-panel").unwrap();
+            assert!((panel.center().x - button.center().x).abs() <= px(1.));
+            assert!(
+                panel.bottom() <= button.top() && panel.top() > px(0.),
+                "panel {panel:?}, trigger {button:?}"
+            );
+            assert!(panel.size.width < px(400.));
+        };
+        check_anchor(cx);
+        assert!(matches!(jobs.try_recv(), Ok(Request::DjIdeas(track)) if track == URI));
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::DjIdeas(URI.into(), vec!["Stadium rock".into()]), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(size(px(760.), px(490.)));
+        cx.run_until_parked();
+        check_anchor(cx);
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        click(cx, "dj-jump");
+        assert!(spot.read_with(cx, |s, _| s.popup.is_none()));
+        click(cx, "dj-jump");
+        click(cx, "next");
+        assert_eq!(commands.try_recv().unwrap(), command("skip_next"));
+        assert!(spot.read_with(cx, |s, _| s.popup.is_none()));
+        click(cx, "dj-jump");
+        click(cx, "dj-idea-0");
+        assert!(spot.read_with(cx, |s, cx| s.dj_input.read(cx).content == "Stadium rock"));
+        assert!(jobs.is_empty());
+        cx.simulate_keystrokes("enter enter");
+        cx.run_until_parked();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Request::AskDj(device, Some(text))) if device=="Soloist" && text=="Stadium rock")
         );
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::DjSent(Err("offline")), cx);
+            assert_eq!(s.dj_input.read(cx).content, "Stadium rock");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "dj-pick");
+        assert!(matches!(jobs.try_recv(), Ok(Request::AskDj(_, None))));
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::DjSent(Ok(())), cx);
+            let l = s.live.as_mut().unwrap();
+            l.frame(json!({"type":"queue_changed","upcoming":[{"item":{"metadata":{"idj_request_id":"abc"}}}]}), &mut s.player);
+            assert!(matches!(l.requests.state, crate::dj::State::Applied));
+            cx.notify();
+        });
+        cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(commands.is_empty());
         click(cx, "dj-jump");
+        click(cx, "dj-change");
         click(cx, "dj-jump");
         assert!(matches!(jobs.try_recv(), Ok(Request::JumpDj(name)) if name=="Soloist"));
         assert!(commands.is_empty() && jobs.is_empty());
@@ -2678,6 +2936,7 @@ mod tests {
             assert_eq!(commands.try_recv().unwrap(), command(name));
         }
         click(cx, "dj-jump");
+        click(cx, "dj-change");
         assert!(matches!(jobs.try_recv(), Ok(Request::JumpDj(_))));
         spot.update(cx, |s, cx| {
             let l = s.live.as_mut().unwrap();
@@ -2892,6 +3151,133 @@ mod tests {
     }
 
     #[gpui::test]
+    fn playlist_banner_controls_preview_and_local_hiding(cx: &mut TestAppContext) {
+        use crate::{
+            Item, Kind, Target,
+            catalog::Batch,
+            playlist::{Control, Info},
+        };
+        let (mut l, _, jobs) = mock();
+        l.profile = "Listener".into();
+        l.user_id = "user".into();
+        l.metadata_ready = true;
+        let uri = "spotify:playlist:1111111111111111111111";
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.instant_scroll = true;
+            for (id, t) in p.tracks.iter_mut().enumerate() {
+                t.uri = format!("spotify:track:{id:022}");
+            }
+            let n = p.catalog.add(Item {
+                kind: Kind::Playlist,
+                uri: uri.into(),
+                name: "Recommendations".into(),
+                subtitle: "Spotify".into(),
+                image: String::new(),
+                art: 0,
+            });
+            p.prefs.playlists.truncate(1);
+            p.prefs.playlists[0].owner_id = "spotify".into();
+            p.prefs.playlists[0].uri = uri.into();
+            p.catalog.saved.loaded = true;
+            p.catalog.set_saved(n, true);
+            assert_eq!(super::context_page(&p, uri, false), Some(Page::List(0)));
+            l.frame(
+                json!({"type":"context_changed","context":{"uri":uri}}),
+                &mut p,
+            );
+            assert_eq!(p.source, Page::Media(n));
+            assert!(
+                p.catalog
+                    .library(&p.prefs.playlists)
+                    .contains(&(p.source, false))
+            );
+            p.catalog.set_saved(n, false);
+            assert_eq!(
+                p.catalog.library(&p.prefs.playlists),
+                [(Page::Liked, false)]
+            );
+            let info = Info {
+                spotify: true,
+                personalized: true,
+                total: 50,
+                reset: Some("reset".into()),
+                controls: (0..10)
+                    .map(|i| Control {
+                        label: format!("More recommendations {i}"),
+                        signal: i.to_string(),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            p.catalog.apply(
+                Target::Detail(n),
+                0,
+                Batch {
+                    banner: "https://i.scdn.co/mock".into(),
+                    description: "Playlist description".into(),
+                    playlist: Some(Box::new(info)),
+                    ..Default::default()
+                },
+                (0..50).map(|i| i % 20).collect(),
+            );
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(l);
+            s.page = Page::Media(n);
+            s
+        });
+        cx.simulate_resize(size(px(1410.), px(860.)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, name: &'static str| {
+            let pos = cx
+                .debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .center();
+            cx.simulate_mouse_move(pos, None, Modifiers::default());
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let banner = cx.debug_bounds("playlist-banner").unwrap();
+        assert!(banner.size.height > px(280.));
+        assert!(cx.debug_bounds("playlist-square").is_none());
+        click(cx, "playlist-preview");
+        click(cx, "preview-right");
+        assert!(spot.read_with(cx, |s, _| s.popup == Some(crate::Popup::PlaylistPreview(1))));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        click(cx, "mix-next");
+        assert!(spot.read_with(cx, |s, _| s.controls_motion.y > 0.));
+        click(cx, "mix-prev");
+        let _ = jobs.drain().count();
+        click(cx, "mix-control-0");
+        let Request::Tune(n, _, signal) = jobs.try_recv().expect("control sent") else {
+            panic!("expected recommendation request")
+        };
+        assert_eq!(signal, "0");
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::Tuned(n, uri.to_string(), None), cx);
+            assert!(!s.player.catalog.entries[n].details.tuning);
+            assert_eq!(s.rows.len(), 50);
+            cx.notify()
+        });
+        cx.run_until_parked();
+        click(cx, "hide-track-0");
+        assert!(spot.read_with(cx, |s, _| !s.rows.contains(&0)));
+        click(cx, "list-options");
+        click(cx, "option-0");
+        assert!(spot.read_with(cx, |s, _| s.rows.contains(&0)
+            && s.hidden_tracks(n).is_none()));
+        cx.simulate_event(ScrollWheelEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            position: banner.center(),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let pinned = cx.debug_bounds("playlist-pinned").unwrap();
+        assert!(cx.debug_bounds("column-cell-Title").unwrap().top() >= pinned.bottom());
+    }
+
+    #[gpui::test]
     fn save_and_share_spotify_playlist(cx: &mut TestAppContext) {
         let (mut l, commands, jobs) = mock();
         l.profile = "Test".into();
@@ -2947,7 +3333,8 @@ mod tests {
         assert!(spot.read_with(cx, |s, _| s.library_order
             == [(Page::Liked, false), (Page::Media(0), false)]));
         click(cx, "pin-0");
-        click(cx, "share-media");
+        click(cx, "list-options");
+        click(cx, "copy-link");
         assert_eq!(
             cx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text()))
                 .as_deref(),
@@ -3060,6 +3447,7 @@ mod tests {
         cx.run_until_parked();
         assert!(matches!(jobs.try_recv(), Ok(Request::Artist(..))));
         assert!(matches!(jobs.try_recv(), Ok(Request::Lyrics(..))));
+        let card = cx.debug_bounds("preview-card").unwrap();
         let click = |cx: &mut VisualTestContext, id: &'static str| {
             let pos = cx
                 .debug_bounds(id)
@@ -3074,7 +3462,16 @@ mod tests {
                     URI.into(),
                     Ok(Some(account::Words {
                         colors: None,
-                        lines: (0..12).map(|i| (i * 1000, i.to_string())).collect(),
+                        lines: (0..12)
+                            .map(|i| {
+                                let text = if i >= 7 {
+                                    "Long preview text that wraps to another line".to_string()
+                                } else {
+                                    i.to_string()
+                                };
+                                (i * 1000, text)
+                            })
+                            .collect(),
                         synced: true,
                         provider: "test".into(),
                     })),
@@ -3093,12 +3490,17 @@ mod tests {
             assert!(cx.debug_bounds(id).is_some());
         }
         assert!(cx.debug_bounds("preview-line-6").is_none());
+        assert_eq!(cx.debug_bounds("preview-card").unwrap(), card);
+        let short = cx.debug_bounds("preview-line-4").unwrap();
         spot.update(cx, |s, cx| {
             s.live.as_mut().unwrap().status.clock = Some((std::time::Instant::now(), 8.2, 1.));
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("preview-line-8").is_some());
+        assert_eq!(cx.debug_bounds("preview-card").unwrap(), card);
+        let wrapped = cx.debug_bounds("preview-line-8").unwrap();
+        assert!(wrapped.size.height > short.size.height);
+        assert_eq!(wrapped.center().y, short.center().y);
         click(cx, "expand-preview");
         assert!(
             cx.debug_bounds("lyrics-panel").is_some() && cx.debug_bounds("home-feed").is_some()
@@ -3518,18 +3920,156 @@ mod tests {
     }
 
     #[gpui::test]
-    fn column_headers_scroll_and_sort_across_the_whole_cell(cx: &mut TestAppContext) {
+    fn mix_loads_only_visible_tracks_and_shares_bpm_and_key(cx: &mut TestAppContext) {
+        use crate::mix::{Attributes, Column, Data, Part};
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        live.profile = "test".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            for (i, t) in p.tracks.iter_mut().enumerate() {
+                t.uri = format!("spotify:track:{i:022}")
+            }
+            p.prefs.playlists[0].tracks = (0..100).map(|i| (i / 2) % p.tracks.len()).collect();
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(1920.), px(860.)));
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.columns.toggle(Column::Key);
+            s.player.prefs.settings.columns.toggle(Column::Bpm);
+            cx.notify()
+        });
+        cx.run_until_parked();
+        let Request::Mix(request) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(request.part, Part::Attributes);
+        assert!((1..10).contains(&request.uris.len()));
+        let mut ids = request.uris.clone();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), request.uris.len());
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::Mix(
+                    ids.into_iter()
+                        .map(|u| (u, Data::Attributes(Attributes::default())))
+                        .collect(),
+                    true,
+                ),
+                cx,
+            );
+            cx.notify()
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            s.player.prefs.settings.columns.toggle(Column::Waveform);
+            cx.notify()
+        });
+        cx.run_until_parked();
+        let Request::Mix(request) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(request.part, Part::Waveform);
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::Mix(
+                    request
+                        .uris
+                        .into_iter()
+                        .map(|u| (u, Data::Waveform(vec![[225, 136, 51]; 180])))
+                        .collect(),
+                    true,
+                ),
+                cx,
+            );
+            cx.notify()
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+    }
+
+    #[gpui::test]
+    fn bpm_sort_waits_for_all_batches_without_loading_other_columns(cx: &mut TestAppContext) {
+        use crate::mix::{Attributes, Column, Data, Part};
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        live.profile = "test".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            p.prefs.settings.columns.toggle(Column::Bpm);
+            p.tracks = (0..60)
+                .map(|id| Track {
+                    uri: format!("spotify:track:{id:022}"),
+                    title: id.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            p.prefs.playlists[0].tracks = (0..60).collect();
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(1640.), px(860.)));
+        cx.run_until_parked();
+        let header = cx.debug_bounds("column-Bpm").unwrap();
+        cx.simulate_click(header.center(), Modifiers::default());
+        cx.run_until_parked();
+        let mut seen = std::collections::HashSet::new();
+        while let Ok(job) = jobs.try_recv() {
+            let Request::Mix(job) = job else { panic!() };
+            assert_eq!(job.part, Part::Attributes);
+            assert!((1..=crate::mix::BATCH_SIZE).contains(&job.uris.len()));
+            let rows = job
+                .uris
+                .into_iter()
+                .map(|uri| {
+                    assert!(seen.insert(uri.clone()));
+                    let id = account::track_id(&uri).unwrap().parse::<u16>().unwrap();
+                    (
+                        uri,
+                        Data::Attributes(Attributes {
+                            bpm: Some(150 - id),
+                            key: None,
+                        }),
+                    )
+                })
+                .collect();
+            spot.update(cx, |s, cx| {
+                s.reply(Reply::Mix(rows, true), cx);
+                cx.notify()
+            });
+            cx.run_until_parked();
+            if seen.len() < 60 {
+                assert_eq!(spot.read_with(cx, |s, _| s.rows[0]), 0)
+            }
+        }
+        assert_eq!(seen.len(), 60);
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.rows, (0..60).rev().collect::<Vec<_>>())
+        });
+    }
+
+    #[gpui::test]
+    fn headers_scroll_across_the_cell_but_sort_only_on_the_label(cx: &mut TestAppContext) {
         use crate::model::Sort;
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
         cx.simulate_resize(size(px(1840.), px(860.)));
         cx.run_until_parked();
-        for (column, sort) in [
-            ("column-Title", Sort::Title),
-            ("column-Album", Sort::Album),
-            ("column-Date", Sort::Date),
-            ("column-Duration", Sort::Duration),
+        for (cell, column, sort) in [
+            ("column-cell-Title", "column-Title", Sort::Title),
+            ("column-cell-Album", "column-Album", Sort::Album),
+            ("column-cell-Date", "column-Date", Sort::Date),
+            ("column-cell-Duration", "column-Duration", Sort::Duration),
         ] {
-            let bounds = cx.debug_bounds(column).unwrap();
+            let bounds = cx.debug_bounds(cell).unwrap();
             assert!(bounds.size.height >= px(43.));
             let pos = point(bounds.right() - px(4.), bounds.top() + px(4.));
             cx.simulate_event(ScrollWheelEvent {
@@ -3538,7 +4078,7 @@ mod tests {
                 ..Default::default()
             });
             cx.run_until_parked();
-            let pinned = cx.debug_bounds(column).unwrap();
+            let pinned = cx.debug_bounds(cell).unwrap();
             assert!(pinned.top() < bounds.top());
             let corner = point(pinned.right() - px(4.), pinned.bottom() - px(4.));
             cx.simulate_event(ScrollWheelEvent {
@@ -3548,7 +4088,26 @@ mod tests {
             });
             cx.run_until_parked();
             spot.read_with(cx, |s, _| assert_eq!(s.motion[0].y, 525.));
+            let previous = spot.read_with(cx, |s, _| s.sort);
             cx.simulate_click(corner, Modifiers::default());
+            cx.run_until_parked();
+            spot.read_with(cx, |s, _| {
+                assert_eq!(s.sort, previous);
+                assert_eq!(s.motion[0].y, 525.);
+            });
+            let label = cx.debug_bounds(column).unwrap();
+            assert!(label.size.height < px(22.) && label.size.width < pinned.size.width);
+            cx.simulate_mouse_move(label.center(), None, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds(column).unwrap(), label);
+            if sort != Sort::Duration {
+                assert!(
+                    cx.debug_bounds("highlighted-sort")
+                        .unwrap()
+                        .contains(&label.center())
+                );
+            }
+            cx.simulate_click(label.center(), Modifiers::default());
             cx.run_until_parked();
             spot.read_with(cx, |s, _| {
                 assert_eq!(s.sort, sort);

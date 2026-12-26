@@ -308,3 +308,17 @@ fn preview_expired_first_page_only_while_recent() {
         assert_eq!(shown.as_deref(), preview.then_some("cached"));
     }
 }
+
+#[test]
+fn playlist_details_are_scoped_by_account_and_extension() {
+    use crate::mix::{Data, Part};
+    let temp = tempfile::tempdir().unwrap();
+    let first = open(&temp, "one").store;
+    let uri = format!("spotify:track:{ID}");
+    first.save_mix(Part::Waveform, &uri, &Data::Waveform(vec![[5, 9, 10]]));
+    assert!(
+        matches!(open(&temp,"one").store.mix(Part::Waveform,&uri),Some(Data::Waveform(v)) if v==[[5,9,10]])
+    );
+    assert!(first.mix(Part::Attributes, &uri).is_none());
+    assert!(open(&temp, "two").store.mix(Part::Waveform, &uri).is_none());
+}

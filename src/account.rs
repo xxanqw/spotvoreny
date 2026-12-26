@@ -27,6 +27,8 @@ pub enum Collection {
     List(String),
 }
 pub enum Request {
+    Tune(usize, Item, String),
+    Mix(crate::mix::Request),
     Connect(crate::connect::Job),
     Discover(Target, usize, Option<Item>),
     SaveItem(usize, Item, bool),
@@ -48,6 +50,8 @@ pub enum Request {
     Play(Page, String, Value),
     PlayDj(Page, String, String),
     JumpDj(String),
+    AskDj(String, Option<String>),
+    DjIdeas(String),
     Session(tokio::sync::oneshot::Receiver<()>),
     Reauthorize(tokio::sync::oneshot::Receiver<()>),
 }
@@ -112,6 +116,8 @@ pub fn profile_url(id: &str) -> Option<reqwest::Url> {
 }
 
 pub enum Reply {
+    Tuned(usize, String, Option<Batch>),
+    Mix(crate::mix::Rows, bool),
     Connect(crate::connect::Event),
     Preview(Target, Batch),
     Discover(Target, usize, Result<Batch, LoadError>),
@@ -144,6 +150,8 @@ pub enum Reply {
     Lyrics(String, Result<Option<Words>, &'static str>),
     Playing(Page),
     DjJumped(bool),
+    DjSent(Result<(), &'static str>),
+    DjIdeas(String, Vec<String>),
     PlaybackError(&'static str),
 }
 pub fn string(v: &Value) -> String {
@@ -219,6 +227,7 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
             .take(10)
             .collect(),
         seconds: (obj["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1) as u32,
+        release_date: string(&obj["album"]["release_date"]),
         art: 0,
     })
 }
@@ -271,7 +280,7 @@ impl Request {
     fn lane(&self) -> Option<Lane> {
         use Request::*;
         Some(match self {
-            Play(..) | PlayDj(..) | JumpDj(..) | Connect(_) => Lane::Player,
+            Play(..) | PlayDj(..) | JumpDj(..) | AskDj(..) | Connect(_) => Lane::Player,
             Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
             Like(..) => Lane::Collection(Collection::Liked),
             Edit(..) | Add(_, AddTo::New(_)) => Lane::Collection(Collection::Library),
@@ -580,7 +589,10 @@ impl Account {
     async fn dispatch(&mut self, job: Request) {
         let lane = job.lane();
         let worker = match &job {
-            Request::PlayDj(..) | Request::JumpDj(..) => &self.dj_worker,
+            Request::PlayDj(..)
+            | Request::JumpDj(..)
+            | Request::AskDj(..)
+            | Request::DjIdeas(..) => &self.dj_worker,
             _ => &self.artist_worker,
         }
         .clone();
@@ -641,12 +653,16 @@ impl Api {
             return None;
         }
         let failed = match &job {
+            Request::Tune(n, item, _) => Some(Reply::Tuned(*n, item.uri.clone(), None)),
+            Request::Mix(_) => Some(Reply::Mix(vec![], false)),
             Request::Discover(target, offset, _) => {
                 Some(Reply::Discover(*target, *offset, Err(LoadError::Access)))
             }
             Request::Resolve(uri) => Some(Reply::Resolved(uri.clone(), None)),
             Request::SaveItem(n, item, _) => Some(Reply::SavedItem(*n, item.uri.clone(), None)),
             Request::JumpDj(_) => Some(Reply::DjJumped(false)),
+            Request::AskDj(..) => Some(Reply::DjSent(Err(tr::dj_request_failed()))),
+            Request::DjIdeas(uri) => Some(Reply::DjIdeas(uri.clone(), vec![])),
             Request::Artist(uri, _) => Some(Reply::Artist(uri.clone(), Card::default())),
             _ => None,
         };
@@ -759,14 +775,19 @@ impl Api {
         );
         *slot = Some(worker.map_err(|_| tr::dj_failed())?);
         let devices = devices.map_err(|_| tr::devices_failed())?;
-        let id = soloist_id(&devices, device, matches!(action, crate::dj::Action::Jump))?;
+        let starting = matches!(action, crate::dj::Action::Start(_));
+        let id = soloist_id(&devices, device, !starting)?;
         let mut worker = slot.take().expect("connected DJ worker");
         let accepted = worker
             .dj(id.to_owned(), action)
             .await
             .map_err(|_| tr::dj_timeout())?;
         *slot = Some(worker);
-        accepted.then_some(()).ok_or(tr::dj_start_failed())
+        accepted.then_some(()).ok_or(if starting {
+            tr::dj_start_failed()
+        } else {
+            tr::dj_request_failed()
+        })
     }
 
     async fn process(&self, job: Request) -> Result<Option<Request>> {
@@ -778,6 +799,46 @@ impl Api {
         };
         let mut next = None;
         let reply = match job {
+            Tune(n, item, signal) => {
+                let credentials = self
+                    .credentials
+                    .as_ref()
+                    .context("missing streaming grant")?;
+                let data = self
+                    .catalog
+                    .tune(credentials, item.uri.clone(), signal)
+                    .await?;
+                if let Some((key, _)) = Store::catalog_key(Target::Detail(n), 0, Some(&item)) {
+                    self.cache().store.save_home(&key, &data);
+                }
+                Reply::Tuned(n, item.uri, Some(data))
+            }
+            Mix(mut job) => {
+                let store = self.cache().store.clone();
+                let mut rows = Vec::new();
+                let total = job.uris.len();
+                let part = job.part;
+                job.uris.retain(|uri| {
+                    if let Some(data) = store.mix(part, uri) {
+                        rows.push((uri.clone(), data));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !job.uris.is_empty()
+                    && let Some(auth) = &self.credentials
+                    && let Ok(fresh) = self.catalog.mix(auth, job).await
+                {
+                    for (uri, data) in &fresh {
+                        store.save_mix(part, uri, data);
+                    }
+                    rows.extend(fresh);
+                }
+                let complete = rows.len() == total;
+                let _ = self.events.send(Reply::Mix(rows, complete));
+                return Ok(None);
+            }
             Discover(target, offset, item) => {
                 let store = self.cache().store.clone();
                 let key = Store::catalog_key(target, offset, item.as_ref());
@@ -1019,6 +1080,20 @@ impl Api {
             }
             JumpDj(device) => {
                 Reply::DjJumped(self.send_dj(&device, crate::dj::Action::Jump).await.is_ok())
+            }
+            AskDj(device, text) => {
+                Reply::DjSent(self.send_dj(&device, crate::dj::Action::Prompt(text)).await)
+            }
+            DjIdeas(uri) => {
+                let credentials = self
+                    .credentials
+                    .as_ref()
+                    .context("missing streaming grant")?;
+                let mut slot = self.worker.try_lock().context("DJ busy")?;
+                let mut worker = take_worker(&mut slot, credentials).await?;
+                let ideas = worker.dj_ideas(uri.clone()).await?;
+                *slot = Some(worker);
+                Reply::DjIdeas(uri, ideas)
             }
             _ => unreachable!(),
         };

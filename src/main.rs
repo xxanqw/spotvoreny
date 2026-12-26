@@ -16,7 +16,9 @@ mod account;
 mod assets;
 mod engine;
 mod input;
+mod mix;
 mod model;
+mod playlist;
 mod release;
 mod scroll;
 mod search;
@@ -25,6 +27,9 @@ use share::Link;
 mod soloist;
 mod ui;
 mod visualizer;
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/wire/mod.rs"));
+}
 use gpui::{prelude::*, *};
 use input::TextInput;
 use model::*;
@@ -33,11 +38,14 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Popup {
+    Dj(Page),
+    PlaylistPreview(usize),
     Photo(usize),
     Description(Page),
     Profile,
     Device,
     Sort,
+    Columns,
     Track(Id),
     Media(Page),
     List,
@@ -117,6 +125,9 @@ enum Command {
     LoadMore(Target),
     HomeFilter(ui::HomeFilter),
     ExpandShelf(usize),
+    Tune(usize),
+    HideInPlaylist(Id),
+    RestoreHidden(usize),
     SaveItem(usize),
     CopyLink(Link),
     OpenProfile,
@@ -149,6 +160,8 @@ enum Command {
     RetryLyrics,
     Next,
     DjJump,
+    DjIdea(usize),
+    DjSend(bool),
     Prev,
     Shuffle,
     Repeat,
@@ -166,6 +179,7 @@ enum Command {
     Dense,
     Filter,
     Sort(Sort),
+    ToggleColumn(mix::Column),
     Submit,
     AppendList,
 }
@@ -253,6 +267,7 @@ struct Spot {
     search_delay: Option<Task<()>>,
     filter: Entity<TextInput>,
     editor: Entity<TextInput>,
+    dj_input: Entity<TextInput>,
     filter_open: bool,
     sort: Sort,
     desc: bool,
@@ -280,6 +295,7 @@ struct Spot {
     drag_scroll: Option<(Pane, Pixels, f32)>,
     library_filter: LibraryFilter,
     filter_motion: Motion,
+    controls_motion: Motion,
     library_order: Vec<(Page, bool)>,
     filtered_library: Vec<(Page, bool)>,
     profile_order: Vec<(Page, bool)>,
@@ -298,6 +314,16 @@ impl Spot {
         let search = cx.new(|cx| TextInput::new(tr::search_prompt, cx));
         let filter = cx.new(|cx| TextInput::new(tr::find_track, cx));
         let editor = cx.new(|cx| TextInput::new(tr::playlist_name, cx));
+        let dj_input = cx.new(|cx| TextInput::new(tr::dj_prompt, cx));
+        cx.subscribe(&dj_input, |s, _, _: &input::TextChanged, cx| {
+            if let Some(l) = &mut s.live
+                && !l.requests.busy()
+            {
+                l.requests.state = dj::State::Idle;
+            }
+            cx.notify();
+        })
+        .detach();
         cx.on_focus(&search.focus_handle(cx), window, |s, _, cx| {
             if s.page != Page::Search {
                 s.large = false;
@@ -331,6 +357,7 @@ impl Spot {
             search_delay: None,
             filter,
             editor,
+            dj_input,
             filter_open: false,
             sort: Sort::Custom,
             desc: false,
@@ -358,6 +385,7 @@ impl Spot {
             drag_scroll: None,
             library_filter: LibraryFilter::All,
             filter_motion: Default::default(),
+            controls_motion: Default::default(),
             library_order: vec![],
             filtered_library: vec![],
             profile_order: vec![],
@@ -381,6 +409,10 @@ impl Spot {
                         let now = std::time::Instant::now();
                         if let Some(l) = s.live.as_mut() {
                             l.poll_device(now);
+                            if matches!(l.requests.state, dj::State::Sent(until) if now >= until) {
+                                l.requests.state = dj::State::Error(tr::dj_no_confirmation());
+                                cx.notify();
+                            }
                             if l.status.check_stall(now) {
                                 cx.notify();
                             }
@@ -491,6 +523,22 @@ impl Spot {
                 }));
         }
         self.rows = self.visible(cx);
+        if matches!(self.popup, Some(Popup::PlaylistPreview(i)) if i >= self.rows.len()) {
+            self.popup = None;
+        }
+        if let Some(l) = &mut self.live {
+            l.mix_queue.clear();
+            if let Some(part) = self.sort.part() {
+                let mut seen = std::collections::HashSet::new();
+                l.mix_queue
+                    .extend(self.rows.iter().rev().copied().filter(|&id| {
+                        let t = &self.player.tracks[id];
+                        self.player.catalog.mix.missing(part, t)
+                            && account::track_id(&t.uri).is_some()
+                            && seen.insert(&t.uri)
+                    }));
+            }
+        }
         self.total = self
             .rows
             .iter()
@@ -531,6 +579,10 @@ impl Spot {
     }
     fn save(&mut self) {
         self.dirty = true;
+        // Simulated UI actions must never overwrite the desktop user's preferences.
+        if cfg!(test) {
+            return;
+        }
         let result = if self.live.is_some() {
             self.player.prefs.settings.save()
         } else {
@@ -555,7 +607,24 @@ impl Spot {
         if self.live.is_some() && self.page == Page::Library {
             return vec![];
         }
-        self.player.ids(self.page, term, self.sort, self.desc)
+        let mut rows = self.player.ids(self.page, term, self.sort, self.desc);
+        if let Page::Media(n) = self.page
+            && let Some(hidden) = self.hidden_tracks(n)
+        {
+            rows.retain(|&id| !hidden.contains(&self.player.tracks[id].uri));
+        }
+        rows
+    }
+    fn hidden_key(&self, n: usize) -> String {
+        let user = self.live.as_ref().map_or("demo", |l| l.user_id.as_str());
+        format!("{user}/{}", self.player.catalog.entries[n].item.uri)
+    }
+    fn hidden_tracks(&self, n: usize) -> Option<&std::collections::HashSet<String>> {
+        let hidden = &self.player.prefs.settings.hidden_tracks;
+        if hidden.is_empty() {
+            return None;
+        }
+        hidden.get(&self.hidden_key(n))
     }
     fn page_title(&self, page: Page) -> &str {
         match page {
@@ -587,6 +656,26 @@ impl Spot {
         if to == Page::Settings && self.page != to {
             self.settings_tab = Default::default();
         }
+        // A Spotify playlist can arrive through either library API. Use the
+        // same metadata and track snapshot as its home/search card.
+        let to = if let Page::List(i) = to
+            && self.live.as_ref().is_some_and(|l| l.metadata_ready)
+            && let Some(list) = self.player.prefs.playlists.get(i)
+            && list.owner_id == "spotify"
+            && list.uri.starts_with("spotify:playlist:")
+        {
+            Page::Media(self.player.catalog.add(Item {
+                kind: Kind::Playlist,
+                uri: list.uri.clone(),
+                name: list.title.clone(),
+                image: list.image.clone(),
+                subtitle: list.description.clone(),
+                art: list.art,
+            }))
+        } else {
+            to
+        };
+        self.controls_motion.reset();
         self.page = to;
         self.invalidate();
         if to == Page::Profile
@@ -751,6 +840,11 @@ impl Spot {
             return;
         }
         if self.popup.is_some() {
+            if key == "enter" && matches!(self.popup, Some(Popup::Dj(_))) {
+                cx.stop_propagation();
+                self.dispatch(Command::DjSend(false), w, cx);
+                return;
+            }
             if key == "enter" && matches!(self.popup, Some(Popup::Edit(_) | Popup::New(_))) {
                 self.dispatch(Command::Submit, w, cx)
             }
@@ -1018,6 +1112,33 @@ impl Spot {
     fn dispatch(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
         self.pending_link = None;
+        if let Some(Popup::Dj(page)) = self.popup
+            && let Some(l) = &mut self.live
+        {
+            match cmd {
+                DjIdea(i) => {
+                    if let Some(text) = l.requests.ideas.get(i) {
+                        self.dj_input.update(cx, |f, cx| f.fill(text, cx));
+                        self.dj_input.focus_handle(cx).focus(w);
+                    }
+                    return;
+                }
+                DjSend(pick) => {
+                    let text = self.dj_input.read(cx).content.trim();
+                    if !pick && !dj::valid_prompt(text) {
+                        return;
+                    }
+                    l.ask_dj(page, &self.player, (!pick).then(|| text.to_owned()));
+                    if l.dj_active() {
+                        self.queue = false;
+                        self.queue_selection = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.page == Page::Search
             && matches!(
                 cmd,
@@ -1063,7 +1184,7 @@ impl Spot {
             SetupKey | FinishSetup | CancelLogin | RetrySession | Reauthorize | LinkSession
             | RetryLyrics | Authorize | WebDashboard | CopyRedirect | Logout | Dashboard
             | PasteKey | Update | Restart | Transfer(_) | Lyrics | SideLyrics | OpenArtist
-            | OpenTrack(_) | DjJump => {}
+            | OpenTrack(_) | DjJump | DjIdea(_) | DjSend(_) => {}
             LibraryCategory(filter) => {
                 self.library_filter = if self.library_filter == filter {
                     LibraryFilter::All
@@ -1175,6 +1296,61 @@ impl Spot {
                 if let Some(url) = link.url(&self.player) {
                     self.copy_link(url, tr::copied(), cx);
                 }
+            }
+            Tune(index) => {
+                if let Page::Media(n) = self.page
+                    && let Some(l) = &self.live
+                {
+                    let entry = &mut self.player.catalog.entries[n];
+                    if entry.data.busy || entry.details.tuning {
+                        return;
+                    }
+                    let Some(info) = entry.details.playlist.as_ref() else {
+                        return;
+                    };
+                    let signal = if index == usize::MAX {
+                        info.reset.as_ref()
+                    } else {
+                        info.controls.get(index).map(|c| &c.signal)
+                    };
+                    if let Some(signal) = signal {
+                        entry.details.tuning = true;
+                        l.request(account::Request::Tune(
+                            n,
+                            entry.item.clone(),
+                            signal.clone(),
+                        ));
+                    }
+                }
+            }
+            HideInPlaylist(id) => {
+                if let Page::Media(n) = self.page
+                    && self.player.catalog.entries[n]
+                        .details
+                        .playlist
+                        .as_ref()
+                        .is_some_and(|info| info.personalized)
+                    && self.rows.contains(&id)
+                {
+                    let key = self.hidden_key(n);
+                    let uri = self.player.tracks[id].uri.clone();
+                    self.player
+                        .prefs
+                        .settings
+                        .hidden_tracks
+                        .entry(key)
+                        .or_default()
+                        .insert(uri);
+                    self.selected = None;
+                    self.save();
+                    self.message(tr::track_hidden());
+                }
+            }
+            RestoreHidden(n) => {
+                let key = self.hidden_key(n);
+                self.player.prefs.settings.hidden_tracks.remove(&key);
+                self.selected = None;
+                self.save();
             }
             SaveItem(n) => {
                 let saved = self.player.playlist_saved(n);
@@ -1366,8 +1542,26 @@ impl Spot {
                     self.invalidate();
                 }
             }
-            Sort(k) => {
-                self.desc = k == self.sort && !self.desc;
+            ToggleColumn(column) => {
+                let columns = &mut self.player.prefs.settings.columns;
+                columns.toggle(column);
+                if !columns.0.contains(&column) && column.sort() == Some(self.sort) {
+                    self.sort = model::Sort::Custom;
+                    self.desc = false;
+                    self.selected = None;
+                }
+                self.popup = Some(Popup::Columns);
+                self.save();
+            }
+            Sort(mut k) => {
+                if k == self.sort && self.desc {
+                    k = if k == model::Sort::Title && popup.is_none() && self.customizable() {
+                        model::Sort::Artist
+                    } else {
+                        model::Sort::Custom
+                    };
+                }
+                self.desc = k != model::Sort::Custom && k == self.sort;
                 if self.page == Page::Home {
                     self.dirty = true;
                     self.selected = None;
@@ -1380,6 +1574,17 @@ impl Spot {
                 self.motion[Pane::Menu as usize].reset();
                 self.popup = Some(menu);
                 let title = match menu {
+                    Popup::Dj(_) => {
+                        if let Some(l) = &mut self.live {
+                            l.load_dj_ideas(&self.player.track().uri);
+                            if matches!(l.requests.state, dj::State::Applied) {
+                                self.dj_input.update(cx, |field, _| field.reset());
+                                l.requests.state = dj::State::Idle;
+                            }
+                        }
+                        self.dj_input.focus_handle(cx).focus(w);
+                        return;
+                    }
                     Popup::Edit(i) => i
                         .map(|i| self.player.prefs.playlists[i].title.clone())
                         .unwrap_or_default(),
@@ -1707,6 +1912,62 @@ mod tests {
                 "{name}: {target:?} != {text:?}"
             );
             assert_eq!(cx.debug_bounds(name).unwrap(), target);
+        }
+    }
+
+    #[gpui::test]
+    fn playlist_overflow_reveals_full_text_and_preserves_artist_links(cx: &mut TestAppContext) {
+        let title = "Lost in our yesterday 👩🏽‍🎤 Extended Version of the original project for the December anniversary";
+        let guest = "Другий виконавець з дуже довгим сценічним ім’ям та оркестром";
+        let artists = "A, B, Другий виконавець з дуже довгим сценічним ім’ям та оркестром, C";
+        let album = "A very long album name with a subtitle and an extended edition";
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.current = 1;
+            let t = &mut p.tracks[0];
+            t.title = title.into();
+            t.album = album.into();
+            t.artist = artists.into();
+            t.artists = vec![
+                ("a".into(), "A, B".into()),
+                ("b".into(), guest.into()),
+                ("c".into(), "C".into()),
+            ];
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        for (name, full) in [
+            ("song-title-0", title),
+            ("artist-0-1", artists),
+            ("row-album-0", album),
+        ] {
+            let target = cx.debug_bounds(name).unwrap();
+            cx.simulate_mouse_move(target.center(), None, Modifiers::default());
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(750));
+            cx.run_until_parked();
+            let tooltip = cx
+                .debug_bounds(full)
+                .unwrap_or_else(|| panic!("missing tooltip for {name}"));
+            assert!(tooltip.bottom() <= target.top() && tooltip.size.width <= px(400.));
+        }
+        for dense in [false, true] {
+            spot.update(cx, |s, cx| {
+                s.player.prefs.settings.dense = dense;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let album = cx.debug_bounds("row-album-0").unwrap();
+            let title = cx.debug_bounds("song-title-0").unwrap();
+            let artists = cx.debug_bounds("song-artists-0").unwrap();
+            assert!(title.right() < album.left() && artists.right() < album.left());
+            assert!(cx.debug_bounds("artist-0").is_some());
+            assert!(cx.debug_bounds("artist-0-2").is_none());
+            if dense {
+                assert!(title.right() < artists.left())
+            }
         }
     }
 
@@ -2198,6 +2459,103 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[gpui::test]
+    fn playlist_columns_toggle_in_place_and_sort_like_desktop(cx: &mut TestAppContext) {
+        use crate::model::Sort;
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1900.), px(900.)));
+        cx.run_until_parked();
+        let original = spot.read_with(cx, |s, _| s.rows.clone());
+        for (header, expected, reverse) in [
+            ("column-Title", Sort::Title, false),
+            ("column-Title", Sort::Title, true),
+            ("column-Title", Sort::Artist, false),
+            ("column-Artist", Sort::Artist, true),
+            ("column-Artist", Sort::Custom, false),
+            ("column-Album", Sort::Album, false),
+            ("column-Album", Sort::Album, true),
+            ("column-Album", Sort::Custom, false),
+        ] {
+            click(cx, header);
+            spot.read_with(cx, |s, _| {
+                assert_eq!((s.sort, s.desc), (expected, reverse));
+                if expected == Sort::Custom {
+                    assert_eq!(s.rows, original)
+                }
+            });
+        }
+        let open = cx.debug_bounds("column-options").unwrap();
+        cx.simulate_mouse_move(open.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        click(cx, "column-options");
+        let before = cx.debug_bounds("column-cell-Title").unwrap();
+        let anchor = cx.debug_bounds("menu").unwrap();
+        for toggle in [
+            "toggle-Album",
+            "toggle-Added",
+            "toggle-Bpm",
+            "toggle-Key",
+            "toggle-Waveform",
+            "toggle-Released",
+            "toggle-Duration",
+        ] {
+            click(cx, toggle);
+            assert_eq!(cx.debug_bounds("menu").unwrap(), anchor);
+        }
+        spot.read_with(cx, |s, _| {
+            use crate::mix::Column::*;
+            assert_eq!(
+                s.player.prefs.settings.columns.0,
+                [Bpm, Key, Waveform, Released]
+            );
+        });
+        assert_ne!(
+            before.size.width,
+            cx.debug_bounds("column-cell-Title").unwrap().size.width
+        );
+        for shown in [
+            "column-Bpm",
+            "column-Key",
+            "value-Waveform-0",
+            "column-Released",
+        ] {
+            assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        }
+        click(cx, "toggle-Album");
+        click(cx, "toggle-Added");
+        click(cx, "toggle-Duration");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| s.popup.is_none()));
+        let mut right = cx.debug_bounds("row-album-0").unwrap().right();
+        for element in [
+            "value-Added-0",
+            "value-Bpm-0",
+            "value-Key-0",
+            "value-Waveform-0",
+            "value-Released-0",
+            "track-duration-0",
+            "track-menu-0",
+        ] {
+            let cell = cx.debug_bounds(element).unwrap();
+            assert!(cell.left() > right, "{element}");
+            right = cell.right();
+        }
+        cx.simulate_resize(size(px(760.), px(860.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("track-menu-0").unwrap().right() < px(760.));
+        spot.read_with(cx, |s, _| {
+            let raw = serde_json::to_string(&s.player.prefs.settings).unwrap();
+            let saved: crate::model::Settings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(saved.columns.0.len(), 7);
+            assert_eq!(s.rows, original);
+        });
     }
 
     #[gpui::test]

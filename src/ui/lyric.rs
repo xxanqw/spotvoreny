@@ -62,84 +62,187 @@ impl Theme {
     }
 }
 
-pub(super) fn preview(
-    words: &account::Words,
+const PREVIEW_ROWS: usize = 3;
+const PREVIEW_INSET: f32 = 16.;
+
+struct PreviewMotion {
     current: Option<usize>,
-    cover: Option<u32>,
-    width: f32,
-    cx: &Cx,
-) -> Div {
-    let bg = words
-        .colors
-        .map(|c| c.background)
-        .or_else(|| cover.map(|c| c >> 8))
-        .unwrap_or(0x314453);
-    let theme = Theme::new(bg, words.colors);
-    let start = current
-        .unwrap_or(0)
-        .saturating_sub(1)
-        .min(words.lines.len().saturating_sub(3));
-    let mut body = clickable("preview-text", Cmd::Lyrics, cx)
-        .debug_selector(|| "preview-text".into())
-        .flex_col()
-        .items_start()
-        .w_full()
-        .gap(px(7.));
-    for (i, (_, text)) in words.lines.iter().enumerate().skip(start).take(3) {
-        let color = if words.synced {
-            theme.line(i, current)
-        } else {
-            theme.active
-        };
-        body = body.child(
-            bold(
-                if text.is_empty() {
-                    "♪".to_owned()
-                } else {
-                    text.clone()
-                },
-                (width * 0.057).clamp(15., 20.),
-                color,
-            )
-            .debug_selector(move || format!("preview-line-{i}"))
-            .w_full()
-            .whitespace_normal()
-            .line_clamp(2),
-        );
+    previous: Option<usize>,
+    from: f32,
+    start: Instant,
+}
+
+impl PreviewMotion {
+    fn top(current: Option<usize>, count: usize) -> f32 {
+        current
+            .unwrap_or(0)
+            .saturating_sub(1)
+            .min(count.saturating_sub(PREVIEW_ROWS)) as f32
     }
-    col()
-        .mx(px(16.))
+
+    // Work in rows so a resize during a transition preserves its progress.
+    fn frame(&mut self, current: Option<usize>, count: usize, now: Instant) -> (f32, f32) {
+        let t = progress(self.start, now, 300.);
+        let end = Self::top(self.current, count);
+        let offset = self.from + (end - self.from) * t;
+        if self.current == current {
+            return (offset, t);
+        }
+        let target = Self::top(current, count);
+        let skip = self.current.unwrap_or(0).abs_diff(current.unwrap_or(0)) > 1;
+        self.previous = self.current;
+        self.current = current;
+        self.start = now;
+        // Seeking across a verse should never scroll through unrelated lines.
+        self.from = if skip { target } else { offset };
+        (self.from, 0.)
+    }
+}
+
+// GPUI's multiline ellipsis budgets twice the width, even if a word
+// wraps early. Fit the second line to the actual space left after wrapping.
+fn preview_text(text: &str, width: f32, size: f32, window: &Window) -> SharedString {
+    if text.trim().is_empty() {
+        return "♪".into();
+    }
+    let text: SharedString = text.replace(['\r', '\n'], " ").into();
+    let mut run = window.text_style().to_run(text.len());
+    run.font = font("Inter");
+    run.font.weight = FontWeight::BOLD;
+    let width = (width - 4. * PREVIEW_INSET).floor();
+    if let Ok(lines) =
+        window
+            .text_system()
+            .shape_text(text.clone(), px(size), &[run], Some(px(width)), Some(3))
+        && let Some(line) = lines.first()
+        && let [first, ..] = line.wrap_boundaries()
+    {
+        let split = line.runs()[first.run_ix].glyphs[first.glyph_ix].index;
+        let last = single_line_weight(&text[split..], width, size, FontWeight::BOLD, window);
+        return format!("{}\n{last}", text[..split].trim_end()).into();
+    }
+    text
+}
+
+fn preview_card(width: f32) -> (Div, f32, f32) {
+    let font = (width * 0.057).clamp(15., 20.);
+    let row_height = (font * 1.25).ceil() * 2. + 4.;
+    let card = col()
+        .debug_selector(|| "preview-card".into())
+        .mx(px(PREVIEW_INSET))
         .mb(px(16.))
         .rounded(px(8.))
-        .bg(rgb(bg))
-        .p(px(16.))
+        .p(px(PREVIEW_INSET))
         .pt(px(10.))
         .gap(px(9.))
-        .flex_none()
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .child(bold(tr::lyrics(), 15., theme.active))
-                .child(
-                    button(
-                        "expand-preview",
-                        "open-panel",
-                        16.,
-                        theme.active,
-                        Cmd::SideLyrics,
-                        cx,
-                    )
-                    .rounded_full()
-                    .debug_selector(|| "expand-preview".into())
-                    .tooltip(|_, cx| cx.new(|_| Tip(tr::expand_lyrics())).into()),
-                ),
-        )
-        .child(body)
+        .flex_none();
+    (card, font, row_height)
+}
+
+pub(super) fn preview_loading(width: f32) -> Div {
+    let (card, _, height) = preview_card(width);
+    card.bg(rgb(0x202020))
+        .child(row().h(px(32.)).child(skeleton::line(0.5, 15.)))
+        .child(col().children(
+            [0.85, 0.65, 0.75].map(|w| row().h(px(height)).child(skeleton::line(w, 16.))),
+        ))
+}
+
+impl LyricMotion {
+    pub(super) fn preview(
+        &mut self,
+        words: &account::Words,
+        current: Option<usize>,
+        cover: Option<u32>,
+        width: f32,
+        window: &mut Window,
+        cx: &Cx,
+    ) -> Div {
+        let bg = words
+            .colors
+            .map(|c| c.background)
+            .or_else(|| cover.map(|c| c >> 8))
+            .unwrap_or(0x314453);
+        let theme = Theme::new(bg, words.colors);
+        let (card, font, height) = preview_card(width);
+        let count = words.lines.len();
+        let now = Instant::now();
+        let motion = self.preview.get_or_insert_with(|| PreviewMotion {
+            current,
+            previous: current,
+            from: PreviewMotion::top(current, count),
+            start: now,
+        });
+        let (offset, fade) = motion.frame(current, count, now);
+        if fade < 1. && motion.previous != current {
+            window.request_animation_frame();
+        }
+        let mut body = clickable("preview-text", Cmd::Lyrics, cx)
+            .debug_selector(|| "preview-text".into())
+            .relative()
+            .w_full()
+            .h(px(height * PREVIEW_ROWS as f32))
+            .overflow_hidden();
+        // Only the entering and leaving rows extend beyond the clipped viewport.
+        let first = offset.floor() as usize;
+        let end = (offset.ceil() as usize + PREVIEW_ROWS).min(count);
+        for i in first..end {
+            let text = &words.lines[i].1;
+            let y = i as f32 - offset;
+            let opacity = (y + 1.).min(PREVIEW_ROWS as f32 - y).clamp(0., 1.);
+            let color = if !words.synced {
+                theme.active
+            } else if fade < 1. {
+                mix(theme.line(i, motion.previous), theme.line(i, current), fade)
+            } else {
+                theme.line(i, current)
+            };
+            body = body.child(
+                at(y * height, height)
+                    .flex()
+                    .items_center()
+                    .opacity(opacity)
+                    .child(
+                        div()
+                            .debug_selector(move || format!("preview-line-{i}"))
+                            .w_full()
+                            .text_size(px(font))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(color))
+                            .line_height(px((font * 1.25).ceil()))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(preview_text(text, width, font, window)),
+                    ),
+            );
+        }
+        card.bg(rgb(bg))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(bold(tr::lyrics(), 15., theme.active))
+                    .child(
+                        button(
+                            "expand-preview",
+                            "open-panel",
+                            16.,
+                            theme.active,
+                            Cmd::SideLyrics,
+                            cx,
+                        )
+                        .rounded_full()
+                        .debug_selector(|| "expand-preview".into())
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr::expand_lyrics())).into()),
+                    ),
+            )
+            .child(body)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct LyricMotion {
+    preview: Option<PreviewMotion>,
     background: Option<(u32, u32, Instant)>,
     scroll: ScrollHandle,
     pub(crate) paused: bool,
@@ -149,6 +252,7 @@ pub(crate) struct LyricMotion {
 
 impl LyricMotion {
     pub fn reset_lines(&mut self) {
+        self.preview = None;
         self.scroll = ScrollHandle::new();
         self.transition = None;
         self.resume();
@@ -338,7 +442,28 @@ fn resume_button(cx: &Cx, theme: Theme) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, INK, Instant, LyricColors, LyricMotion, Theme};
+    use super::{Duration, INK, Instant, LyricColors, LyricMotion, PreviewMotion, Theme};
+
+    #[test]
+    fn preview_scroll_is_continuous_and_skips_distant_seeks() {
+        let start = Instant::now();
+        let mut motion = PreviewMotion {
+            current: Some(1),
+            previous: Some(1),
+            from: 0.,
+            start,
+        };
+        assert_eq!(motion.frame(Some(2), 12, start), (0., 0.));
+        let mid = start + Duration::from_millis(150);
+        let (offset, fade) = motion.frame(Some(2), 12, mid);
+        assert!(offset > 0. && offset < 1. && fade > 0. && fade < 1.);
+        assert_eq!(motion.frame(Some(3), 12, mid), (offset, 0.));
+        let after = mid + Duration::from_millis(310);
+        assert_eq!(motion.frame(Some(3), 12, after), (2., 1.));
+        assert_eq!(motion.frame(Some(11), 12, after).0, 9.);
+        assert_eq!(motion.frame(None, 12, after).0, 0.);
+        assert_eq!(PreviewMotion::top(Some(1), 2), 0.);
+    }
 
     #[test]
     fn palette_preserves_contrast_and_retargets_without_flashing() {

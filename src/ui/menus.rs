@@ -201,3 +201,58 @@ impl Spot {
         menu
     }
 }
+
+impl Spot {
+    pub(super) fn column_menu(&self, width: f32, height: f32, cx: &Cx) -> Stateful<Div> {
+        let w = 186.;
+        let h = 32. * mix::Column::ALL.len() as f32 + 40.;
+        let x = (f32::from(self.anchor.x) - 16.).clamp(6., (width - w - 6.).max(6.));
+        let y = f32::from(self.anchor.y);
+        let top = if y + h + 18. <= height {
+            y + 16.
+        } else {
+            (y - h - 16.).max(6.)
+        };
+        let mut card = surface("columns-menu")
+            .w(px(w))
+            .left(px(x))
+            .top(px(top))
+            .rounded(px(6.))
+            .max_h(px(height - 12.))
+            .overflow_y_scroll()
+            .child(
+                bold(tr::columns(), 11., SUB)
+                    .h(px(28.))
+                    .flex_none()
+                    .pt(px(6.))
+                    .pl(px(9.)),
+            );
+        for c in mix::Column::ALL {
+            if c == mix::Column::Added && self.spotify_playlist() {
+                continue;
+            }
+            let checked = self.player.prefs.settings.columns.0.contains(&c);
+            card = card.child(
+                action(c.name(), Cmd::ToggleColumn(c), cx)
+                    .debug_selector(move || format!("toggle-{c:?}"))
+                    .h(px(32.))
+                    .flex_none()
+                    .px(px(9.))
+                    .justify_between()
+                    .child(label(c.name(), 13., if checked { GREEN } else { INK }))
+                    .child(
+                        row()
+                            .justify_center()
+                            .size(px(16.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(rgb(if checked { GREEN } else { 0x8c8c8c }))
+                            .when(checked, |s| {
+                                s.bg(rgb(GREEN)).child(icon("check", 13., SIDE))
+                            }),
+                    ),
+            );
+        }
+        card
+    }
+}

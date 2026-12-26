@@ -489,6 +489,9 @@ impl Spot {
         let entry = &p.catalog.entries[n];
         let item = &entry.item;
         let detail = &entry.details;
+        if item.kind == Kind::Playlist {
+            return self.playlist_page(n, width, h, window, cx);
+        }
         let artist = item.kind == Kind::Artist;
         let verified = artist && detail.verified;
         let release = detail.release.as_deref();

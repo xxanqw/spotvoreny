@@ -21,6 +21,7 @@ pub struct Track {
     pub art: usize,
     pub seconds: u32,
     pub date: String,
+    pub release_date: String,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Playlist {
@@ -56,6 +57,9 @@ pub struct Preferences {
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub hidden_tracks: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub columns: crate::mix::Columns,
     pub language: tr::Language,
     pub visualizer: crate::visualizer::Style,
     pub instant_scroll: bool,
@@ -124,23 +128,42 @@ pub enum Sort {
     Artist,
     Album,
     Duration,
+    Bpm,
+    Key,
+    Released,
     Date,
 }
 impl Sort {
-    pub const ALL: [Sort; 6] = [
+    pub const ALL: [Sort; 9] = [
         Self::Custom,
         Self::Title,
         Self::Artist,
         Self::Album,
         Self::Date,
         Self::Duration,
+        Self::Bpm,
+        Self::Key,
+        Self::Released,
     ];
+    pub fn part(self) -> Option<crate::mix::Part> {
+        match self {
+            Self::Bpm | Self::Key => Some(crate::mix::Part::Attributes),
+            Self::Released => Some(crate::mix::Part::Release),
+            _ => None,
+        }
+    }
+    pub fn descending(self, reverse: bool) -> bool {
+        reverse ^ matches!(self, Self::Date | Self::Released)
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Custom => tr::custom_order(),
             Self::Title => tr::title(),
             Self::Artist => tr::artist(),
             Self::Album => tr::album(),
+            Self::Bpm => "BPM",
+            Self::Key => tr::musical_key(),
+            Self::Released => tr::release_date(),
             Self::Duration => tr::duration(),
             Self::Date => tr::date_added(),
         }
@@ -206,7 +229,11 @@ impl Player {
         if !matches!(e.item.kind, crate::Kind::Playlist | crate::Kind::Dj)
             || !self.catalog.saved.loaded
             || self.catalog.saved.busy
-            || self.prefs.playlists.iter().any(|p| p.uri == e.item.uri)
+            || self
+                .prefs
+                .playlists
+                .iter()
+                .any(|p| p.uri == e.item.uri && p.owner_id != "spotify")
         {
             return None;
         }
@@ -313,16 +340,47 @@ impl Player {
                     .any(|s| s.to_lowercase().contains(&term))
             })
         }
-        match sort {
-            Sort::Title => ids.sort_by_cached_key(|i| self.tracks[*i].title.to_lowercase()),
-            Sort::Artist => ids.sort_by_cached_key(|i| self.tracks[*i].artist.to_lowercase()),
-            Sort::Album => ids.sort_by_cached_key(|i| self.tracks[*i].album.to_lowercase()),
-            Sort::Duration => ids.sort_by_cached_key(|i| self.tracks[*i].seconds),
-            Sort::Date => ids.sort_by(|a, b| self.tracks[*b].date.cmp(&self.tracks[*a].date)),
-            Sort::Custom => {}
+        // A missing value belongs at the bottom in either direction.
+        // Stable comparisons also preserve playlist order inside tied groups.
+        fn order<K: Ord>(ids: &mut [Id], down: bool, key: impl Fn(Id) -> Option<K>) {
+            if down {
+                ids.sort_by_cached_key(|&id| std::cmp::Reverse(key(id)))
+            } else {
+                ids.sort_by_cached_key(|&id| {
+                    let k = key(id);
+                    (k.is_none(), k)
+                })
+            }
         }
-        if desc {
-            ids.reverse()
+        let mix = &self.catalog.mix;
+        let down = sort.descending(desc);
+        match sort {
+            Sort::Title => order(&mut ids, down, |i| {
+                Some(self.tracks[i].title.to_lowercase())
+            }),
+            Sort::Artist => order(&mut ids, down, |i| {
+                Some(self.tracks[i].artist.to_lowercase())
+            }),
+            Sort::Album => order(&mut ids, down, |i| {
+                Some(self.tracks[i].album.to_lowercase())
+            }),
+            Sort::Duration => order(&mut ids, down, |i| Some(self.tracks[i].seconds)),
+            Sort::Date | Sort::Released => order(&mut ids, down, |i| {
+                let track = &self.tracks[i];
+                let date = if sort == Sort::Released {
+                    mix.release(track)
+                } else {
+                    &track.date
+                };
+                (!date.is_empty()).then_some(date)
+            }),
+            Sort::Bpm => order(&mut ids, down, |i| mix.attrs.get(&self.tracks[i].uri)?.bpm),
+            Sort::Key => order(&mut ids, down, |i| {
+                let key = &mix.attrs.get(&self.tracks[i].uri)?.key.as_ref()?.0;
+                let number = key.strip_suffix(['A', 'B'])?.parse::<u8>().ok()?;
+                Some((number, key.ends_with('B')))
+            }),
+            Sort::Custom => {}
         }
         ids
     }

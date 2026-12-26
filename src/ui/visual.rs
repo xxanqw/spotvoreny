@@ -106,7 +106,11 @@ impl Render for PlayerWindow {
             let style = self.spot.update(cx, |s, cx| s.visual_style(window, cx));
             canvas(
                 |_, _, _| (),
-                move |area, _, w, _| paint(w, area, style, &frame),
+                move |area, _, w, _| {
+                    w.with_content_mask(Some(ContentMask { bounds: area }), |w| {
+                        paint(w, area, style, &frame)
+                    });
+                },
             )
             .absolute()
             .bottom_0()
@@ -173,34 +177,71 @@ fn bar(values: &[f32; BANDS], i: usize, count: usize) -> f32 {
     values[left] + (values[right] - values[left]) * at.fract()
 }
 
-fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
-    let strength = match style.strength {
-        1 => 0.62,
-        3 => 1.5,
-        _ => 1.,
+// The spectrum and contour grow from the bottom. Mirrored bars and the
+// standalone glow radiate from the middle. Wave uses the trace itself.
+fn pulse_bounds(area: Bounds<Pixels>, mode: Mode, pulse: f32) -> Option<Bounds<Pixels>> {
+    if pulse <= 0.01 {
+        return None;
+    }
+    let h = area.size.height;
+    match mode {
+        Mode::Off | Mode::Wave => None,
+        Mode::Spectrum | Mode::Contour => {
+            let height = h * (0.30 + 0.69 * pulse);
+            Some(Bounds::new(
+                point(area.left(), area.bottom() - height),
+                size(area.size.width, height),
+            ))
+        }
+        Mode::Mirror | Mode::Glow => {
+            let height = if mode == Mode::Mirror {
+                h * (0.26 + 0.60 * pulse)
+            } else {
+                h * (0.46 + 0.54 * pulse)
+            };
+            Some(Bounds::centered_at(
+                area.center(),
+                size(area.size.width, height),
+            ))
+        }
+    }
+}
+
+fn paint_pulse(w: &mut Window, area: Bounds<Pixels>, style: Style, pulse: f32, strength: f32) {
+    let Some(glow) = pulse_bounds(area, style.mode, pulse) else {
+        return;
     };
     let stops = style.stops();
-    if frame.pulse > 0.01 && style.mode != Mode::Off {
-        let height = area.size.height * (0.30 + 0.69 * frame.pulse);
-        let glow = Bounds::new(
-            point(area.left(), area.bottom() - height),
-            size(area.size.width, height),
-        );
-        paint_palette(w, glow, stops, 0.72 * strength * frame.pulse);
+    let alpha = if style.mode == Mode::Mirror {
+        0.34
+    } else {
+        0.72
+    };
+    paint_palette(w, glow, stops, alpha * strength * pulse);
 
-        // Two vertical fades give a quadratic falloff over the black footer.
-        // Paint before the visualizers so the trace and controls stay crisp.
-        for _ in 0..2 {
-            w.paint_quad(fill(
-                glow,
-                linear_gradient(
-                    180.,
-                    linear_color_stop(rgb(SIDE), 0.),
-                    linear_color_stop(tint(SIDE, 0.), 1.),
-                ),
-            ));
+    // Fade the palette into the black footer before drawing the bars and controls.
+    let mut fade = |angle, end| {
+        w.paint_quad(fill(
+            glow,
+            linear_gradient(
+                angle,
+                linear_color_stop(rgb(SIDE), 0.),
+                linear_color_stop(tint(SIDE, 0.), end),
+            ),
+        ));
+    };
+    if matches!(style.mode, Mode::Mirror | Mode::Glow) {
+        fade(180., 0.5);
+        fade(0., 0.5);
+        if style.mode == Mode::Glow {
+            let reach = 0.46 - 0.20 * pulse;
+            fade(90., reach);
+            fade(270., reach);
         }
-        // A brief bright rim on strong hits fades faster than the wash above it.
+    } else {
+        // Quadratic falloff and a short-lived bright rim at the base.
+        fade(180., 1.);
+        fade(180., 1.);
         let rim = px(2.);
         paint_palette(
             w,
@@ -209,9 +250,30 @@ fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
                 size(area.size.width, rim),
             ),
             stops,
-            0.85 * strength * frame.pulse.powi(3),
+            0.85 * strength * pulse.powi(3),
         );
     }
+}
+
+fn trace_layers(mode: Mode, pulse: f32) -> [(f32, f32); 3] {
+    // Widen and brighten the existing strokes without tessellating extra paths.
+    let hit = if mode == Mode::Wave { pulse } else { 0. };
+    [
+        (9. + 12. * hit, 0.07 + 0.09 * hit),
+        (4. + 4. * hit, 0.13 + 0.16 * hit),
+        (1.6 + 0.6 * hit, 0.57 + 0.29 * hit),
+    ]
+}
+
+fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
+    let strength = match style.strength {
+        1 => 0.62,
+        3 => 1.5,
+        _ => 1.,
+    };
+    let stops = style.stops();
+    let pulse = frame.pulse.clamp(0., 1.);
+    paint_pulse(w, area, style, pulse, strength);
     match style.mode {
         Mode::Off | Mode::Glow => {}
         Mode::Spectrum | Mode::Mirror => {
@@ -229,7 +291,9 @@ fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
                 let color = sample(stops, i as f32 / (count - 1) as f32);
                 let x = area.left() + stride * i as f32 + gap * 0.5;
                 if style.mode == Mode::Mirror {
-                    for (amplitude, alpha) in [(peak, 0.12), (level, 0.38)] {
+                    for (amplitude, alpha) in
+                        [(peak, 0.12 + 0.07 * pulse), (level, 0.38 + 0.13 * pulse)]
+                    {
                         if amplitude > 0. {
                             let h = height * amplitude;
                             let bounds =
@@ -299,7 +363,7 @@ fn paint(w: &mut Window, area: Bounds<Pixels>, style: Style, frame: &Frame) {
             for part in 0..segments {
                 let first = part * last_index / segments;
                 let last = (part + 1) * last_index / segments;
-                for (width, alpha) in [(9., 0.07), (4., 0.13), (1.6, 0.57)] {
+                for (width, alpha) in trace_layers(style.mode, pulse) {
                     let mut line = PathBuilder::stroke(px(width));
                     line.move_to(edge(first));
                     for i in first + 1..=last {
@@ -935,6 +999,34 @@ impl Render for Preview {
 mod tests {
     use super::{FrameClock, Instant, Settings, Style, demo_frame, parse_color, sample};
     use std::time::Duration;
+
+    #[test]
+    fn bass_glow_tracks_the_origin_of_each_mode() {
+        use super::{Mode, pulse_bounds, trace_layers};
+        use gpui::{Bounds, point, px, size};
+        let area = Bounds::new(point(px(18.), px(750.)), size(px(1200.), px(82.)));
+        for mode in [Mode::Spectrum, Mode::Contour, Mode::Mirror, Mode::Glow] {
+            assert!(pulse_bounds(area, mode, 0.).is_none());
+            let soft = pulse_bounds(area, mode, 0.25).unwrap();
+            let strong = pulse_bounds(area, mode, 1.).unwrap();
+            assert!(soft.size.height < strong.size.height);
+            assert!(strong.top() >= area.top() && strong.bottom() <= area.bottom());
+            for glow in [soft, strong] {
+                if matches!(mode, Mode::Spectrum | Mode::Contour) {
+                    assert_eq!(glow.bottom(), area.bottom());
+                } else {
+                    assert_eq!(glow.center(), area.center());
+                }
+            }
+        }
+        assert!(pulse_bounds(area, Mode::Off, 1.).is_none());
+        assert!(pulse_bounds(area, Mode::Wave, 1.).is_none());
+        let quiet = trace_layers(Mode::Wave, 0.);
+        assert_eq!(trace_layers(Mode::Contour, 1.), quiet);
+        for ((w, a), (hit_w, hit_a)) in quiet.into_iter().zip(trace_layers(Mode::Wave, 1.)) {
+            assert!(hit_w > w && hit_a > a);
+        }
+    }
 
     #[test]
     fn density_retains_peaks_and_interpolates_between_bands() {

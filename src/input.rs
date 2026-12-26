@@ -38,6 +38,7 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
 }
 
@@ -198,7 +199,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -268,6 +269,14 @@ impl TextInput {
     }
 
     fn replace_content(&mut self, range: &Range<usize>, text: &str, cx: &mut Context<Self>) {
+        // This is a single-line layout. Keep byte offsets stable for the IME.
+        let cleaned;
+        let text = if text.contains(['\n', '\r']) {
+            cleaned = text.replace(['\n', '\r'], " ");
+            &cleaned
+        } else {
+            text
+        };
         if &self.content[range.clone()] != text {
             self.content =
                 (self.content[..range.start].to_owned() + text + &self.content[range.end..]).into();
@@ -282,6 +291,7 @@ impl TextInput {
         self.marked_range = None;
         self.last_layout = None;
         self.last_bounds = None;
+        self.scroll_x = px(0.);
         self.is_selecting = false;
     }
 }
@@ -390,11 +400,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x,
                 bounds.bottom(),
             ),
         ))
@@ -412,7 +422,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.display_content() {
             return None;
         }
-        let utf8_index = last_layout.index_for_x(line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -422,6 +432,7 @@ struct TextElement {
 }
 
 struct PrepaintState {
+    scroll_x: Pixels,
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
@@ -522,12 +533,22 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        // Keep the insertion point visible for long requests, including when
+        // moving back through the text. Hit testing uses the same offset.
+        let room = (bounds.size.width - px(3.)).max(px(0.));
+        let scroll_x = input
+            .scroll_x
+            .min(cursor_pos)
+            .min(line.width - room)
+            .max(cursor_pos - room)
+            .max(px(0.));
+        let left = bounds.left() - scroll_x;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     rgb(0x1ed760),
@@ -537,14 +558,8 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     rgba(0x1ed76055),
                 )),
@@ -552,6 +567,7 @@ impl Element for TextElement {
             )
         };
         PrepaintState {
+            scroll_x,
             line: Some(line),
             cursor,
             selection,
@@ -580,8 +596,13 @@ impl Element for TextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
+        line.paint(
+            bounds.origin - point(prepaint.scroll_x, px(0.)),
+            window.line_height(),
+            window,
+            cx,
+        )
+        .unwrap();
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
@@ -591,6 +612,7 @@ impl Element for TextElement {
 
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
+            input.scroll_x = prepaint.scroll_x;
             input.last_bounds = Some(bounds);
         });
     }
@@ -646,18 +668,23 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
         }
     }
     pub fn set(&mut self, value: &str, cx: &mut Context<Self>) {
         let changed = self.content.as_ref() != value;
         self.reset();
-        self.content = value.to_owned().into();
+        self.content = value.replace(['\n', '\r'], " ").into();
         if changed {
             cx.emit(TextChanged);
         }
         self.selected_range = 0..value.len();
         cx.notify();
+    }
+    pub fn fill(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.set(value, cx);
+        self.move_to(self.content.len(), cx);
     }
 }
 pub fn bind(cx: &mut App) {

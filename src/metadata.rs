@@ -28,7 +28,14 @@ enum Query {
     Canvas(String),
     Lyrics(String, Option<String>),
     Dj(String, crate::dj::Action),
-    Catalog(u64, crate::i18n::Language, String, usize, String),
+    DjIdeas(String),
+    Catalog(u64, LookupKind),
+}
+#[derive(Serialize, Deserialize)]
+enum LookupKind {
+    Tune(String, String),
+    Page(tr::Language, String, usize, String),
+    Mix(crate::mix::Request),
 }
 pub struct Worker {
     child: Child,
@@ -85,6 +92,9 @@ impl Worker {
     pub async fn dj(&mut self, device: String, action: crate::dj::Action) -> Result<bool> {
         self.exchange(&Query::Dj(device, action)).await
     }
+    pub async fn dj_ideas(&mut self, uri: String) -> Result<Vec<String>> {
+        self.exchange(&Query::DjIdeas(uri)).await
+    }
     pub async fn lyrics(&mut self, track: &crate::model::Track) -> Result<Option<Words>> {
         let cover = track
             .image
@@ -102,10 +112,7 @@ impl Worker {
 // carries request IDs because a later page may finish before an earlier one.
 type CatalogReply = oneshot::Sender<Option<Batch>>;
 struct Lookup {
-    language: crate::i18n::Language,
-    uri: String,
-    offset: usize,
-    token: String,
+    kind: LookupKind,
     reply: CatalogReply,
 }
 
@@ -134,6 +141,29 @@ impl CatalogClient {
         offset: usize,
         token: &str,
     ) -> Result<Batch> {
+        self.lookup(
+            credentials,
+            LookupKind::Page(language, uri.into(), offset, token.into()),
+        )
+        .await
+    }
+    pub async fn tune(
+        &self,
+        credentials: &Credentials,
+        uri: String,
+        signal: String,
+    ) -> Result<Batch> {
+        self.lookup(credentials, LookupKind::Tune(uri, signal))
+            .await
+    }
+    pub async fn mix(
+        &self,
+        credentials: &Credentials,
+        job: crate::mix::Request,
+    ) -> Result<crate::mix::Rows> {
+        Ok(self.lookup(credentials, LookupKind::Mix(job)).await?.mix)
+    }
+    async fn lookup(&self, credentials: &Credentials, kind: LookupKind) -> Result<Batch> {
         let tx = {
             let mut slot = self.0.lock().await;
             if let Some(tx) = slot.as_ref().filter(|tx| !tx.is_closed()) {
@@ -145,15 +175,9 @@ impl CatalogClient {
             }
         };
         let (reply, result) = oneshot::channel();
-        tx.send(Lookup {
-            language,
-            uri: uri.into(),
-            offset,
-            token: token.into(),
-            reply,
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("catalog disconnected"))?;
+        tx.send(Lookup { kind, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("catalog disconnected"))?;
         result.await?.context("Spotify metadata unavailable")
     }
 }
@@ -171,7 +195,7 @@ async fn route_catalog(
                 let Some(job) = job else { return Ok(()) };
                 if job.reply.is_closed() { continue; }
                 id += 1;
-                let query = Query::Catalog(id, job.language, job.uri, job.offset, job.token);
+                let query = Query::Catalog(id, job.kind);
                 let mut bytes = serde_json::to_vec(&query)?;
                 bytes.push(b'\n');
                 timeout(Duration::from_secs(3), writer.write_all(&bytes)).await??;
@@ -233,16 +257,31 @@ pub fn run() -> Result<()> {
                 &mut output,
                 &rt.block_on(tr::REQUEST_LANGUAGE.scope(language, artist(&session, &uri, &id))),
             )?,
-            Query::Catalog(id, language, uri, offset, access) => {
+            Query::Catalog(id, kind) => {
                 let session = session.clone();
                 rt.spawn(async move {
-                    let result = timeout(
-                        Duration::from_secs(16),
-                        crate::i18n::REQUEST_LANGUAGE.scope(
-                            language,
-                            crate::discovery::metadata(&session, &uri, offset, &access),
-                        ),
-                    )
+                    let result = timeout(Duration::from_secs(16), async {
+                        match kind {
+                            LookupKind::Page(language, uri, offset, access) => {
+                                tr::REQUEST_LANGUAGE
+                                    .scope(
+                                        language,
+                                        crate::discovery::metadata(&session, &uri, offset, &access),
+                                    )
+                                    .await
+                            }
+                            LookupKind::Tune(uri, signal) => {
+                                crate::playlist::load(
+                                    &session,
+                                    &SpotifyUri::from_uri(&uri)?,
+                                    0,
+                                    Some(&signal),
+                                )
+                                .await
+                            }
+                            LookupKind::Mix(job) => crate::mix::fetch(&session, job).await,
+                        }
+                    })
                     .await
                     .ok()
                     .and_then(Result::ok);
@@ -252,6 +291,19 @@ pub fn run() -> Result<()> {
                     }
                 });
                 continue;
+            }
+            Query::DjIdeas(uri) => {
+                let ideas = rt.block_on(async {
+                    timeout(
+                        Duration::from_secs(3),
+                        crate::dj::suggestions(&session, &uri),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+                });
+                serde_json::to_writer(&mut output, &ideas)?
             }
             Query::Dj(device, action) => {
                 let played = rt
@@ -610,10 +662,7 @@ async fn catalog_routes_out_of_order_replies_and_skips_cancelled_pages() {
         results.push(Some(result));
         assert!(
             tx.send(Lookup {
-                language: Default::default(),
-                uri: "test".into(),
-                offset,
-                token: String::new(),
+                kind: LookupKind::Page(Default::default(), "test".into(), offset, String::new()),
                 reply,
             })
             .await
@@ -625,7 +674,8 @@ async fn catalog_routes_out_of_order_replies_and_skips_cancelled_pages() {
         for index in [3, 4, 1, 2, 0] {
             while ids.len() <= index {
                 let line = requests.next_line().await.unwrap().unwrap();
-                let Query::Catalog(id, _, _, offset, _) = serde_json::from_str(&line).unwrap()
+                let Query::Catalog(id, LookupKind::Page(_, _, offset, _)) =
+                    serde_json::from_str(&line).unwrap()
                 else {
                     panic!()
                 };

@@ -123,7 +123,7 @@ impl Store {
                 .strip_prefix("spotify:playlist:")
                 .filter(|id| valid(id))?;
             return (item.kind == Kind::Playlist)
-                .then(|| (format!("mix-{id}-{offset}"), LIBRARY_TTL));
+                .then(|| (format!("mix-v2-{id}-{offset}"), LIBRARY_TTL));
         }
         if offset != 0 {
             return None;
@@ -136,6 +136,16 @@ impl Store {
             Target::Profile => ("public-profile".into(), LIBRARY_TTL),
             Target::Detail(_) | Target::Releases(..) | Target::Section(..) => return None,
         })
+    }
+    pub fn mix(&self, part: crate::mix::Part, uri: &str) -> Option<crate::mix::Data> {
+        let (at, data): (u64, crate::mix::Data) =
+            self.read(&format!("mix-{part:?}-{}", track_id(uri)?))?;
+        fresh(at, now(), FULL_SYNC).then_some(data)
+    }
+    pub fn save_mix(&self, part: crate::mix::Part, uri: &str, data: &crate::mix::Data) {
+        if let Some(id) = track_id(uri) {
+            let _ = self.write(&format!("mix-{part:?}-{id}"), &(now(), data));
+        }
     }
     pub fn card(&self, uri: &str) -> Option<Card> {
         let (at, card): (u64, Card) = self.read(&format!("card-v2-{}", track_id(uri)?))?;

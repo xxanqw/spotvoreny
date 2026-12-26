@@ -378,7 +378,7 @@ where
         .collect()
 }
 
-async fn tracks(session: &Session, uris: Vec<SpotifyUri>) -> Vec<Track> {
+pub(crate) async fn tracks(session: &Session, uris: Vec<SpotifyUri>) -> Vec<Track> {
     load_tracks(uris, |keys| async move {
         let response = session
             .spclient()
@@ -814,15 +814,7 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize, access: &str)
         }
         b.releases.insert(uri.to_owned(), release);
     } else if uri.starts_with("spotify:playlist:") {
-        let list = Playlist::get(session, &key).await?;
-        if offset == 0 {
-            b.description = plain_text(&list.attributes.description);
-        }
-        let ids: Vec<_> = list.tracks().skip(offset).take(30).cloned().collect();
-        let end = offset + ids.len();
-        b.next = (end < list.tracks().len()).then_some(end);
-        b.tracks = tracks(session, ids).await;
-        ensure!(end == offset || !b.tracks.is_empty());
+        return crate::playlist::load(session, &key, offset, None).await;
     } else {
         let overview_query = artist_query(uri, false);
         let related_query = artist_query(uri, true);
@@ -1139,6 +1131,25 @@ impl Spotify {
                     Kind::Artist => return self.artist(n, id).await,
                     Kind::Audiobook => anyhow::bail!("open in Spotify"),
                     Kind::Dj => anyhow::bail!("DJ is playback only"),
+                    Kind::Playlist if offset == 0 => {
+                        let query = format!("playlists/{id}?fields=followers(total)");
+                        let stats = tokio::time::timeout(Duration::from_secs(2), self.get(&query));
+                        let details = self.private(tr::current(), &m.uri, 0);
+                        tokio::pin!(details, stats);
+                        let (mut batch, stats) = tokio::select! {
+                            biased;
+                            status = &mut stats => (details.await?, status),
+                            result = &mut details => {
+                                let batch = result?;
+                                let _ = self.events.send(crate::account::Reply::Preview(target, batch.clone()));
+                                (batch, stats.await)
+                            }
+                        };
+                        if let (Ok(Ok(data)), Some(info)) = (stats, batch.playlist.as_mut()) {
+                            info.saves = data["followers"]["total"].as_u64();
+                        }
+                        return Ok(batch);
+                    }
                     Kind::Radio | Kind::Playlist => {
                         return self.private(crate::i18n::current(), &m.uri, offset).await;
                     }
