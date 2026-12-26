@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc='Ukrainian desktop client for Spotify with Soloist and librespot'
 arch=('x86_64')
 url='https://github.com/xxanqw/spotvoreny'
-license=('LicenseRef-All-Rights-Reserved' 'Apache-2.0' 'OFL-1.1')
+license=('GPL-3.0-only' 'Apache-2.0' 'OFL-1.1')
 depends=('glibc' 'libgcc' 'libxcb' 'libxkbcommon-x11' 'fontconfig' 'wayland'
          'vulkan-icd-loader' 'xdg-utils' 'ca-certificates' 'wl-clipboard')
 optdepends=('noto-fonts-emoji: emoji in artist biographies'

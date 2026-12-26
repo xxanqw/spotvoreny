@@ -237,7 +237,7 @@ impl Spot {
                                 "setup-session",
                                 tr::setup(),
                                 true,
-                                Cmd::Go(Page::Settings),
+                                Cmd::SettingsTab(SettingsTab::Connections),
                                 cx,
                             )
                             .flex_none(),

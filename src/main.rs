@@ -42,6 +42,7 @@ enum Popup {
     PlaylistPreview(usize),
     Photo(usize),
     Description(Page),
+    ClearSearches,
     Profile,
     Device,
     Sort,
@@ -139,9 +140,12 @@ enum Command {
     Go(Page),
     SearchTab(search::Tab),
     SearchMore,
-    SearchTerm(Option<usize>),
+    ClearQuery,
+    ShowSearches,
+    RecentSearch(usize, bool),
+    ClearSearches,
     ForgetSearch(usize),
-    PlayEpisode(Id),
+    PlaySingle(Id),
     History(bool),
     LibraryCategory(LibraryFilter),
     Fold,
@@ -291,7 +295,7 @@ struct Spot {
     lyric_motion: ui::LyricMotion,
     color_input: Entity<TextInput>,
     settings_tab: ui::SettingsTab,
-    preview: Entity<ui::Preview>,
+    settings_scroll: [ScrollHandle; 4],
     drag_scroll: Option<(Pane, Pixels, f32)>,
     library_filter: LibraryFilter,
     filter_motion: Motion,
@@ -327,7 +331,13 @@ impl Spot {
         cx.on_focus(&search.focus_handle(cx), window, |s, _, cx| {
             if s.page != Page::Search {
                 s.large = false;
-                s.go(Page::Search, cx);
+                if s.find.recent.is_empty() {
+                    // A fresh focus must not resurrect the last cleared query.
+                    s.search_delay.take();
+                    s.find.reset(String::new());
+                    s.go(Page::Search, cx);
+                }
+                s.find.highlight = None;
                 cx.notify();
             }
         })
@@ -380,7 +390,7 @@ impl Spot {
             slider: None,
             lyric_motion: Default::default(),
             settings_tab: Default::default(),
-            preview: cx.new(|_| ui::Preview::default()),
+            settings_scroll: Default::default(),
             color_input: cx.new(|cx| TextInput::new(|| "#RRGGBB", cx)),
             drag_scroll: None,
             library_filter: LibraryFilter::All,
@@ -568,6 +578,9 @@ impl Spot {
             // Previous requests are ignored by Catalog::current, including
             // responses that arrive after the new language has been selected.
             catalog.clear_home();
+            for entry in &mut catalog.entries {
+                entry.details.artist_facts = None;
+            }
             if l.metadata_ready && !l.profile.is_empty() {
                 self.load_catalog(Target::Home(language));
             }
@@ -640,10 +653,22 @@ impl Spot {
         }
     }
     fn change(&mut self, to: Page, cx: &mut Context<Self>) {
+        if let Page::About(n) = to
+            && self.live.as_ref().is_some_and(|l| l.metadata_ready)
+        {
+            self.load_catalog(Target::ArtistFacts(n, tr::current()));
+        }
         if let Some(l) = &mut self.live
             && l.full_lyrics
         {
             l.full_lyrics = false;
+        }
+        // About has its own history entry but leaves the artist list underneath intact.
+        if matches!((self.page, to),
+            (Page::Media(a), Page::About(b)) | (Page::About(a), Page::Media(b)) if a == b)
+        {
+            self.page = to;
+            return;
         }
         if self.page == Page::Home {
             self.home_y = self.motion[0].y;
@@ -655,6 +680,7 @@ impl Spot {
         }
         if to == Page::Settings && self.page != to {
             self.settings_tab = Default::default();
+            self.settings_scroll = Default::default();
         }
         // A Spotify playlist can arrive through either library API. Use the
         // same metadata and track snapshot as its home/search card.
@@ -722,6 +748,12 @@ impl Spot {
             self.forward.clear()
         }
         self.change(to, cx)
+    }
+    fn open_settings(&mut self, tab: ui::SettingsTab, cx: &mut Context<Self>) {
+        if self.page != Page::Settings || self.live.as_ref().is_some_and(|l| l.full_lyrics) {
+            self.go(Page::Settings, cx);
+        }
+        self.settings_tab = tab;
     }
     fn travel(&mut self, forward: bool, cx: &mut Context<Self>) {
         let to = if forward {
@@ -805,10 +837,42 @@ impl Spot {
             self.dispatch(Command::CyclePhoto(n, key == "right"), w, cx);
             return;
         }
+        if self.search_history_open(w, cx) {
+            match key {
+                "escape" => {
+                    self.focus.focus(w);
+                    cx.notify();
+                    return;
+                }
+                "up" | "down" => {
+                    let len = self.find.recent.len().min(search::QUICK_LIMIT);
+                    self.find.highlight = Some(match (key, self.find.highlight) {
+                        ("down", None) => 0,
+                        ("down", Some(i)) => (i + 1) % len,
+                        (_, i) => (i.unwrap_or(0) + len - 1) % len,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    let cmd = self
+                        .find
+                        .highlight
+                        .map_or(Command::ShowSearches, |i| Command::RecentSearch(i, false));
+                    self.dispatch(cmd, w, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key == "escape" {
             self.pending_link = None;
             if self.popup.is_some() {
                 self.popup = None
+            } else if matches!(self.page, Page::About(_)) {
+                self.travel(false, cx)
             } else if self.large {
                 self.large = false
             } else if self.queue {
@@ -822,7 +886,7 @@ impl Spot {
                     l.side_lyrics = false
                 }
                 self.lyric_motion.reset_lines();
-            } else if matches!(self.page, Page::Settings | Page::Profile | Page::About(_)) {
+            } else if matches!(self.page, Page::Settings | Page::Profile) {
                 self.travel(false, cx)
             } else if self.filter_open {
                 self.filter_open = false;
@@ -850,6 +914,9 @@ impl Spot {
             }
             return;
         }
+        if matches!(self.page, Page::About(_)) {
+            return;
+        }
         if e.keystroke.modifiers.control && key == "," {
             self.dispatch(Command::Go(Page::Settings), w, cx);
             return;
@@ -867,7 +934,8 @@ impl Spot {
                     return;
                 }
                 if self.search.focus_handle(cx).is_focused(w) {
-                    self.find.remember();
+                    cx.stop_propagation();
+                    self.remember_search(search::Recent::Query(self.find.term.clone()));
                     if self.search_delay.is_some() {
                         self.send_search()
                     } else if self.find.error.is_some() {
@@ -980,7 +1048,10 @@ impl Spot {
         if let Some(l) = &self.live {
             data.busy = true;
             data.error = None;
-            let item = if let Target::Detail(i) | Target::Releases(i, _) = target {
+            let item = if let Target::Detail(i)
+            | Target::Releases(i, _)
+            | Target::ArtistFacts(i, _) = target
+            {
                 Some(c.entries[i].item.clone())
             } else {
                 None
@@ -1036,7 +1107,7 @@ impl Spot {
         if let Some(l) = &self.live {
             if l.profile.is_empty() || (kind == Kind::Radio && !l.metadata_ready) {
                 let need_session = !l.profile.is_empty();
-                self.go(Page::Settings, cx);
+                self.open_settings(ui::SettingsTab::Connections, cx);
                 self.message(if need_session {
                     tr::radio_requires_session()
                 } else {
@@ -1139,20 +1210,7 @@ impl Spot {
                 _ => {}
             }
         }
-        if self.page == Page::Search
-            && matches!(
-                cmd,
-                Go(Page::Media(_))
-                    | PlayFrom(..)
-                    | Choose(_)
-                    | PlayEpisode(_)
-                    | Visit(..)
-                    | Like(_)
-                    | QueueAdd(_)
-            )
-        {
-            self.find.remember();
-        }
+        self.remember_result(cmd);
         if let Go(page @ Page::Media(n)) = cmd
             && self.player.catalog.entries[n].item.kind == Kind::Audiobook
         {
@@ -1174,7 +1232,14 @@ impl Spot {
         if self.player.device == Device::Offline
             && matches!(
                 cmd,
-                Toggle | Start | Choose(_) | PlayFrom(..) | Next | Prev | QueueJump(_)
+                Toggle
+                    | Start
+                    | Choose(_)
+                    | PlaySingle(_)
+                    | PlayFrom(..)
+                    | Next
+                    | Prev
+                    | QueueJump(_)
             )
         {
             self.popup = Some(Popup::Device);
@@ -1211,19 +1276,33 @@ impl Spot {
                 }
             }
             SearchMore => self.load_search(),
-            SearchTerm(index) => {
-                let term = index
-                    .and_then(|i| self.find.recent.get(i))
-                    .cloned()
-                    .unwrap_or_default();
-                self.search.update(cx, |field, cx| field.set(&term, cx));
+            ClearQuery => {
+                self.search.update(cx, |field, cx| field.set("", cx));
                 self.search.focus_handle(cx).focus(w);
             }
-            ForgetSearch(i) => {
-                self.find.recent.remove(i);
+            ShowSearches => {
+                self.search_delay.take();
+                self.find.reset(String::new());
+                self.go(Page::Search, cx);
             }
-            PlayEpisode(_) => {}
-            SettingsTab(tab) => self.settings_tab = tab,
+            RecentSearch(i, play) => self.open_recent(i, play, w, cx),
+            ForgetSearch(i) => {
+                if i < self.find.recent.len() {
+                    self.find.recent.remove(i);
+                    self.find.highlight = None;
+                    self.save_searches();
+                    if self.page != Page::Search && !self.find.recent.is_empty() {
+                        self.search.focus_handle(cx).focus(w);
+                    }
+                }
+            }
+            ClearSearches => {
+                self.find.recent.clear();
+                self.find.highlight = None;
+                self.save_searches();
+            }
+            PlaySingle(id) => self.player.start(Page::Search, vec![id], id),
+            SettingsTab(tab) => self.open_settings(tab, cx),
             SetLanguage(language) => self.set_language(language, cx),
             Visual(edit) => self.edit_visualizer(edit, cx),
             Artist => {
@@ -2168,10 +2247,68 @@ mod tests {
         assert!(cx.debug_bounds("best-match").is_some());
         click(cx, "clear-search");
         spot.read_with(cx, |s, _| {
-            assert_eq!(s.find.recent, ["Kavinsky"]);
+            assert!(matches!(s.find.recent.as_slice(), [crate::search::Recent::Media(item)] if item.kind == Kind::Album));
             assert!(s.find.term.is_empty());
             assert!(s.rows.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn recent_searches_open_in_place_and_clear_only_after_confirmation(cx: &mut TestAppContext) {
+        use crate::search::Recent;
+        cx.update(input::bind);
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(760.), px(490.)));
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("Kavinsky");
+        cx.run_until_parked();
+        assert!(spot.read_with(cx, |s, _| s.find.recent.is_empty()));
+        cx.simulate_keystrokes("enter");
+        click(cx, "search-Albums");
+        click(cx, "card-11-0");
+        let album = spot.read_with(cx, |s, _| {
+            assert!(matches!(
+                s.find.recent.as_slice(),
+                [Recent::Media(_), Recent::Query(_)]
+            ));
+            s.page
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        assert_eq!(spot.read_with(cx, |s, _| s.page), album);
+        assert!(cx.debug_bounds("search-history").unwrap().bottom() <= px(490.));
+        cx.simulate_keystrokes("down");
+        assert_eq!(spot.read_with(cx, |s, _| s.find.highlight), Some(0));
+        cx.simulate_keystrokes("down");
+        assert_eq!(spot.read_with(cx, |s, _| s.find.highlight), Some(1));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        spot.read_with(cx, |s, cx| {
+            assert_eq!(s.page, Page::Search);
+            assert_eq!(s.search.read(cx).content.as_ref(), "Kavinsky");
+            assert!(matches!(
+                s.find.recent.as_slice(),
+                [Recent::Query(_), Recent::Media(_)]
+            ));
+        });
+        click(cx, "clear-search");
+        click(cx, "recent-search-1");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), album);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        click(cx, "forget-search-0");
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.page, album);
+            assert!(matches!(s.find.recent.as_slice(), [Recent::Query(_)]));
+        });
+        click(cx, "show-searches");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Search);
+        click(cx, "clear-searches");
+        click(cx, "cancel-clear");
+        assert_eq!(spot.read_with(cx, |s, _| s.find.recent.len()), 1);
+        click(cx, "clear-searches");
+        click(cx, "confirm-clear");
+        assert!(spot.read_with(cx, |s, _| s.find.recent.is_empty()));
     }
 
     #[gpui::test]
@@ -2285,14 +2422,22 @@ mod tests {
             let card = cx.debug_bounds("artist-card").unwrap();
             let preview = cx.debug_bounds("artist-preview").unwrap();
             assert!(cx.debug_bounds("full-bio").is_none());
-            assert_eq!(card.size.height, px(134.));
+            assert!(card.size.height > px(200.));
             assert_eq!(preview.size.height, px(66.));
             assert!(preview.top() >= card.top() && preview.bottom() <= card.bottom());
         }
+        let before = cx.debug_bounds("artist-card").unwrap();
         click(cx, "artist-preview");
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::About(n));
+        assert!(cx.debug_bounds("listener-cities").is_none());
         assert!(cx.debug_bounds("full-bio").unwrap().size.height > px(1000.));
         assert!(spot.read_with(cx, |s, _| s.player.catalog.entries[n].details.bio == bio));
+        click(cx, "artist-back");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Media(n));
+        assert_eq!(cx.debug_bounds("artist-card").unwrap(), before);
+        // Verify the overlay released pointer input at the original position.
+        click(cx, "artist-preview");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::About(n));
     }
 
     #[gpui::test]
@@ -2308,11 +2453,21 @@ mod tests {
             let d = &mut s.player.catalog.entries[n].details;
             d.bio.clear();
             d.gallery = vec!["demo-a".into(), "demo-b".into()];
+            d.artist_profile = Some(Box::new(crate::catalog::ArtistProfile {
+                listeners: Some(12_000_000),
+                followers: Some(20_000),
+                cities: vec![crate::catalog::ListenerCity {
+                    name: "Kyiv, UA".into(),
+                    listeners: 1000,
+                }],
+                ..Default::default()
+            }));
             cx.notify();
         });
         cx.run_until_parked();
         click(cx, "artist-bio");
         click(cx, "artist-card");
+        assert!(cx.debug_bounds("listener-cities").is_some());
         click(cx, "next-photo");
         click(cx, "artist-photo");
         cx.simulate_keystrokes("right");
@@ -2748,7 +2903,8 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Media(i));
-        cx.simulate_keystrokes("end");
+        // The large photo now fills the bottom of the page. Return to discography.
+        cx.simulate_keystrokes("pageup");
         cx.run_until_parked();
         for (tab, group) in [
             ("releases-singles", crate::release::Group::Singles),

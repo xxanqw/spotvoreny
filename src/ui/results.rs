@@ -1,5 +1,5 @@
 use super::*;
-use crate::search::Tab;
+use crate::search::{Recent, Tab};
 use discover::Grid;
 
 const TOP: f32 = 252.;
@@ -156,48 +156,219 @@ impl Spot {
             .child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))
     }
 
-    fn search_landing(&mut self, g: &Grid, h: f32, cx: &mut Cx) -> Div {
-        let terms = &self.find.recent;
-        let top = if terms.is_empty() {
-            0.
-        } else {
-            74. + terms.len() as f32 * 46.
+    pub(super) fn recent_dropdown(&self, width: f32, height: f32, cx: &Cx) -> Div {
+        let w = (width * 0.358).clamp(360., 490.);
+        // The home button sits to the left of the centered search group.
+        let left = (width - w) * 0.5 + 27.;
+        let mut menu = col()
+            .id("search-history")
+            .debug_selector(|| "search-history".into())
+            .absolute()
+            .top(px(BAR - 4.))
+            .left(px(left))
+            .w(px(w))
+            .p(px(8.))
+            .occlude()
+            .rounded(px(10.))
+            .shadow_lg()
+            .bg(rgb(0x282828))
+            .child(
+                row()
+                    .h(px(42.))
+                    .px(px(10.))
+                    .justify_between()
+                    .child(bold(tr::recent_searches(), 16., INK))
+                    .child(
+                        clickable("show-searches", Cmd::ShowSearches, cx)
+                            .debug_selector(|| "show-searches".into())
+                            .child(bold(tr::show_all(), 13., SUB).hover_underline(None)),
+                    ),
+            );
+        for (i, entry) in self
+            .find
+            .recent
+            .iter()
+            .take(search::QUICK_LIMIT)
+            .enumerate()
+        {
+            let (cover, title, caption) = self.recent_content(entry, 44.);
+            menu = menu.child(
+                action(("quick-search", i), Cmd::RecentSearch(i, false), cx)
+                    .debug_selector(move || format!("quick-search-{i}"))
+                    .h(px(60.))
+                    .px(px(8.))
+                    .gap(px(12.))
+                    .when(self.find.highlight == Some(i), |s| s.bg(rgb(0x404040)))
+                    .child(cover)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(label(title, 15., INK).w_full())
+                            .child(label(caption, 13., SUB).w_full()),
+                    )
+                    .child(forget(i, cx)),
+            );
+        }
+        menu = menu.child(row().h(px(48.)).justify_center().child(clear_searches(cx)));
+        div()
+            .absolute()
+            .inset_0()
+            .child(at(BAR, height - BAR).occlude().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| s.dispatch(Cmd::Close, w, cx)),
+            ))
+            .child(menu)
+    }
+
+    fn recent_content(&self, entry: &Recent, d: f32) -> (Div, String, String) {
+        match entry {
+            Recent::Query(q) => (
+                row()
+                    .size(px(d))
+                    .flex_none()
+                    .rounded(px(6.))
+                    .bg(rgb(0x373737))
+                    .justify_center()
+                    .child(icon("history", d * 0.46, SUB)),
+                q.clone(),
+                tr::search().into(),
+            ),
+            Recent::Track(t) => {
+                let caption = if t.uri.starts_with("spotify:episode:") {
+                    format!("{} • {}", tr::episode(), t.artist)
+                } else {
+                    tr::track_by(&t.artist)
+                };
+                (track_art(t, d), t.title.clone(), caption)
+            }
+            Recent::Media(m) => {
+                let caption = if m.kind == Kind::Artist || !m.has_subtitle() {
+                    m.kind.title().to_owned()
+                } else {
+                    format!("{} • {}", m.kind.title(), m.subtitle_text())
+                };
+                (
+                    discover::picture(m, d, self.live.is_some()),
+                    m.name.clone(),
+                    caption,
+                )
+            }
+        }
+    }
+
+    fn recent_card(&self, i: usize, g: &Grid, cx: &Cx) -> Stateful<Div> {
+        let entry = &self.find.recent[i];
+        let (cover, title, caption) = self.recent_content(entry, g.d);
+        let p = &self.player;
+        let (playable, current) = match entry {
+            Recent::Query(_) => (false, false),
+            Recent::Track(t) => (
+                true,
+                p.source == Page::Search && p.track().uri == t.uri && p.track().title == t.title,
+            ),
+            Recent::Media(m) => (
+                m.kind.context() || matches!(m.kind, Kind::Dj | Kind::Artist),
+                matches!(p.source, Page::Media(n) if p.catalog.entries[n].item.uri == m.uri),
+            ),
         };
+        let slot = Slot::Shelf(7, i);
+        let amount = self.play_motion.amount(slot);
+        action(("recent-search", i), Cmd::RecentSearch(i, false), cx)
+            .debug_selector(move || format!("recent-search-{i}"))
+            .when(playable, |s| self.play_motion.watch(s, slot))
+            .w(px(g.stride))
+            .flex_col()
+            .items_start()
+            .p(px(12.))
+            .gap(px(5.))
+            .child(
+                div()
+                    .relative()
+                    .size(px(g.d))
+                    .mb(px(5.))
+                    .child(cover)
+                    .child(
+                        forget(i, cx)
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .size(px(26.))
+                            .rounded_full()
+                            .bg(rgba(0x101010cf)),
+                    )
+                    .when(playable && amount > 0., |s| {
+                        s.child(
+                            clickable("recent-play", Cmd::RecentSearch(i, true), cx)
+                                .debug_selector(move || format!("recent-play-{i}"))
+                                .absolute()
+                                .right(px(6.))
+                                .bottom(px(6. - 8. * (1. - amount)))
+                                .opacity(amount)
+                                .size(px(44.))
+                                .rounded_full()
+                                .justify_center()
+                                .shadow_md()
+                                .bg(rgb(GREEN))
+                                .hover(|s| s.bg(rgb(0x3cea77)))
+                                .child(icon(
+                                    if current && p.playing {
+                                        "pause"
+                                    } else {
+                                        "play"
+                                    },
+                                    20.,
+                                    SIDE,
+                                )),
+                        )
+                    }),
+            )
+            .child(bold(title, 15., INK).w_full())
+            .child(label(caption, 14., SUB).w_full())
+    }
+
+    fn search_landing(&mut self, g: &Grid, h: f32, cx: &mut Cx) -> Div {
+        let count = self.find.recent.len();
+        let stride = g.d + 86.;
+        let rows = count.div_ceil(g.columns);
+        let end = 56. + rows as f32 * stride;
+        let top = if count == 0 { 0. } else { end + 68. };
         let recent = !self.player.recent.is_empty();
         let m = &mut self.motion[0];
         m.constrain(top + if recent { g.height + 16. } else { 0. }, h);
         let y = m.y;
         let mut v = viewport(Pane::Main, h, cx);
-        if !terms.is_empty() {
+        if count > 0 {
             v = v.child(
-                at(16. - y, 38.)
+                at(18. - y, 34.)
                     .px(px(24.))
                     .child(bold(tr::recent_searches(), 23., INK)),
             );
-            for (i, q) in terms.iter().enumerate() {
+            for r in scroll::visible(56. - y, h, stride, rows) {
+                let start = r * g.columns;
                 v = v.child(
-                    at(54. + i as f32 * 46. - y, 46.).px(px(12.)).child(
-                        action(("recent-term", i), Cmd::SearchTerm(Some(i)), cx)
-                            .px(px(12.))
-                            .gap(px(14.))
-                            .size_full()
-                            .child(icon("search", 19., SUB))
-                            .child(label(q.clone(), 16., INK).min_w_0().flex_1())
-                            .child(button(
-                                "forget",
-                                "close",
-                                16.,
-                                SUB,
-                                Cmd::ForgetSearch(i),
-                                cx,
-                            )),
-                    ),
+                    at(56. + r as f32 * stride - y, stride)
+                        .flex()
+                        .items_start()
+                        .px(px(12.))
+                        .children(
+                            (start..(start + g.columns).min(count))
+                                .map(|i| self.recent_card(i, g, cx)),
+                        ),
                 );
             }
+            v = v.child(
+                at(end - y, 46.)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(clear_searches(cx)),
+            );
         }
         if recent {
             v = v.child(self.shelf(g, top + 12. - y, 3, &self.player.catalog.recent, h, cx));
-        } else if terms.is_empty() {
+        } else if count == 0 {
             v = v.child(
                 col()
                     .size_full()
@@ -348,7 +519,7 @@ impl Spot {
         if self.player.current == id && self.player.source == Page::Search {
             Cmd::Toggle
         } else if tab == Tab::Episodes {
-            Cmd::PlayEpisode(id)
+            Cmd::PlaySingle(id)
         } else {
             self.rows
                 .iter()
@@ -517,4 +688,22 @@ fn section_heading(tab: Tab, cx: &Cx) -> Div {
             clickable(("see-all", tab as usize), Cmd::SearchTab(tab), cx)
                 .child(bold(tr::show_all(), 13., SUB).hover_underline(None)),
         )
+}
+
+fn forget(i: usize, cx: &Cx) -> Stateful<Div> {
+    button("forget", "close", 15., INK, Cmd::ForgetSearch(i), cx)
+        .debug_selector(move || format!("forget-search-{i}"))
+        .tooltip(|_, cx| cx.new(|_| Tip(tr::forget_search())).into())
+}
+
+fn clear_searches(cx: &Cx) -> Stateful<Div> {
+    clickable("clear-searches", Cmd::Open(Popup::ClearSearches), cx)
+        .debug_selector(|| "clear-searches".into())
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(0x777777))
+        .hover(|s| s.border_color(rgb(INK)))
+        .h(px(32.))
+        .px(px(16.))
+        .child(bold(tr::clear_searches(), 13., INK))
 }

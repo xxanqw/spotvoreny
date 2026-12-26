@@ -39,6 +39,7 @@ pub enum Request {
     Load(Collection, usize),
     Refresh(Collection),
     Search(crate::search::Query),
+    SaveSearches(String, Vec<crate::search::Recent>),
     Resolve(String),
     Like(Box<Track>, bool),
     Edit(Option<String>, String),
@@ -133,6 +134,7 @@ pub enum Reply {
     Tracks(Collection, usize, Vec<Track>, bool),
     Resolved(String, Option<Track>),
     Results(crate::search::Query, Box<crate::search::Batch>),
+    SearchHistory(Vec<crate::search::Recent>),
     SearchFailed(crate::search::Query, &'static str),
     Liked(String, bool),
     Edited(Playlist),
@@ -477,7 +479,7 @@ impl Account {
                 .json::<Value>()
                 .await
                 .map_err(|_| SessionIssue::Offline)?;
-            let identity = Identity::parse(&me).ok_or(SessionIssue::Offline)?;
+            let mut identity = Identity::parse(&me).ok_or(SessionIssue::Offline)?;
             let user = me["id"]
                 .as_str()
                 .or(me["account_id"].as_str())
@@ -492,6 +494,7 @@ impl Account {
                 save = true;
             }
             self.user = user.to_owned();
+            identity.id.clone_from(&self.user);
             self.cache = Arc::new(Mutex::new(Cache::open(&self.user)));
             Some(identity)
         } else {
@@ -510,6 +513,8 @@ impl Account {
         self.login = Some(login);
         if let Some(identity) = identity {
             let _ = self.events.send(Reply::Profile(identity, connected));
+            let searches = self.cache.lock().expect("library cache").store.searches();
+            let _ = self.events.send(Reply::SearchHistory(searches));
         }
         Ok(())
     }
@@ -1140,6 +1145,14 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                 };
                 let Some(job) = incoming else { break };
                 match job {
+                    // Serialize local writes in input order, including while offline.
+                    Request::SaveSearches(user, entries) => {
+                        if !user.is_empty() && user == a.user
+                            && a.cache.lock().expect("library cache").store.save_searches(&entries).is_err()
+                        {
+                            let _ = a.events.send(Reply::Failure(tr::save_failed().into(), None));
+                        }
+                    }
                     Request::RetrySession => {
                         if a.issue.is_some() { a.recover().await; }
                     }

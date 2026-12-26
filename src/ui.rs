@@ -26,7 +26,7 @@ use Command as Cmd;
 pub(crate) use intro::Intro;
 use std::cell::Cell;
 use std::rc::Rc;
-pub(crate) use visual::{Edit, PlayerWindow, Preview};
+pub(crate) use visual::{Edit, PlayerWindow};
 type Cx<'a> = Context<'a, Spot>;
 const BG: u32 = 0x121212;
 const PANEL_RADIUS: f32 = 8.;
@@ -206,6 +206,22 @@ fn page_heading(name: &str, width: f32, max_size: f32, window: &Window) -> Div {
         .line_height(px((size * 1.2).ceil()))
         .debug_selector(|| "page-heading".into())
         .child(text)
+}
+
+fn external_link(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    url: String,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .cursor_pointer()
+        .gap(px(7.))
+        .h(px(32.))
+        .flex_none()
+        .child(bold(title, 14., INK).hover_underline(None))
+        .child(icon("external", 13., SUB))
+        .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 fn icon(name: &'static str, size: f32, color: u32) -> Svg {
@@ -1257,7 +1273,7 @@ impl Spot {
             .child(div().h_full().min_w_0().flex_1().child(self.search.clone()))
             .when(!self.search.read(cx).content.is_empty(), |el| {
                 el.child(
-                    button("clear-search", "close", 18., INK, Cmd::SearchTerm(None), cx)
+                    button("clear-search", "close", 18., INK, Cmd::ClearQuery, cx)
                         .debug_selector(|| "clear-search".into()),
                 )
             })
@@ -2005,11 +2021,8 @@ impl Spot {
         if self.page == Page::Home {
             return self.home(width, h, window, cx);
         }
-        if let Page::Media(i) = self.page {
+        if let Page::Media(i) | Page::About(i) = self.page {
             return self.media(i, width, h, window, cx);
-        }
-        if let Page::About(i) = self.page {
-            return self.about(i, width, cx);
         }
         if self.page == Page::Settings {
             return self.settings(width, h, window, cx);
@@ -2061,7 +2074,7 @@ impl Spot {
     }
 
     fn popular_artist(&self) -> Option<&catalog::Details> {
-        let Page::Media(n) = self.page else {
+        let (Page::Media(n) | Page::About(n)) = self.page else {
             return None;
         };
         let entry = &self.player.catalog.entries[n];
@@ -3084,7 +3097,7 @@ impl Spot {
                         if l.metadata_ready {
                             Cmd::RetryLyrics
                         } else {
-                            Cmd::Go(Page::Settings)
+                            Cmd::SettingsTab(SettingsTab::Connections)
                         },
                         cx,
                     )),
@@ -3126,7 +3139,10 @@ impl Spot {
 
     fn overlay(&mut self, menu: Popup, width: f32, height: f32, cx: &Cx) -> Div {
         let p = &self.player;
-        let modal = matches!(menu, Popup::Edit(_) | Popup::New(_) | Popup::Description(_));
+        let modal = matches!(
+            menu,
+            Popup::Edit(_) | Popup::New(_) | Popup::Description(_) | Popup::ClearSearches
+        );
         let mut lines: Vec<(&'static str, String, Cmd, bool)> = vec![];
         let mut note = None;
         let add_option = |source| {
@@ -3139,6 +3155,10 @@ impl Spot {
         };
         let mut custom_note = None;
         let title = match menu {
+            Popup::ClearSearches => {
+                note = Some(tr::clear_searches_note());
+                tr::clear_searches_title()
+            }
             Popup::Dj(_) => {
                 // In a running session the footer draws the menu at the button.
                 // Before playback, use the DJ card's context menu position.
@@ -3617,6 +3637,28 @@ impl Spot {
                         )),
                 );
         }
+        if menu == Popup::ClearSearches {
+            card = card.child(
+                row()
+                    .justify_end()
+                    .mt(px(12.))
+                    .gap(px(12.))
+                    .child(
+                        pill("cancel-clear", tr::cancel(), false, Cmd::Close, cx)
+                            .debug_selector(|| "cancel-clear".into()),
+                    )
+                    .child(
+                        clickable("confirm-clear", Cmd::ClearSearches, cx)
+                            .debug_selector(|| "confirm-clear".into())
+                            .rounded_full()
+                            .bg(rgb(GREEN))
+                            .hover(|s| s.bg(rgb(0x3cea77)))
+                            .px(px(20.))
+                            .h(px(38.))
+                            .child(bold(tr::clear_searches_confirm(), 14., SIDE)),
+                    ),
+            );
+        }
         self.menu_overlay(card, modal, cx)
     }
     fn menu_overlay(&self, card: Stateful<Div>, modal: bool, cx: &Cx) -> Div {
@@ -3967,6 +4009,16 @@ impl Render for Spot {
                             .py(px(9.)),
                     ),
             )
+        })
+        .when_some(
+            match self.page {
+                Page::About(i) => Some(i),
+                _ => None,
+            },
+            |s, i| s.child(self.about(i, width, height, cx)),
+        )
+        .when(self.search_history_open(window, cx), |s| {
+            s.child(self.recent_dropdown(width, height, cx))
         })
         .when_some(self.popup, |s, m| {
             s.child(self.overlay(m, width, height, cx))

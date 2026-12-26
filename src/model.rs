@@ -324,8 +324,8 @@ impl Player {
             Page::Liked => self.prefs.liked.clone(),
             Page::Recent => self.recent.clone(),
             Page::Home => vec![],
-            Page::Media(n) => self.catalog.entries[n].data.ids.clone(),
-            Page::Settings | Page::Profile | Page::About(_) => vec![],
+            Page::Media(n) | Page::About(n) => self.catalog.entries[n].data.ids.clone(),
+            Page::Settings | Page::Profile => vec![],
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),
         };
         self.filter_ids(ids, query, sort, desc)

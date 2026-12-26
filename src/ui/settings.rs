@@ -5,22 +5,36 @@ pub(crate) enum SettingsTab {
     #[default]
     General,
     Visualizer,
+    Connections,
     Keyboard,
 }
 
-const CARD: u32 = 0x1d1d1d;
+const CARD: u32 = 0x1c1c1c;
 pub(super) fn card() -> Div {
     col()
         .flex_none()
         .w_full()
         .rounded(px(12.))
         .bg(rgb(CARD))
-        .px(px(20.))
-        .py(px(8.))
+        .px(px(16.))
+        .py(px(4.))
 }
 
-pub(super) fn heading(text: &'static str) -> Div {
-    bold(text, 18., INK).flex_none().mt(px(10.)).mb(px(6.))
+fn section(title: &'static str, content: Div) -> Div {
+    col()
+        .w_full()
+        .flex_none()
+        .gap(px(10.))
+        .child(bold(title, 18., INK))
+        .child(content)
+}
+
+fn setting_name(text: &'static str) -> Div {
+    div()
+        .text_size(px(15.))
+        .line_height(px(20.))
+        .text_color(rgb(INK))
+        .child(text)
 }
 
 pub(super) fn note(text: impl Into<SharedString>) -> Div {
@@ -67,14 +81,14 @@ fn toggle(
         .group("switch-row")
         .w_full()
         .flex_none()
-        .gap(px(18.))
-        .py(px(13.))
+        .gap(px(14.))
+        .py(px(14.))
         .child(
             col()
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
-                .child(label(name, 15., INK))
+                .child(setting_name(name))
                 .when(!description.is_empty(), |el| el.child(note(description))),
         )
         .child(
@@ -119,7 +133,7 @@ fn connection(
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
-                .child(bold(title, 15., INK))
+                .child(setting_name(title).font_weight(FontWeight::BOLD))
                 .child(
                     row()
                         .gap(px(6.))
@@ -130,7 +144,7 @@ fn connection(
                                 .rounded_full()
                                 .bg(rgb(if connected { GREEN } else { 0x979797 })),
                         )
-                        .child(label(status.to_owned(), 13., SUB).min_w_0()),
+                        .child(note(status.to_owned()).min_w_0().flex_1()),
                 ),
         )
         .child(action)
@@ -159,93 +173,105 @@ impl Spot {
     }
 
     pub(super) fn settings(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
-        let inset = ((width - 784.) * 0.5).max(if width < 600. { 16. } else { 28. });
+        let inset = ((width - 800.) * 0.5).max(if width < 600. { 16. } else { 28. });
         let inner = width - 2. * inset;
         let short = h < 480.;
         let mut tabs = row()
-            .flex_none()
             .w_full()
-            .gap(px(if inner < 520. { 20. } else { 30. }))
-            .border_b_1()
-            .border_color(rgb(0x333333));
-        for (tab, id, title) in [
-            (SettingsTab::General, "settings-general", tr::general()),
+            .flex_none()
+            .gap(px(if inner < 430. { 4. } else { 8. }));
+        for (tab, id, glyph, title) in [
+            (
+                SettingsTab::General,
+                "settings-general",
+                "settings",
+                tr::general(),
+            ),
             (
                 SettingsTab::Visualizer,
                 "settings-visualizer",
+                "eq",
                 tr::visualizer(),
             ),
-            (SettingsTab::Keyboard, "settings-keyboard", tr::keyboard()),
+            (
+                SettingsTab::Connections,
+                "settings-connections",
+                "devices",
+                tr::connections(),
+            ),
+            (
+                SettingsTab::Keyboard,
+                "settings-keyboard",
+                "keyboard",
+                tr::keyboard(),
+            ),
         ] {
             let selected = self.settings_tab == tab;
+            let color = if selected { SIDE } else { INK };
             tabs = tabs.child(
                 clickable(id, Cmd::SettingsTab(tab), cx)
                     .debug_selector(move || id.into())
-                    .group("settings-tab")
-                    .relative()
                     .flex_none()
-                    .h(px(if short { 39. } else { 48. }))
-                    .child(
-                        bold(title, 14., if selected { INK } else { SUB })
-                            .group_hover("settings-tab", |s| s.text_color(rgb(INK))),
-                    )
-                    .when(selected, |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(3.))
-                                .rounded_full()
-                                .bg(rgb(GREEN)),
-                        )
-                    }),
+                    .gap(px(8.))
+                    .px(px(if inner < 430. { 8. } else { 14. }))
+                    .h(px(if short { 32. } else { 36. }))
+                    .rounded_full()
+                    .bg(rgb(if selected { INK } else { LINE }))
+                    .hover(move |s| s.bg(rgb(if selected { 0xeeeeee } else { 0x393939 })))
+                    .when(inner >= 560., |s| s.child(icon(glyph, 16., color)))
+                    .child(bold(title, if inner < 430. { 12. } else { 13. }, color)),
             );
         }
-        let mut shell = panel(width)
+        let shell = panel(width)
             .debug_selector(|| "settings-page".into())
             .child(
                 col()
                     .flex_none()
                     .px(px(inset))
-                    .pt(px(if short { 12. } else { 25. }))
-                    .gap(px(6.))
-                    .child(bold(tr::settings(), if short { 24. } else { 30. }, INK))
+                    .pt(px(if short { 10. } else { 22. }))
+                    .pb(px(if short { 10. } else { 16. }))
+                    .gap(px(if short { 6. } else { 14. }))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(bold(tr::settings(), if short { 23. } else { 30. }, INK))
+                            .when(!self.back.is_empty(), |s| {
+                                s.child(
+                                    button(
+                                        "settings-close",
+                                        "close",
+                                        18.,
+                                        SUB,
+                                        Cmd::History(false),
+                                        cx,
+                                    )
+                                    .debug_selector(|| "settings-close".into())
+                                    .rounded_full()
+                                    .tooltip(|_, cx| cx.new(|_| Tip(tr::close_settings())).into()),
+                                )
+                            }),
+                    )
                     .child(tabs),
             );
-        // Independent scroll positions keep switching tabs from displacing the form.
         let body = col()
             .id(("settings-body", self.settings_tab as usize))
+            .track_scroll(&self.settings_scroll[self.settings_tab as usize])
             .flex_1()
             .min_h_0()
             .w_full()
             .px(px(inset))
-            .pt(px(if short { 10. } else { 16. }))
+            .pt(px(if short { 2. } else { 6. }))
             .pb(px(28.))
-            .gap(px(14.))
+            .gap(px(22.))
             .overflow_y_scroll();
         let body = match self.settings_tab {
             SettingsTab::General => body
-                .child(self.connections(inner, cx))
                 .child(self.appearance(cx))
+                .child(self.player_panel_settings(cx))
                 .when(self.live.is_some(), |s| s.child(self.lyric_settings(cx)))
-                .when_some(
-                    self.live
-                        .as_ref()
-                        .filter(|_| std::env::var_os("SPOTVORENY_SOLOIST_ADDR").is_none()),
-                    |s, l| s.child(self.soloist_settings(l, cx)),
-                ),
-            SettingsTab::Visualizer => {
-                shell = shell.child(
-                    div()
-                        .px(px(inset))
-                        .pt(px(if short { 10. } else { 16. }))
-                        .flex_none()
-                        .child(self.visual_preview((h * 0.22).clamp(78., 154.), window, cx)),
-                );
-                body.child(self.visual_settings(inner, cx))
-            }
+                .child(about_app()),
+            SettingsTab::Connections => body.child(self.connections(inner, cx)),
+            SettingsTab::Visualizer => body.child(self.visual_settings(inner, window, cx)),
             SettingsTab::Keyboard => body.child(shortcuts()),
         };
         shell.child(body)
@@ -274,10 +300,10 @@ impl Spot {
                     .gap(px(2.))
                     .child(bold(name.to_owned(), 17., INK))
                     .child(label(
-                        if live.is_some() {
-                            tr::spotify_account()
-                        } else {
-                            tr::local_library()
+                        match live {
+                            Some(l) if !l.user_id.is_empty() => format!("@{}", l.user_id),
+                            Some(_) => tr::spotify_account().to_owned(),
+                            None => tr::local_library().to_owned(),
                         },
                         13.,
                         SUB,
@@ -298,34 +324,17 @@ impl Spot {
                 .when(!l.busy, |s| {
                     s.child(action_button("logout-page", tr::logout(), Cmd::Logout, cx))
                 });
-            identity = identity
-                .when(width < 530., |s| s.flex_wrap())
-                .child(actions);
-        }
-        let mut group = card().child(identity).child(divider()).child(connection(
-            "devices",
-            "Soloist",
-            if let Some(l) = live {
-                if connected {
-                    if l.status.name.is_empty() || l.status.name == "Soloist" {
-                        tr::connected()
-                    } else {
-                        &l.status.name
-                    }
-                } else {
-                    tr::not_connected()
-                }
+            identity = if width < 500. {
+                col()
+                    .w_full()
+                    .flex_none()
+                    .child(identity)
+                    .child(actions.pb(px(12.)))
             } else {
-                tr::demo_player()
-            },
-            connected,
-            action_button(
-                "settings-device",
-                tr::devices(),
-                Cmd::Open(Popup::Device),
-                cx,
-            ),
-        ));
+                identity.child(actions)
+            };
+        }
+        let mut group = card().child(identity);
         if let Some(l) = live
             && !l.profile.is_empty()
         {
@@ -353,14 +362,55 @@ impl Spot {
                         cx,
                     ),
                 ))
-                .when(!l.metadata_ready, |s| {
-                    s.child(note(tr::connect_hint()).mb(px(10.)))
-                });
+                .child(
+                    note(if l.metadata_ready {
+                        tr::access_enabled()
+                    } else {
+                        tr::connect_hint()
+                    })
+                    .mb(px(10.)),
+                );
         }
-        group
+        let mut player = card().child(connection(
+            "devices",
+            "Soloist",
+            if let Some(l) = live {
+                if connected {
+                    if l.status.name.is_empty() || l.status.name == "Soloist" {
+                        tr::connected()
+                    } else {
+                        &l.status.name
+                    }
+                } else {
+                    tr::not_connected()
+                }
+            } else {
+                tr::demo_player()
+            },
+            connected,
+            action_button(
+                "settings-device",
+                tr::devices(),
+                Cmd::Open(Popup::Device),
+                cx,
+            ),
+        ));
+        if let Some(l) = live
+            && std::env::var_os("SPOTVORENY_SOLOIST_ADDR").is_none()
+        {
+            player = player
+                .child(divider())
+                .child(self.soloist_settings(l, width, cx));
+        }
+        col()
+            .flex_none()
+            .w_full()
+            .gap(px(22.))
+            .child(section(tr::account(), group))
+            .child(section(tr::playback(), player))
     }
 
-    fn soloist_settings(&self, l: &live::Live, cx: &Cx) -> Div {
+    fn soloist_settings(&self, l: &live::Live, width: f32, cx: &Cx) -> Div {
         let status = &l.status;
         let info = [status.version.as_str(), status.quality.as_str()]
             .into_iter()
@@ -368,17 +418,23 @@ impl Spot {
             .collect::<Vec<_>>()
             .join(" · ");
         let group = |name, buttons: Div| {
-            col()
+            let container = if width < 620. {
+                col()
+            } else {
+                row().justify_between()
+            };
+            container
                 .w_full()
                 .flex_none()
                 .gap(px(10.))
-                .py(px(12.))
-                .child(bold(name, 14., INK))
+                .py(px(14.))
+                .child(setting_name(name))
                 .child(buttons)
         };
-        card()
-            .child(heading("Soloist"))
-            .when(!info.is_empty(), |el| el.child(note(info)))
+        col()
+            .flex_none()
+            .w_full()
+            .when(!info.is_empty(), |el| el.child(note(info).pt(px(12.))))
             .child(group(
                 tr::personal_key(),
                 row()
@@ -422,91 +478,153 @@ impl Spot {
 
     fn appearance(&self, cx: &Cx) -> Div {
         let p = &self.player.prefs.settings;
-        card()
-            .child(heading(tr::appearance()))
-            .child(toggle(
-                "dense-setting",
-                tr::compact_list(),
-                "",
-                p.dense,
-                Cmd::Dense,
-                cx,
-            ))
-            .child(divider())
-            .child(
-                row()
-                    .w_full()
-                    .py(px(9.))
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .justify_between()
-                    .child(label(tr::language(), 15., INK))
-                    .child(self.language_picker(cx)),
-            )
-            .child(divider())
-            .child(toggle(
-                "fold-setting",
-                tr::collapse_library(),
-                "",
-                p.folded,
-                Cmd::Fold,
-                cx,
-            ))
-            .child(divider())
-            .child(toggle(
-                "now-setting",
-                tr::now_playing_panel(),
-                tr::panel_hint(),
-                !p.disable_now_playing,
-                Cmd::ToggleNowPlaying,
-                cx,
-            ))
-            .child(divider())
-            .child(toggle(
-                "scroll-setting",
-                tr::smooth_scrolling(),
-                "",
-                !p.instant_scroll,
-                Cmd::ScrollMode,
-                cx,
-            ))
-            .when(self.live.is_some(), |s| {
-                s.child(divider()).child(toggle(
-                    "canvas-setting",
-                    "Spotify Canvas",
-                    tr::canvas_hint(),
-                    !p.disable_canvas,
-                    Cmd::ToggleCanvas,
+        section(
+            tr::window_layout(),
+            card()
+                .child(
+                    row()
+                        .w_full()
+                        .py(px(9.))
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .justify_between()
+                        .child(setting_name(tr::language()))
+                        .child(self.language_picker(cx)),
+                )
+                .child(divider())
+                .child(toggle(
+                    "dense-setting",
+                    tr::compact_list(),
+                    "",
+                    p.dense,
+                    Cmd::Dense,
                     cx,
                 ))
-            })
+                .child(divider())
+                .child(toggle(
+                    "fold-setting",
+                    tr::collapse_library(),
+                    "",
+                    p.folded,
+                    Cmd::Fold,
+                    cx,
+                ))
+                .child(divider())
+                .child(toggle(
+                    "scroll-setting",
+                    tr::smooth_scrolling(),
+                    "",
+                    !p.instant_scroll,
+                    Cmd::ScrollMode,
+                    cx,
+                )),
+        )
     }
+
+    fn player_panel_settings(&self, cx: &Cx) -> Div {
+        let p = &self.player.prefs.settings;
+        section(
+            tr::now_playing(),
+            card()
+                .child(toggle(
+                    "now-setting",
+                    tr::player_panel(),
+                    tr::panel_hint(),
+                    !p.disable_now_playing,
+                    Cmd::ToggleNowPlaying,
+                    cx,
+                ))
+                .when(self.live.is_some(), |s| {
+                    s.child(divider()).child(toggle(
+                        "canvas-setting",
+                        "Spotify Canvas",
+                        tr::canvas_hint(),
+                        !p.disable_canvas,
+                        Cmd::ToggleCanvas,
+                        cx,
+                    ))
+                }),
+        )
+    }
+
     fn lyric_settings(&self, cx: &Cx) -> Div {
         let p = &self.player.prefs.settings;
-        card()
-            .child(heading(tr::lyrics_settings()))
-            .child(toggle(
-                "sync-setting",
-                tr::follow_line(),
-                "",
-                !p.manual_lyrics,
-                Cmd::FollowLyrics,
-                cx,
-            ))
-            .child(divider())
-            .child(toggle(
-                "source-setting",
-                tr::lrclib(),
-                tr::lrclib_hint(),
-                !p.disable_lrclib,
-                Cmd::LyricSource,
-                cx,
-            ))
+        section(
+            tr::lyrics_settings(),
+            card()
+                .child(toggle(
+                    "sync-setting",
+                    tr::follow_line(),
+                    "",
+                    !p.manual_lyrics,
+                    Cmd::FollowLyrics,
+                    cx,
+                ))
+                .child(divider())
+                .child(toggle(
+                    "source-setting",
+                    tr::lrclib(),
+                    tr::lrclib_hint(),
+                    !p.disable_lrclib,
+                    Cmd::LyricSource,
+                    cx,
+                )),
+        )
     }
 }
 
+fn about_app() -> Div {
+    section(
+        tr::about_app(),
+        card()
+            .debug_selector(|| "about-app".into())
+            .child(
+                row()
+                    .py(px(12.))
+                    .gap(px(16.))
+                    .child(
+                        img(ImageSource::Resource(Resource::Embedded(
+                            "Spotvoreny.svg".into(),
+                        )))
+                        .size(px(64.))
+                        .flex_none(),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(bold("Spotvoreny", 20., INK))
+                            .child(label(tr::app_version(env!("CARGO_PKG_VERSION")), 14., SUB))
+                            .child(note(tr::about_app_hint())),
+                    ),
+            )
+            .child(divider())
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_x(px(22.))
+                    .py(px(6.))
+                    .child(external_link(
+                        "about-github",
+                        "GitHub",
+                        env!("CARGO_PKG_REPOSITORY").into(),
+                    ))
+                    .child(external_link(
+                        "about-aur",
+                        "AUR",
+                        "https://aur.archlinux.org/packages/spotvoreny-bin".into(),
+                    ))
+                    .child(external_link(
+                        "about-license",
+                        format!("{} · {}", tr::app_license(), env!("CARGO_PKG_LICENSE")),
+                        "https://www.gnu.org/licenses/gpl-3.0.html".into(),
+                    )),
+            ),
+    )
+}
+
 fn shortcut_group(title: &'static str, bindings: &[(&'static str, &[&'static str])]) -> Div {
-    let mut group = card().child(heading(title));
+    let mut group = card();
     for (i, &(name, keys)) in bindings.iter().enumerate() {
         if i > 0 {
             group = group.child(divider())
@@ -515,8 +633,8 @@ fn shortcut_group(title: &'static str, bindings: &[(&'static str, &[&'static str
             .w_full()
             .gap(px(5.))
             .flex_none()
-            .h(px(50.))
-            .child(label(name, 14., INK).min_w_0().flex_1());
+            .py(px(11.))
+            .child(setting_name(name).min_w_0().flex_1());
         for &key in keys {
             line = line.child(
                 row()
@@ -533,14 +651,14 @@ fn shortcut_group(title: &'static str, bindings: &[(&'static str, &[&'static str
         }
         group = group.child(line);
     }
-    group
+    section(title, group)
 }
 fn shortcuts() -> Div {
     col()
         .debug_selector(|| "settings-shortcuts".into())
         .w_full()
         .flex_none()
-        .gap(px(14.))
+        .gap(px(22.))
         .child(shortcut_group(
             tr::playback(),
             &[

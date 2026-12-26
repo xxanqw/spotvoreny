@@ -4,6 +4,36 @@ use std::os::unix::fs::PermissionsExt;
 
 const ID: &str = "0123456789abcdefghijkL";
 const T: u64 = 10_000_000;
+
+#[test]
+fn recent_searches_restore_per_account_and_clear_independently() {
+    use crate::search::Recent;
+    let dir = tempfile::tempdir().unwrap();
+    let entries = [
+        Recent::Query("Музика".into()),
+        Recent::Track(Track {
+            uri: format!("spotify:track:{ID}"),
+            title: "Song".into(),
+            ..Default::default()
+        }),
+        Recent::Media(Item {
+            uri: format!("spotify:artist:{ID}"),
+            kind: Kind::Artist,
+            name: "Artist".into(),
+            image: String::new(),
+            subtitle: String::new(),
+            art: 0,
+        }),
+        Recent::Track(Track::default()),
+    ];
+    open(&dir, "one").store.save_searches(&entries).unwrap();
+    assert!(open(&dir, "two").store.searches().is_empty());
+    let store = open(&dir, "one").store;
+    assert!(matches!(store.searches().as_slice(),
+        [Recent::Query(q), Recent::Track(t), Recent::Media(m)] if q == "Музика" && t.title == "Song" && m.name == "Artist"));
+    store.save_searches(&[]).unwrap();
+    assert!(open(&dir, "one").store.searches().is_empty());
+}
 fn open(dir: &tempfile::TempDir, user: &str) -> Cache {
     Cache {
         store: Store::at(Some(dir.path().into()), user),

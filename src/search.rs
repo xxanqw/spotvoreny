@@ -200,6 +200,46 @@ impl Batch {
     }
 }
 
+pub const HISTORY_LIMIT: usize = 30;
+pub const QUICK_LIMIT: usize = 5;
+
+// Keep display snapshots, never indices into a previous session's catalog.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub enum Recent {
+    Query(String),
+    Track(Track),
+    Media(Item),
+}
+
+impl Recent {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Query(q) => !q.trim().is_empty() && q.chars().count() <= 250,
+            Self::Track(t) => {
+                !t.title.is_empty()
+                    && matches!(share::parts(&t.uri), Some(("track" | "episode", _)))
+            }
+            Self::Media(m) => {
+                !m.name.is_empty()
+                    && share::parts(&m.uri)
+                        .is_some_and(|(kind, _)| kind == Tab::media(m.kind).types())
+            }
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Query(a), Self::Query(b)) => a.to_lowercase() == b.to_lowercase(),
+            (Self::Track(a), Self::Track(b)) if a.uri.is_empty() => {
+                a.title == b.title && a.artist == b.artist
+            }
+            (Self::Track(a), Self::Track(b)) => a.uri == b.uri,
+            (Self::Media(a), Self::Media(b)) => a.uri == b.uri,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Results {
     pub term: String,
@@ -210,13 +250,23 @@ pub struct Results {
     next: [Option<usize>; 8],
     pub pending: Option<Query>,
     pub error: Option<&'static str>,
-    pub recent: Vec<String>,
+    pub recent: Vec<Recent>,
+    pub highlight: Option<usize>,
     pub scroll: f32,
     pub offline: bool,
     serial: u64,
 }
 
 impl Results {
+    pub fn reset(&mut self, term: String) {
+        *self = Self {
+            term,
+            recent: std::mem::take(&mut self.recent),
+            serial: self.serial.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+
     pub fn ids(&self, tab: Tab) -> &[Id] {
         &self.groups[tab as usize]
     }
@@ -238,13 +288,22 @@ impl Results {
         self.next[tab as usize].is_some()
     }
 
-    pub fn remember(&mut self) {
-        if self.term.is_empty() || self.recent.first() == Some(&self.term) {
-            return;
-        }
-        self.recent.retain(|q| q != &self.term);
-        self.recent.insert(0, self.term.clone());
-        self.recent.truncate(12);
+    fn selection(&self, cmd: Command, rows: &[Id], player: &Player) -> Option<Recent> {
+        use Command::*;
+        let id = match cmd {
+            Go(Page::Media(n)) | PlayFrom(Page::Media(n), _) => {
+                let item = &player.catalog.entries.get(n)?.item;
+                return self
+                    .ids(Tab::media(item.kind))
+                    .contains(&n)
+                    .then(|| Recent::Media(item.clone()));
+            }
+            Choose(index) => *rows.get(index)?,
+            PlaySingle(id) | Visit(id, _) | Like(id) | QueueAdd(id) => id,
+            _ => return None,
+        };
+        (self.ids(Tab::Tracks).contains(&id) || self.ids(Tab::Episodes).contains(&id))
+            .then(|| Recent::Track(player.tracks[id].clone()))
     }
 
     fn insert(&mut self, tab: Tab, id: Id) {
@@ -329,23 +388,121 @@ impl Results {
 }
 
 impl Spot {
+    pub(super) fn search_history_open(&self, w: &Window, cx: &App) -> bool {
+        self.page != Page::Search
+            && self.popup.is_none()
+            && !self.find.recent.is_empty()
+            && self.search.focus_handle(cx).is_focused(w)
+            && self.search.read(cx).content.is_empty()
+    }
+
+    pub(super) fn save_searches(&self) {
+        if let Some(l) = &self.live
+            && !l.user_id.is_empty()
+        {
+            l.request(account::Request::SaveSearches(
+                l.user_id.clone(),
+                self.find.recent.clone(),
+            ));
+        }
+    }
+
+    pub(super) fn remember_search(&mut self, entry: Recent) {
+        if (self.live.is_some() || matches!(entry, Recent::Query(_))) && !entry.valid() {
+            return;
+        }
+        self.find.recent.retain(|old| !old.same(&entry));
+        self.find.recent.insert(0, entry);
+        self.find.recent.truncate(HISTORY_LIMIT);
+        self.save_searches();
+    }
+
+    pub(super) fn remember_result(&mut self, cmd: Command) {
+        if self.page == Page::Search
+            && !self.find.term.is_empty()
+            && let Some(entry) = self.find.selection(cmd, &self.rows, &self.player)
+        {
+            self.remember_search(entry);
+        }
+    }
+
+    pub(super) fn open_recent(
+        &mut self,
+        index: usize,
+        play: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.find.recent.get(index).cloned() else {
+            return;
+        };
+        self.remember_search(entry.clone());
+        let cmd = match entry {
+            Recent::Query(term) => {
+                self.search.update(cx, |f, cx| f.set(&term, cx));
+                // Reopen on All, even if the previous search ended on a category.
+                self.find.tab = Tab::All;
+                self.search_changed(term, cx);
+                self.search.focus_handle(cx).focus(w);
+                return;
+            }
+            Recent::Media(item) => {
+                let n = self
+                    .player
+                    .catalog
+                    .entries
+                    .iter()
+                    .position(|e| e.item.uri == item.uri)
+                    .unwrap_or_else(|| self.player.catalog.add(item));
+                let page = Page::Media(n);
+                if play && self.player.source == page {
+                    Command::Toggle
+                } else if play {
+                    Command::PlayFrom(page, None)
+                } else {
+                    Command::Go(page)
+                }
+            }
+            Recent::Track(track) => {
+                let id = if let Some(l) = &mut self.live {
+                    l.intern_recent(&mut self.player, track)
+                } else if let Some(id) = self
+                    .player
+                    .tracks
+                    .iter()
+                    .position(|t| t.title == track.title && t.artist == track.artist)
+                {
+                    id
+                } else {
+                    return;
+                };
+                if play || self.player.tracks[id].uri.starts_with("spotify:episode:") {
+                    if self.player.current == id && self.player.source == Page::Search {
+                        Command::Toggle
+                    } else {
+                        Command::PlaySingle(id)
+                    }
+                } else {
+                    Command::Visit(id, Destination::Album)
+                }
+            }
+        };
+        self.dispatch(cmd, w, cx);
+    }
+
     pub(super) fn search_changed(&mut self, term: String, cx: &mut Context<Self>) {
         if self.page != Page::Search {
             if term.is_empty() {
                 return;
             }
             self.go(Page::Search, cx);
+            cx.notify();
         }
         if self.find.term == term && !self.find.offline {
             return;
         }
         self.search_delay.take();
-        self.find = Results {
-            term,
-            recent: std::mem::take(&mut self.find.recent),
-            serial: self.find.serial.wrapping_add(1),
-            ..Default::default()
-        };
+        self.find.reset(term);
         self.invalidate();
         self.sort = Sort::Custom;
         self.desc = false;

@@ -322,8 +322,19 @@ messages! {
     copy_failed: "Не вдалося скопіювати посилання", "Couldn’t copy link";
 
     verified_artist: "Підтверджено Spotify", "Verified by Spotify";
+    artist_details: "Відомості про виконавця", "Artist details";
+    beta: "Бета-версія", "Beta";
     world_rank(value): "№ {} у світі", "#{} in the world";
     photo_unavailable: "Фото недоступне", "Photo unavailable";
+    about_app: "Про застосунок", "About Spotvoreny";
+    about_app_hint: "Неофіційний клієнт Spotify для Linux", "Unofficial Spotify client for Linux";
+    app_version(value): "Версія {}", "Version {}";
+    app_license: "Ліцензія", "License";
+    artist_followers: "Підписники", "Followers";
+    artist_monthly(value): "Слухачі за місяць · {}", "{} monthly listeners";
+    artist_listeners: "Слухачі за місяць", "Monthly listeners";
+    listener_cities: "Де слухають найбільше", "Top cities";
+    city_count(value): "Слухачі · {}", "{} listeners";
     about_artist: "Про виконавця", "About the artist";
     view_artist: "До виконавця", "View artist";
 
@@ -396,6 +407,11 @@ messages! {
     nothing_found(value): "Нічого не знайдено за запитом «{}»", "No results for “{}”";
     check_spelling: "Перевір написання або спробуй інший запит.", "Check your spelling or try another search.";
     recent_searches: "Нещодавні пошуки", "Recent searches";
+    clear_searches: "Очистити історію пошуку", "Clear recent searches";
+    clear_searches_title: "Очистити історію пошуку?", "Clear recent searches?";
+    clear_searches_note: "Усі нещодавні пошуки цього акаунта на цьому пристрої буде видалено.", "This will remove all recent searches for this account on this device.";
+    clear_searches_confirm: "Очистити", "Clear";
+    forget_search: "Видалити з історії пошуку", "Remove from recent searches";
     search_help: "Знайди трек, виконавця, альбом або подкаст.", "Search for a song, artist, album or podcast.";
     top_result: "Найкращий результат", "Top result";
     track_by(value): "Трек • {}", "Song • {}";
@@ -403,7 +419,11 @@ messages! {
 
     general: "Загальні", "General";
     visualizer: "Візуалізатор", "Visualizer";
-    keyboard: "Клавіатура", "Keyboard";
+    connections: "Підключення", "Connections";
+    keyboard: "Клавіші", "Shortcuts";
+    window_layout: "Інтерфейс", "Interface";
+    player_panel: "Показувати праву панель", "Show the right sidebar";
+    close_settings: "Закрити налаштування", "Close settings";
     demo_mode: "Деморежим", "Demo mode";
     spotify_account: "Обліковий запис Spotify", "Spotify account";
     local_library: "Локальна медіатека", "Local library";
@@ -422,10 +442,8 @@ messages! {
     controls: "Керування плеєром", "Player controls";
     check_updates: "Перевірити оновлення", "Check for updates";
     restart: "Перезапустити", "Restart";
-    appearance: "Вигляд", "Appearance";
     compact_list: "Компактний список треків", "Compact track list";
     collapse_library: "Згорнути медіатеку", "Collapse library";
-    now_playing_panel: "Панель «Зараз грає»", "Now Playing panel";
     panel_hint: "Обкладинка, текст пісні та виконавець праворуч.", "Show artwork, lyrics and artist on the right.";
     smooth_scrolling: "Плавне прокручування коліщатком", "Smooth mouse wheel scrolling";
     canvas_hint: "Показувати відео в панелі «Зараз грає».", "Show video in the Now Playing panel.";
@@ -499,10 +517,6 @@ messages! {
     add_color: "+ Додати", "+ Add";
     one_color: "Один колір", "Single color";
     hex_hint: "Введи HEX-код. «Один колір» замінить ним усю палітру.", "Enter a HEX code. “Single color” replaces the whole palette with it.";
-    visualizer_disabled: "Візуалізатор вимкнено", "Visualizer off";
-    demo_fps(value): "Демо · {} FPS", "Demo · {} FPS";
-    resume_demo: "Продовжити демо", "Resume demo";
-    pause_demo: "Призупинити демо", "Pause demo";
 
     dj_talking: "DJ говорить", "DJ speaking";
     changing_theme: "Змінюємо тему…", "Changing theme…";

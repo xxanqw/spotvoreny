@@ -104,114 +104,327 @@ fn controls(n: usize, d: &catalog::Details, cx: &Cx) -> Div {
             .rounded_full(),
         )
 }
+fn gallery_button(n: usize, next: bool, cx: &Cx) -> Stateful<Div> {
+    let (id, arrow) = if next {
+        ("next-photo", "right")
+    } else {
+        ("prev-photo", "left")
+    };
+    button(id, arrow, 21., INK, Cmd::CyclePhoto(n, next), cx)
+        .debug_selector(move || id.into())
+        .rounded_full()
+        .bg(rgba(0x00000088))
+}
+
+fn fact_row(fact: &catalog::ArtistFact) -> Div {
+    use catalog::ArtistFact::*;
+    let (symbol, text) = match fact {
+        Verified => ("verified", tr::verified_artist()),
+        Releases(text) => ("album", text.as_str()),
+        EditorialPlaylists(text) => ("list", text.as_str()),
+        Tours(text) => ("ticket", text.as_str()),
+        Registered(text) => ("artist", text.as_str()),
+        FreshFinds(text) => ("note", text.as_str()),
+    };
+    let color = if matches!(fact, Verified) {
+        0xbfeacb
+    } else {
+        SUB
+    };
+    row()
+        .items_start()
+        .w_full()
+        .flex_none()
+        .gap(px(12.))
+        .child(icon(symbol, 16., color).mt(px(2.)))
+        .child(
+            space()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(rgb(SUB))
+                .whitespace_normal()
+                .child(text.to_owned()),
+        )
+}
+
+fn artist_details(facts: &catalog::ArtistFacts) -> Div {
+    let section = col().w_full().flex_none().mt(px(10.)).gap(px(12.));
+    if facts.rows.is_empty() {
+        return section
+            .debug_selector(|| "loading-artist-facts".into())
+            .child(skeleton::line(0.52, 16.))
+            .child(skeleton::line(0.95, 13.))
+            .child(skeleton::line(0.78, 13.));
+    }
+    section
+        .debug_selector(|| "artist-facts".into())
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(bold(tr::artist_details(), 16., INK))
+                .child(
+                    bold(tr::beta(), 11., SIDE)
+                        .rounded(px(4.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .bg(rgb(GREEN)),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .flex_none()
+                .rounded(px(8.))
+                .p(px(16.))
+                .bg(rgb(0x1f1f1f))
+                .gap(px(14.))
+                .children(facts.rows.iter().map(fact_row)),
+        )
+}
+
+fn audience(profile: &catalog::ArtistProfile) -> Div {
+    let mut list = col()
+        .w(px(186.))
+        .flex_none()
+        .gap(px(20.))
+        .debug_selector(|| "artist-audience".into());
+    for (number, title) in [
+        (profile.followers, tr::artist_followers()),
+        (profile.listeners, tr::artist_listeners()),
+    ] {
+        if let Some(value) = number {
+            let size = if value >= 100_000_000 { 24. } else { 28. };
+            list = list.child(
+                col()
+                    .child(bold(tr::grouped(value), size, INK))
+                    .child(label(title, 14., SUB)),
+            );
+        }
+    }
+    if !profile.cities.is_empty() {
+        list = list.child(
+            col()
+                .gap(px(13.))
+                .debug_selector(|| "listener-cities".into())
+                .child(bold(tr::listener_cities(), 14., INK))
+                .children(profile.cities.iter().map(|city| {
+                    col()
+                        .child(bold(city.name.clone(), 14., INK).whitespace_normal())
+                        .child(label(tr::city_count(tr::grouped(city.listeners)), 13., SUB))
+                })),
+        );
+    }
+    if !profile.links.is_empty() {
+        list =
+            list.child(col().items_start().children(
+                profile.links.iter().enumerate().map(|(i, (name, url))| {
+                    external_link(("social", i), name.clone(), url.clone())
+                }),
+            ));
+    }
+    list
+}
+
 impl Spot {
-    pub(super) fn about(&self, n: usize, width: f32, cx: &Cx) -> Div {
+    pub(super) fn artist_preview(
+        &self,
+        n: usize,
+        width: f32,
+        height: f32,
+        cx: &Cx,
+    ) -> Stateful<Div> {
         let entry = &self.player.catalog.entries[n];
-        let item = &entry.item;
         let d = &entry.details;
-        let wide = width >= 740.;
-        let size = if wide {
-            (width * 0.39).min(484.)
+        let inset = (width * 0.065).clamp(20., 40.);
+        let image = d.gallery.first().unwrap_or(&entry.item.image);
+        let mut card = clickable("about", Cmd::About(n), cx)
+            .debug_selector(|| "artist-card".into())
+            .relative()
+            .mt(px(12.))
+            .w(px(width))
+            .h(px(height))
+            .overflow_hidden()
+            .rounded(px(9.))
+            .bg(rgb(0x242424));
+        if !image.is_empty() {
+            card = card.child(
+                img(original_art(image))
+                    .id("about-cover")
+                    .with_loading(|| skeleton::block(9.).size_full().into_any_element())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(9.)),
+            );
+        } else if self.live.is_none() {
+            card = card.child(cover(entry.item.art, width).h(px(height)).rounded(px(9.)));
+        }
+        let profile = d.artist_profile.as_deref();
+        let stats = if let Some(value) = profile.and_then(|p| p.listeners) {
+            tr::artist_monthly(tr::grouped(value))
+        } else if entry.item.has_subtitle() {
+            entry.item.subtitle_text()
         } else {
-            (width - 48.).min(320.)
+            entry.item.name.clone()
         };
-        let portrait = col()
-            .flex_none()
-            .w(px(size))
-            .gap(px(12.))
-            .when_some(d.gallery.get(d.photo_index), |el, url| {
-                el.child(
-                    clickable("artist-photo", Cmd::Open(Popup::Photo(n)), cx)
-                        .debug_selector(|| "artist-photo".into())
-                        .relative()
-                        .size(px(size))
-                        .bg(rgb(0x191919))
-                        .rounded(px(9.))
-                        .child(photo(url, size, size))
-                        .child(
-                            row()
+        card.child(gradient(180., 0x0000000a, 0x000000dc).rounded(px(9.)))
+            .child(
+                col()
+                    .absolute()
+                    .left(px(inset))
+                    .right(px(inset))
+                    .bottom(px(inset))
+                    .gap(px(9.))
+                    .child(bold(stats, 16., INK))
+                    .when(!d.bio.is_empty(), |s| {
+                        s.child(
+                            bio_preview(&d.bio, 15., 22., INK)
+                                .debug_selector(|| "artist-preview".into()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(9.))
+                    .hover(|s| s.bg(rgba(0xffffff0a))),
+            )
+            .child(corners_on(BG))
+    }
+
+    pub(super) fn about(&self, n: usize, width: f32, height: f32, cx: &Cx) -> Div {
+        let entry = &self.player.catalog.entries[n];
+        let d = &entry.details;
+        let w = (width - 72.).min(768.);
+        let h = (height - 72.).min(780.);
+        let photo_h = (w * 0.5625).min(h * 0.56);
+        let mut body = col().id(("about", n)).size_full().overflow_y_scroll();
+        if let Some(url) = d.gallery.get(d.photo_index) {
+            body = body.child(
+                row()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(photo_h))
+                    .bg(rgb(SIDE))
+                    .child(
+                        clickable("artist-photo", Cmd::Open(Popup::Photo(n)), cx)
+                            .debug_selector(|| "artist-photo".into())
+                            .size_full()
+                            .tooltip(|_, cx| cx.new(|_| Tip(tr::photos())).into())
+                            .child(photo(url, w, photo_h)),
+                    )
+                    .when(d.gallery.len() > 1, |s| {
+                        s.child(
+                            gallery_button(n, false, cx)
                                 .absolute()
-                                .bottom(px(12.))
-                                .right(px(12.))
-                                .size(px(34.))
-                                .bg(rgba(0x000000aa))
-                                .rounded_full()
-                                .justify_center()
-                                .child(icon("expand", 16., INK)),
-                        ),
-                )
-            })
-            .when(d.gallery.len() > 1, |el| el.child(controls(n, d, cx)))
-            .when(d.gallery.is_empty(), |el| {
-                el.child(art_shape(
-                    &item.image,
-                    item.art,
-                    size,
-                    self.live.is_some(),
-                    true,
-                ))
-            });
+                                .left(px(16.))
+                                .top(px(photo_h * 0.5 - 16.)),
+                        )
+                        .child(
+                            gallery_button(n, true, cx)
+                                .absolute()
+                                .right(px(16.))
+                                .top(px(photo_h * 0.5 - 16.)),
+                        )
+                        .child(
+                            label(
+                                format!("{} / {}", d.photo_index + 1, d.gallery.len()),
+                                13.,
+                                INK,
+                            )
+                            .absolute()
+                            .bottom(px(12.))
+                            .right(px(16.))
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .bg(rgba(0x000000aa)),
+                        )
+                    }),
+            );
+        }
         let info = col()
+            .debug_selector(|| "artist-info".into())
             .min_w_0()
+            .flex_1()
             .gap(px(14.))
-            .items_start()
-            .when(wide, |el| el.flex_1())
-            .when(!wide, |el| el.w_full().flex_none())
             .child(
                 row()
-                    .gap(px(12.))
-                    .child(bold(tr::about_artist(), 15., SUB))
-                    .when_some(d.world_rank, |el, rank| el.child(rank_badge(rank))),
+                    .gap(px(7.))
+                    .child(bold(entry.item.name.clone(), 22., INK).min_w_0())
+                    .when(d.verified, |s| {
+                        s.child(verified_badge("about-verified", 18., 0xbfeacb))
+                    }),
             )
-            .child(
-                bold(item.name.clone(), if wide { 38. } else { 30. }, INK)
-                    .whitespace_normal()
-                    .line_clamp(3),
-            )
-            .when(item.has_subtitle(), |el| {
-                el.child(label(item.subtitle_text(), 15., SUB))
+            .when_some(d.world_rank, |s, rank| {
+                s.child(row().child(rank_badge(rank)))
             })
-            .when(!d.bio.is_empty(), |el| {
-                el.child(
+            .when(!d.bio.is_empty(), |s| {
+                s.child(
                     div()
                         .w_full()
                         .flex_none()
-                        .mt(px(6.))
                         .text_size(px(16.))
                         .line_height(px(25.))
                         .debug_selector(|| "full-bio".into())
                         .child(biography(&d.bio, 16., 0xe5e5e5)),
                 )
-            });
-        panel(width).child(
-            col()
-                .id(("about", n))
-                .overflow_y_scroll()
-                .min_h_0()
-                .size_full()
-                .p(px(24.))
-                .gap(px(22.))
-                .child(
-                    clickable("artist-back", Cmd::History(false), cx)
-                        .flex_none()
-                        .gap(px(10.))
-                        .child(icon("left", 15., SUB))
-                        .child(bold(tr::view_artist(), 14., SUB).hover_underline(Some(INK))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .w_full()
-                        .gap(px(if wide { 30. } else { 18. }))
-                        .when(wide, |s| s.flex_row().items_start())
-                        .when(!wide, |s| s.flex_col().items_center())
-                        .when(!d.gallery.is_empty() || self.live.is_none(), |s| {
-                            s.child(portrait)
-                        })
-                        .child(info),
-                ),
-        )
+            })
+            .when_some(
+                d.artist_facts.as_deref().filter(|facts| {
+                    !facts.rows.is_empty() || (facts.page.busy && !facts.page.loaded)
+                }),
+                |s, facts| s.child(artist_details(facts)),
+            );
+        body = body.child(
+            row()
+                .items_start()
+                .w_full()
+                .flex_none()
+                .p(px(32.))
+                .gap(px(26.))
+                .when_some(d.artist_profile.as_deref(), |s, p| s.child(audience(p)))
+                .child(info),
+        );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                clickable("artist-backdrop", Cmd::History(false), cx)
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x000000b5))
+                    .cursor_default(),
+            )
+            .child(
+                col()
+                    .relative()
+                    .w(px(w))
+                    .h(px(h))
+                    .occlude()
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .bg(rgb(BG))
+                    .shadow_lg()
+                    .child(body)
+                    .child(
+                        button("artist-back", "close", 16., INK, Cmd::History(false), cx)
+                            .occlude()
+                            .debug_selector(|| "artist-back".into())
+                            .absolute()
+                            .top(px(12.))
+                            .right(px(12.))
+                            .bg(rgba(0x000000b0))
+                            .rounded_full()
+                            .tooltip(|_, cx| cx.new(|_| Tip(tr::view_artist())).into()),
+                    ),
+            )
     }
     pub(super) fn photo_view(&self, n: usize, width: f32, height: f32, cx: &Cx) -> Div {
         let entry = &self.player.catalog.entries[n];

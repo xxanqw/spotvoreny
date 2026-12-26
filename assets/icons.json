@@ -1,4 +1,6 @@
 {
+  "keyboard": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='1.8' fill='none' stroke-linejoin='round' stroke-linecap='round'><rect x='1.5' y='5' width='21' height='14' rx='2'/><path d='M5.5 9h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M5.5 12h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M8 15.3h8'/></svg>",
+  "ticket": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2' fill='none' stroke-linejoin='round' stroke-linecap='round'><path d='M2 5h20v4a3 3 0 0 0 0 6v4H2v-4a3 3 0 0 0 0-6Z'/><path d='M15 5v2m0 4v2m0 4v2'/></svg>",
   "dj-pointer": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 9'><path fill='white' d='M0 0h20c-4 0-8 9-10 9S4 0 0 0Z'/></svg>",
   "ask-dj": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2' fill='none' stroke-linejoin='round' stroke-linecap='round'><path d='M8 3h8a6 6 0 0 1 6 6v4a6 6 0 0 1-6 6h-5l-6 3v-4a6 6 0 0 1-3-5V9a6 6 0 0 1 6-6Z'/><path d='M8 10v2m4-5v8m4-6v4'/></svg>",
   "dj-send": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='white' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'><path d='M12 20V4m-7 7 7-7 7 7'/></svg>",

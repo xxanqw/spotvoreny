@@ -1,0 +1,20 @@
+// spotify.artistfacts.v1, CREATOR_ARTIST_FACTS. Spotify supplies the full
+// localized sentence, so only the kind of each nested message is needed.
+syntax = "proto3";
+
+message GetArtistFactsResponse {
+    string artist_id = 1;
+    repeated Fact facts = 2;
+}
+
+message Fact {
+    oneof kind {
+        bytes editorial_playlists = 1;
+        bool registered = 2;
+        bytes releases = 3;
+        bytes tours = 4;
+        bool verified = 5;
+        bytes fresh_finds = 8;
+    }
+    string localized_fact = 6;
+}

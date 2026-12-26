@@ -86,6 +86,18 @@ impl Store {
             let _ = fs::remove_dir_all(dir);
         }
     }
+    pub fn searches(&self) -> Vec<crate::search::Recent> {
+        let mut entries = self
+            .read::<Vec<crate::search::Recent>>("search-history-v1")
+            .unwrap_or_default();
+        entries.retain(crate::search::Recent::valid);
+        entries.truncate(crate::search::HISTORY_LIMIT);
+        entries
+    }
+
+    pub fn save_searches(&self, entries: &[crate::search::Recent]) -> Result<()> {
+        self.write("search-history-v1", &entries)
+    }
     // Only the first page of each home section is requested automatically.
     pub fn catalog_key(
         target: Target,
@@ -130,6 +142,13 @@ impl Store {
         }
         Some(match target {
             Target::Home(lang) => (format!("home-feed-{}", lang.locale()), 30 * MINUTE),
+            Target::ArtistFacts(_, lang) => {
+                let id = item?
+                    .uri
+                    .strip_prefix("spotify:artist:")
+                    .filter(|id| valid(id))?;
+                (format!("artist-facts-{id}-{}", lang.locale()), 60 * MINUTE)
+            }
             Target::Library => (SAVED_LIBRARY.into(), LIBRARY_TTL),
             Target::SavedAlbums => ("saved-albums".into(), LIBRARY_TTL),
             Target::FollowedArtists => (FOLLOWED_ARTISTS.into(), LIBRARY_TTL),

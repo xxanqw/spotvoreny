@@ -68,6 +68,36 @@ pub struct PublicProfile {
     pub following: Option<u64>,
     pub total: u64,
 }
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ArtistProfile {
+    pub followers: Option<u64>,
+    pub listeners: Option<u64>,
+    pub cities: Vec<ListenerCity>,
+    pub links: Vec<(String, String)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ListenerCity {
+    pub name: String,
+    pub listeners: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArtistFact {
+    Verified,
+    Releases(String),
+    EditorialPlaylists(String),
+    Tours(String),
+    Registered(String),
+    FreshFinds(String),
+}
+
+#[derive(Default)]
+pub struct ArtistFacts {
+    pub page: PageData,
+    pub rows: Vec<ArtistFact>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HomeSection {
     #[serde(default)]
@@ -113,6 +143,10 @@ pub struct Batch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_artist: Option<String>,
     pub world_rank: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_profile: Option<Box<ArtistProfile>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artist_facts: Vec<ArtistFact>,
     pub gallery: Vec<String>,
     pub follow: Option<bool>,
     pub next: Option<usize>,
@@ -138,6 +172,7 @@ pub enum Target {
     SavedAlbums,
     FollowedArtists,
     Detail(usize),
+    ArtistFacts(usize, tr::Language),
     Releases(usize, Group),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,6 +218,8 @@ pub struct Details {
     pub tuning: bool,
     pub verified: bool,
     pub world_rank: Option<u32>,
+    pub artist_profile: Option<Box<ArtistProfile>>,
+    pub artist_facts: Option<Box<ArtistFacts>>,
     pub gallery: Vec<String>,
     pub photo_index: usize,
     pub release: Option<Box<Release>>,
@@ -267,6 +304,13 @@ impl Catalog {
     pub fn current(&self, target: Target) -> bool {
         match target {
             Target::Detail(n) | Target::Releases(n, _) => n < self.entries.len(),
+            Target::ArtistFacts(n, language) => {
+                language == tr::current()
+                    && self
+                        .entries
+                        .get(n)
+                        .is_some_and(|e| e.item.kind == Kind::Artist)
+            }
             Target::Home(language) => language == crate::i18n::current(),
             Target::Section(i, id, language) => {
                 language == crate::i18n::current()
@@ -285,6 +329,13 @@ impl Catalog {
             Target::FollowedArtists => &mut self.artists,
             Target::Profile => &mut self.profile,
             Target::Detail(n) => &mut self.entries[n].data,
+            Target::ArtistFacts(n, _) => {
+                &mut self.entries[n]
+                    .details
+                    .artist_facts
+                    .get_or_insert_with(Default::default)
+                    .page
+            }
             Target::Releases(n, group) => &mut self.entries[n].details.discography[group as usize],
         }
     }
@@ -327,6 +378,18 @@ impl Catalog {
         self.shortcuts.clear();
     }
     pub fn apply(&mut self, target: Target, offset: usize, mut batch: Batch, tracks: Vec<Id>) {
+        if let Target::ArtistFacts(n, _) = target {
+            let facts = self.entries[n]
+                .details
+                .artist_facts
+                .get_or_insert_with(Default::default);
+            facts.rows = batch.artist_facts;
+            facts.page = PageData {
+                loaded: true,
+                ..Default::default()
+            };
+            return;
+        }
         if matches!(target, Target::Home(_)) {
             self.clear_home();
             let mut featured = std::collections::HashSet::new();
@@ -514,6 +577,7 @@ impl Catalog {
                     entry.details.verified =
                         batch.verified_artist.as_deref() == Some(entry.item.uri.as_str());
                     entry.details.world_rank = batch.world_rank;
+                    entry.details.artist_profile = batch.artist_profile;
                     entry.details.gallery = batch.gallery;
                     if entry.details.gallery.is_empty() {
                         for url in [&entry.item.image, &batch.banner] {

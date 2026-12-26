@@ -32,7 +32,11 @@ impl Grid {
 }
 pub(super) fn recovery(error: LoadError, target: Target) -> (&'static str, &'static str, Cmd) {
     match error {
-        LoadError::Access => (tr::more_access(), tr::settings(), Cmd::Go(Page::Settings)),
+        LoadError::Access => (
+            tr::more_access(),
+            tr::settings(),
+            Cmd::SettingsTab(SettingsTab::Connections),
+        ),
         LoadError::RateLimit => (tr::request_limit(), tr::retry(), Cmd::LoadMore(target)),
         LoadError::Unavailable => (tr::load_failed(), tr::retry(), Cmd::LoadMore(target)),
     }
@@ -181,7 +185,7 @@ impl Spot {
     ) -> Div {
         let p = &self.player;
         let artist_tabs = (7..=9).contains(&r)
-            && matches!(self.page, Page::Media(n) if has_artist_tabs(&p.catalog.entries[n].details));
+            && matches!(self.page, Page::Media(n) | Page::About(n) if has_artist_tabs(&p.catalog.entries[n].details));
         let title: &str = match r {
             6 => tr::discography(),
             7..=9 if artist_tabs => tr::explore_artist(),
@@ -294,7 +298,7 @@ impl Spot {
             }
         }
         shelf = shelf.child(head);
-        if artist_tabs && let Page::Media(n) = self.page {
+        if artist_tabs && let Page::Media(n) | Page::About(n) = self.page {
             let detail = &p.catalog.entries[n].details;
             let mut filters = row().gap(px(6.)).h_full().w_full();
             for tab in ArtistTab::ALL {
@@ -319,7 +323,7 @@ impl Spot {
             }
             shelf = shelf.child(at(42., 34.).px(px(24.)).child(filters));
         }
-        if tabs && let Page::Media(n) = self.page {
+        if tabs && let Page::Media(n) | Page::About(n) = self.page {
             let group = p.catalog.entries[n].details.group;
             let mut filters = row().gap(px(7.)).h_full();
             for (id, name, tab) in [
@@ -506,7 +510,15 @@ impl Spot {
         let has_about = artist
             && (!detail.bio.is_empty()
                 || !detail.gallery.is_empty()
-                || detail.world_rank.is_some());
+                || detail.world_rank.is_some()
+                || detail.artist_profile.is_some());
+        let about_width = (width - 48.).min(768.);
+        let about_height =
+            if self.live.is_some() && detail.gallery.is_empty() && item.image.is_empty() {
+                184.
+            } else {
+                about_width.min((h * 0.72).clamp(236., 480.))
+            };
 
         let grid = Grid::new(width);
         let hero = if h < 460. {
@@ -560,7 +572,7 @@ impl Spot {
                 + notices_h
                 + albums
                 + related
-                + if has_about { 228. } else { 22. },
+                + if has_about { about_height + 76. } else { 22. },
             h,
         );
         let y = self.motion[0].y;
@@ -706,7 +718,7 @@ impl Spot {
                                 follow,
                                 false,
                                 if detail.follow.is_none() && !entry.data.busy {
-                                    Cmd::Go(Page::Settings)
+                                    Cmd::SettingsTab(SettingsTab::Connections)
                                 } else {
                                     Cmd::SaveItem(n)
                                 },
@@ -781,7 +793,7 @@ impl Spot {
                                 "setup-artist",
                                 tr::settings(),
                                 false,
-                                Cmd::Go(Page::Settings),
+                                Cmd::SettingsTab(SettingsTab::Connections),
                                 cx,
                             ))
                         }),
@@ -816,37 +828,11 @@ impl Spot {
             pos += related;
         }
         if has_about && pos < h {
-            let bio = if detail.bio.is_empty() {
-                tr::photos()
-            } else {
-                &detail.bio
-            };
             v = v.child(
-                at(pos, 196.)
+                at(pos, about_height + 46.)
                     .px(px(24.))
                     .child(bold(tr::about_artist(), 23., INK))
-                    .child(
-                        action("about", Cmd::About(n), cx)
-                            .debug_selector(|| "artist-card".into())
-                            .mt(px(12.))
-                            .w_full()
-                            .h(px(134.))
-                            .overflow_hidden()
-                            .p(px(17.))
-                            .bg(rgb(0x202020))
-                            .gap(px(18.))
-                            .child(if let Some(url) = detail.gallery.first() {
-                                artwork(url, 0, 100., true)
-                            } else {
-                                picture(item, 100., self.live.is_some())
-                            })
-                            .child(
-                                artist::bio_preview(bio, 15., 22., INK)
-                                    .debug_selector(|| "artist-preview".into())
-                                    .flex_1()
-                                    .min_w_0(),
-                            ),
-                    ),
+                    .child(self.artist_preview(n, about_width, about_height, cx)),
             );
         }
         panel(width).child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))

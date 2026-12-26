@@ -2,6 +2,8 @@
 name = "spotvoreny"
 version = "0.1.6"
 edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/xxanqw/spotvoreny"
 publish = false
 
 [dependencies]

@@ -510,55 +510,15 @@ impl Spot {
         style
     }
 
-    pub(super) fn visual_preview(&self, height: f32, window: &mut Window, cx: &mut Cx) -> Div {
-        let mut style = self.visual_style(window, cx);
-        style.fps = self.visual_fps();
-        self.preview.update(cx, |preview, cx| {
-            if preview.style != style {
-                if preview.style.fps != style.fps {
-                    preview.clock = FrameClock::default()
-                }
-                preview.style = style;
-                cx.notify()
-            }
-        });
-        div()
-            .w_full()
-            .h(px(height))
-            .flex_none()
-            .child(self.preview.clone())
-    }
-
-    pub(super) fn visual_settings(&self, width: f32, cx: &Cx) -> Div {
+    pub(super) fn visual_settings(&self, width: f32, window: &mut Window, cx: &mut Cx) -> Div {
         use settings::{card, divider, note};
         let prefs = self.player.prefs.settings.visualizer;
-        let selected = |edit| matches!(edit, Edit::Mode(m) if m == prefs.mode);
-        let mode = col()
-            .flex_none()
-            .gap(px(4.))
-            .child(segments(
-                [
-                    ("vis-off", tr::off(), Edit::Mode(Mode::Off)),
-                    ("vis-bars", tr::spectrum(), Edit::Mode(Mode::Spectrum)),
-                    ("vis-wave", tr::wave(), Edit::Mode(Mode::Wave)),
-                ],
-                cx,
-                selected,
-            ))
-            .child(segments(
-                [
-                    ("vis-mirror", tr::mirror(), Edit::Mode(Mode::Mirror)),
-                    ("vis-contour", tr::contour(), Edit::Mode(Mode::Contour)),
-                    ("vis-glow", tr::glow(), Edit::Mode(Mode::Glow)),
-                ],
-                cx,
-                selected,
-            ));
         let enabled = prefs.mode != Mode::Off;
         let basic = card()
-            .child(control(tr::mode(), mode).h(px(100.)))
+            .child(mode_picker(self.visual_style(window, cx), width, cx))
             .when(enabled, |s| {
                 s.child(divider()).child(control(
+                    width,
                     tr::brightness(),
                     segments(
                         [
@@ -627,7 +587,7 @@ impl Spot {
                 .hover(|s| s.bg(rgb(0x444444)))
                 .child(bold(text, 17., if value == current { SUB } else { INK }))
         };
-        let mut rates = row().w_full().flex_none().gap(px(6.)).mb(px(11.));
+        let mut rates = row().w_full().flex_none().gap(px(4.)).mb(px(11.));
         for rate in presets {
             let active = current == rate;
             rates = rates.child(
@@ -647,6 +607,8 @@ impl Spot {
                 row()
                     .w_full()
                     .mt(px(9.))
+                    .flex_wrap()
+                    .gap(px(6.))
                     .justify_between()
                     .child(bold(title, 16., INK))
                     .child(
@@ -689,7 +651,7 @@ impl Spot {
             cx,
             |edit| matches!(edit,Edit::Cover(v) if v==prefs.cover),
         );
-        let mut group = card().child(control(tr::colors(), source));
+        let mut group = card().child(control(width, tr::colors(), source));
         if prefs.cover {
             return group;
         }
@@ -805,15 +767,90 @@ impl Spot {
     }
 }
 
-fn control(title: &'static str, choices: Div) -> Div {
-    row()
+fn mode_picker(style: Style, width: f32, cx: &Cx) -> Div {
+    let choices = [
+        ("vis-off", tr::off(), Mode::Off),
+        ("vis-bars", tr::spectrum(), Mode::Spectrum),
+        ("vis-wave", tr::wave(), Mode::Wave),
+        ("vis-mirror", tr::mirror(), Mode::Mirror),
+        ("vis-contour", tr::contour(), Mode::Contour),
+        ("vis-glow", tr::glow(), Mode::Glow),
+    ];
+    let mut group = col()
         .w_full()
         .flex_none()
-        .h(px(58.))
-        .gap(px(12.))
-        .justify_between()
-        .child(label(title, 15., INK))
-        .child(choices)
+        .py(px(10.))
+        .gap(px(8.))
+        .child(bold(tr::mode(), 16., INK));
+    let compact = width < 590.;
+    for modes in choices.chunks(if compact { 3 } else { 6 }) {
+        let mut line = row().w_full().gap(px(6.)).flex_none();
+        for &(id, title, mode) in modes {
+            let selected = mode == style.mode;
+            let sample = Style {
+                mode,
+                bars: visualizer::MIN_BARS,
+                strength: 3,
+                ..style
+            };
+            let thumbnail = row()
+                .w_full()
+                .h(px(if compact { 22. } else { 30. }))
+                .justify_center()
+                .overflow_hidden()
+                .rounded(px(4.))
+                .bg(rgb(SIDE))
+                .when(mode == Mode::Off, |s| s.child(icon("close", 16., SUB)))
+                .when(mode != Mode::Off, |s| {
+                    s.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |area, _, window, _| {
+                                if mode == Mode::Glow {
+                                    paint_pulse(window, area, sample, 0.9, 1.5);
+                                } else {
+                                    paint(window, area, sample, &MODE_SAMPLE);
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                });
+            line = line.child(
+                clickable(id, Cmd::Visual(Edit::Mode(mode)), cx)
+                    .debug_selector(move || id.into())
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(px(5.))
+                    .p(px(5.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(if selected { GREEN } else { 0x343434 }))
+                    .bg(rgb(if selected { 0x20342a } else { 0x252525 }))
+                    .hover(move |s| s.border_color(rgb(if selected { GREEN } else { SUB })))
+                    .child(thumbnail)
+                    .child(bold(title, 12., if selected { GREEN } else { INK })),
+            );
+        }
+        group = group.child(line);
+    }
+    group
+}
+
+fn control(width: f32, title: &'static str, choices: Div) -> Div {
+    let container = if width < 490. {
+        col()
+    } else {
+        row().justify_between()
+    };
+    container
+        .w_full()
+        .flex_none()
+        .py(px(12.))
+        .gap(px(10.))
+        .child(bold(title, 15., INK))
+        .child(choices.when(width < 490., |s| s.w_full()))
 }
 
 fn segments<const N: usize>(
@@ -846,158 +883,24 @@ fn segments<const N: usize>(
     group
 }
 
-// A silent demonstration uses the player renderer directly. It never requests
-// a PipeWire stream and never subscribes to audio or alters playback.
-#[derive(Default)]
-pub(crate) struct Preview {
-    style: Style,
-    clock: FrameClock,
-    scheduled: bool,
-    elapsed: Duration,
-    last: Option<Instant>,
-    paused: bool,
-}
-
-impl Preview {
-    fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scheduled || self.paused || self.style.mode == Mode::Off {
-            return;
-        }
-        self.scheduled = true;
-        let weak = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = weak.update(cx, |preview, cx| {
-                preview.scheduled = false;
-                if preview.paused || preview.style.mode == Mode::Off {
-                    return;
-                }
-                let now = Instant::now();
-                if preview.clock.due(now, preview.style.frame_rate()) {
-                    if let Some(last) = preview.last.replace(now) {
-                        preview.elapsed += now
-                            .saturating_duration_since(last)
-                            .min(Duration::from_millis(100));
-                    }
-                    // A rendered preview schedules the next tick. Hidden tabs stop here.
-                    cx.notify();
-                } else {
-                    preview.schedule(window, cx);
-                }
-            });
-        });
-    }
-}
-
-fn demo_frame(t: f32) -> Frame {
-    let mut frame = Frame {
-        pulse: (1. - (t * 1.55).fract()).powi(5) * 0.82,
-        ..Default::default()
-    };
+// The mode icons share one static shape. Only the player listens to audio and animates.
+static MODE_SAMPLE: std::sync::LazyLock<Frame> = std::sync::LazyLock::new(|| {
+    let mut frame = Frame::default();
     for (i, level) in frame.levels.iter_mut().enumerate() {
         let x = i as f32 / (BANDS - 1) as f32;
-        let band = (x * 9. - t * 1.7).sin() * 0.16 + (x * 19. + t * 2.7).cos() * 0.09;
-        let ripple = (x * 77. + t * 5.).sin() * 0.08 + (x * 193. - t * 3.3).sin() * 0.055;
-        *level = (0.36 + band + ripple + frame.pulse * 0.22 * (1. - x)).clamp(0.055, 0.82);
-        frame.peaks[i] = *level + 0.055 + 0.028 * (x * 47. + t * 5.).sin();
+        *level = 0.4 + (x * 9.).sin() * 0.17 + (x * 19.).cos() * 0.09 + (x * 77.).sin() * 0.08;
+        frame.peaks[i] = *level + 0.06;
     }
     for (i, y) in frame.wave.iter_mut().enumerate() {
         let x = i as f32 / (POINTS - 1) as f32;
-        *y = ((x * 29. + t * 4.).sin() * 0.58
-            + (x * 73. - t * 6.).cos() * 0.29
-            + (x * 13. + t * 1.3).sin() * 0.12)
-            * (0.72 + 0.28 * (x * 9. + t * 2.).cos());
+        *y = (x * 29.).sin() * 0.56 + (x * 73.).cos() * 0.28 + (x * 13.).sin() * 0.12;
     }
     frame
-}
-
-impl Render for Preview {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let style = self.style;
-        let enabled = style.mode != Mode::Off;
-        self.schedule(window, cx);
-        let paused = self.paused;
-        let t = self.elapsed.as_secs_f32();
-        let mut body = div()
-            .size_full()
-            .relative()
-            .bg(rgb(SIDE))
-            .overflow_hidden()
-            .rounded(px(12.))
-            .debug_selector(|| "vis-preview".into());
-        if !enabled {
-            return body.flex().items_center().justify_center().child(label(
-                tr::visualizer_disabled(),
-                14.,
-                SUB,
-            ));
-        }
-        body = body.child(
-            canvas(
-                |_, _, _| (),
-                move |area, _, w, _| {
-                    let frame = demo_frame(t);
-                    paint(w, area, style, &frame);
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
-        body.child(
-            row()
-                .absolute()
-                .top(px(10.))
-                .left(px(14.))
-                .right(px(12.))
-                .justify_between()
-                .child(
-                    row()
-                        .h(px(28.))
-                        .gap(px(7.))
-                        .rounded_full()
-                        .bg(rgba(0x121212db))
-                        .px(px(10.))
-                        .child(div().size(px(6.)).rounded_full().bg(rgb(if paused {
-                            SUB
-                        } else {
-                            GREEN
-                        })))
-                        .child(bold(tr::demo_fps(style.frame_rate()), 12., INK)),
-                )
-                .child(
-                    row()
-                        .id("preview-pause")
-                        .debug_selector(|| "preview-pause".into())
-                        .cursor_pointer()
-                        .on_click(cx.listener(|preview, _, _, cx| {
-                            preview.paused = !preview.paused;
-                            preview.last = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| {
-                                Tip(if paused {
-                                    tr::resume_demo()
-                                } else {
-                                    tr::pause_demo()
-                                })
-                            })
-                            .into()
-                        })
-                        .size(px(32.))
-                        .rounded_full()
-                        .justify_center()
-                        .bg(rgb(0x292929))
-                        .hover(|s| s.bg(rgb(0x444444)))
-                        .child(icon(if paused { "play" } else { "pause" }, 15., INK)),
-                ),
-        )
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameClock, Instant, Settings, Style, demo_frame, parse_color, sample};
+    use super::{FrameClock, Instant, MODE_SAMPLE, Settings, Style, parse_color, sample};
     use std::time::Duration;
 
     #[test]
@@ -1051,23 +954,15 @@ mod tests {
     }
 
     #[test]
-    fn demo_animates_with_bounded_levels() {
-        let start = demo_frame(0.);
-        let next = demo_frame(0.25);
-        assert_ne!(start.wave, next.wave);
-        assert_ne!(start.levels, next.levels);
-        assert!(start.pulse > next.pulse);
-        for i in 0..120 {
-            let frame = demo_frame(i as f32 / 30.);
-            assert!(frame.wave.iter().all(|v| v.abs() <= 1.));
-            for (&level, peak) in frame.levels.iter().zip(frame.peaks) {
-                assert!(0. < level && level < peak && peak <= 1.);
-            }
+    fn mode_icons_have_bounded_levels() {
+        assert!(MODE_SAMPLE.wave.iter().all(|v| v.abs() <= 1.));
+        for (&level, peak) in MODE_SAMPLE.levels.iter().zip(MODE_SAMPLE.peaks) {
+            assert!(0. < level && level < peak && peak <= 1.);
         }
     }
 
     #[gpui::test]
-    fn settings_preview_is_pinned_and_pauses_independently(cx: &mut gpui::TestAppContext) {
+    fn visual_settings_apply_to_player_and_keep_scroll_position(cx: &mut gpui::TestAppContext) {
         use crate::{Page, Player, Spot, ui::SettingsTab, visualizer::Mode};
         use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px, size};
         let (spot, cx) = cx.add_window_view(|w, cx| {
@@ -1084,23 +979,20 @@ mod tests {
         };
         click(cx, "settings-visualizer");
         let playing = spot.read_with(cx, |s, _| s.player.playing);
-        click(cx, "preview-pause");
-        spot.read_with(cx, |s, cx| {
-            assert!(s.preview.read(cx).paused);
-            assert_eq!(s.player.playing, playing);
-        });
+        assert!(cx.debug_bounds("vis-preview").is_none());
         click(cx, "vis-bars-192");
         click(cx, "bars-inc");
         click(cx, "vis-mirror");
-        spot.read_with(cx, |s, cx| {
-            let style = s.preview.read(cx).style;
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.player.playing, playing);
+            let style = s.player.prefs.settings.visualizer;
             assert_eq!(style.mode, Mode::Mirror);
             assert_eq!(style.bar_count(), 193);
             assert_eq!(style.frame_rate(), 60);
         });
         click(cx, "vis-bars-slider");
         assert_eq!(
-            spot.read_with(cx, |s, cx| s.preview.read(cx).style.bar_count()),
+            spot.read_with(cx, |s, _| s.player.prefs.settings.visualizer.bar_count()),
             132
         );
         let colors_top = cx.debug_bounds("vis-art").unwrap().top();
@@ -1111,41 +1003,52 @@ mod tests {
         ] {
             click(cx, id);
             assert_eq!(
-                spot.read_with(cx, |s, cx| s.preview.read(cx).style.mode),
+                spot.read_with(cx, |s, _| s.player.prefs.settings.visualizer.mode),
                 mode
             );
             assert!(cx.debug_bounds("vis-art").unwrap().top() < colors_top);
         }
         click(cx, "vis-bars");
         assert_eq!(
-            spot.read_with(cx, |s, cx| s.preview.read(cx).style.bar_count()),
+            spot.read_with(cx, |s, _| s.player.prefs.settings.visualizer.bar_count()),
             132
         );
         cx.simulate_resize(size(px(760.), px(490.)));
-        let preview = cx.debug_bounds("vis-preview").unwrap();
+        let tabs = cx.debug_bounds("settings-visualizer").unwrap();
         let mode = cx.debug_bounds("vis-wave").unwrap();
-        assert!(mode.top() > preview.bottom() && mode.right() <= preview.right());
+        assert!(
+            mode.top() > tabs.bottom()
+                && mode.right() <= cx.debug_bounds("settings-page").unwrap().right()
+        );
+        assert!(
+            cx.debug_bounds("vis-glow").unwrap().bottom()
+                <= cx.debug_bounds("settings-page").unwrap().bottom()
+        );
         cx.simulate_event(ScrollWheelEvent {
             position: mode.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
             ..Default::default()
         });
         cx.run_until_parked();
-        assert_eq!(cx.debug_bounds("vis-preview").unwrap(), preview);
-        assert!(cx.debug_bounds("vis-wave").unwrap().top() < mode.top());
+        assert_eq!(cx.debug_bounds("settings-visualizer").unwrap(), tabs);
+        let scrolled = cx.debug_bounds("vis-wave").unwrap().top();
+        assert!(scrolled < mode.top());
         click(cx, "settings-keyboard");
         assert_eq!(
             spot.read_with(cx, |s, _| s.settings_tab),
             SettingsTab::Keyboard
         );
         assert!(cx.debug_bounds("settings-shortcuts").is_some());
+        click(cx, "settings-visualizer");
+        assert_eq!(cx.debug_bounds("vis-wave").unwrap().top(), scrolled);
+        click(cx, "settings-keyboard");
         spot.update(cx, |s, cx| {
             s.player.prefs.settings.visualizer.mode = Mode::Off;
             cx.notify();
         });
         click(cx, "settings-visualizer");
         assert_eq!(
-            spot.read_with(cx, |s, cx| s.preview.read(cx).style.mode),
+            spot.read_with(cx, |s, _| s.player.prefs.settings.visualizer.mode),
             Mode::Off
         );
         assert!(cx.debug_bounds("vis-off").is_some());

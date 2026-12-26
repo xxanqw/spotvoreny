@@ -4,7 +4,7 @@
 use crate::i18n as tr;
 use crate::{
     account::{API, art, items, string, track, valid},
-    catalog::{Batch, Item, Kind, Target},
+    catalog::{ArtistProfile, Batch, Item, Kind, ListenerCity, Target},
     metadata::{CatalogClient, plain_text},
     model::Track,
     release::{Format, Group, Release},
@@ -124,6 +124,7 @@ fn parse_shelf(data: &Value, offset: usize) -> Result<Batch> {
 }
 pub const PLAYLIST_ITEMS: &str = "playlist-items:";
 const ALBUM_COUNTS: &str = "album-counts:";
+const ARTIST_FACTS: &str = "artist-facts:";
 const HOME: &str = "spotify:collection:home-feed";
 const PROFILE: &str = "spotify:collection:public-profile";
 const LIBRARY: &str = "spotify:collection:your-library";
@@ -499,6 +500,70 @@ pub async fn panel_artist(session: &Session, card: &mut crate::account::Card) ->
     Ok(())
 }
 
+fn artist_link(link: &Value) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(link["url"].as_str()?).ok()?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    let title = match host.strip_prefix("www.").unwrap_or(host) {
+        "instagram.com" => "Instagram",
+        "facebook.com" => "Facebook",
+        "twitter.com" | "x.com" => "X",
+        "youtube.com" => "YouTube",
+        "tiktok.com" => "TikTok",
+        "wikipedia.org" => "Wikipedia",
+        h if h.ends_with(".wikipedia.org") => "Wikipedia",
+        _ => return None,
+    };
+    Some((title.into(), url.into()))
+}
+
+fn artist_profile(a: &Value) -> Option<Box<ArtistProfile>> {
+    let stats = &a["stats"];
+    let mut profile = ArtistProfile {
+        followers: number(&stats["followers"]),
+        listeners: number(&stats["monthlyListeners"]),
+        links: items(&a["profile"]["externalLinks"]["items"])
+            .filter_map(artist_link)
+            .collect(),
+        ..Default::default()
+    };
+    for row in items(&stats["topCities"]["items"]) {
+        let city = row["city"].as_str().unwrap_or_default().trim();
+        let country = row["country"].as_str().unwrap_or_default().trim();
+        if city.is_empty() {
+            continue;
+        }
+        let Some(listeners) = number(&row["numberOfListeners"]) else {
+            continue;
+        };
+        let name = if country.is_empty() {
+            city.to_owned()
+        } else {
+            format!("{city}, {country}")
+        };
+        if !profile.cities.iter().any(|c| c.name == name) {
+            profile.cities.push(ListenerCity { name, listeners });
+        }
+        if profile.cities.len() == 5 {
+            break;
+        }
+    }
+    if profile.listeners.is_none()
+        && profile.followers.is_none()
+        && profile.cities.is_empty()
+        && profile.links.is_empty()
+    {
+        return None;
+    }
+    Some(Box::new(profile))
+}
+
 fn artist_summary(a: &Value) -> Batch {
     let mut b = Batch {
         // Keep the flag bound to the identity Spotify actually returned.
@@ -512,6 +577,7 @@ fn artist_summary(a: &Value) -> Batch {
         world_rank: number(&a["stats"]["worldRank"])
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0),
+        artist_profile: artist_profile(a),
         gallery: gallery(&a["visuals"]),
         photo: art(&a["visuals"]["avatarImage"]["sources"]),
         banner: art(&a["visuals"]["headerImage"]["sources"]),
@@ -522,7 +588,7 @@ fn artist_summary(a: &Value) -> Batch {
         ),
         ..Default::default()
     };
-    if let Some(n) = number(&a["stats"]["monthlyListeners"]) {
+    if let Some(n) = b.artist_profile.as_ref().and_then(|p| p.listeners) {
         b.stats = tr::listeners(tr::grouped(n));
     }
     b
@@ -699,7 +765,86 @@ fn parse_home(body: &Value) -> Result<Batch> {
     Ok(batch)
 }
 
+// CREATOR_ARTIST_FACTS is newer than librespot-protocol 0.8.
+const CREATOR_ARTIST_FACTS: i32 = 255;
+
+async fn artist_facts(session: &Session, id: &str) -> Result<Batch> {
+    use protobuf::Message;
+    ensure!(valid(id));
+    let request = BatchedEntityRequest {
+        entity_request: vec![EntityRequest {
+            entity_uri: format!("spotify:artist:{id}"),
+            query: vec![ExtensionQuery {
+                extension_kind: protobuf::EnumOrUnknown::from_i32(CREATOR_ARTIST_FACTS),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        tr::current().locale().parse()?,
+    );
+    let bytes = session
+        .spclient()
+        .request_with_protobuf(
+            &reqwest::Method::POST,
+            "/extended-metadata/v0/extended-metadata",
+            Some(headers),
+            &request,
+        )
+        .await?;
+    unpack_artist_facts(id, BatchedExtensionResponse::parse_from_bytes(&bytes)?)
+}
+
+fn unpack_artist_facts(id: &str, response: BatchedExtensionResponse) -> Result<Batch> {
+    use crate::catalog::ArtistFact;
+    use crate::wire::artist_facts::{GetArtistFactsResponse, fact::Kind};
+    use protobuf::Message;
+
+    let uri = format!("spotify:artist:{id}");
+    let row = response
+        .extended_metadata
+        .into_iter()
+        .filter(|g| g.extension_kind.value() == CREATOR_ARTIST_FACTS)
+        .flat_map(|g| g.extension_data)
+        .find(|r| r.entity_uri == uri)
+        .context("missing artist facts")?;
+    if matches!(row.header.status_code, 204 | 404) {
+        return Ok(Batch::default());
+    }
+    ensure!(row.header.status_code == 200);
+    let data = GetArtistFactsResponse::parse_from_bytes(&row.extension_data.value)?;
+    ensure!(data.artist_id == id);
+    let artist_facts = data
+        .facts
+        .into_iter()
+        .filter_map(|fact| {
+            let text = fact.localized_fact.trim();
+            Some(match fact.kind? {
+                Kind::Verified(true) => ArtistFact::Verified,
+                _ if text.is_empty() => return None,
+                Kind::Releases(_) => ArtistFact::Releases(text.into()),
+                Kind::EditorialPlaylists(_) => ArtistFact::EditorialPlaylists(text.into()),
+                Kind::Tours(_) => ArtistFact::Tours(text.into()),
+                Kind::Registered(true) => ArtistFact::Registered(text.into()),
+                Kind::FreshFinds(_) => ArtistFact::FreshFinds(text.into()),
+                _ => return None,
+            })
+        })
+        .collect();
+    Ok(Batch {
+        artist_facts,
+        ..Default::default()
+    })
+}
+
 pub async fn metadata(session: &Session, uri: &str, offset: usize, access: &str) -> Result<Batch> {
+    if let Some(id) = uri.strip_prefix(ARTIST_FACTS) {
+        return artist_facts(session, id).await;
+    }
     if crate::catalog::SectionId::parse(uri).is_some() {
         let body = section_query(uri, &session.country(), access, offset);
         return parse_shelf(&partner(session, &body).await?, offset);
@@ -1022,7 +1167,7 @@ impl Spotify {
         let uri = format!("spotify:artist:{id}");
         let saved = format!("me/library/contains?uris={uri}");
         // Follow state is account data and must always be checked separately.
-        let key = format!("artist-v3-{id}");
+        let key = format!("artist-v4-{id}");
         let details = async {
             if let Some(data) = self.store.page(&key, 30 * 60, |old| {
                 let _ = self
@@ -1034,8 +1179,8 @@ impl Spotify {
             let profile = async {
                 let info = self.get(&format!("artists/{id}")).await?;
                 let photo = art(&info["images"]);
-                let stats = info["followers"]["total"]
-                    .as_u64()
+                let followers = info["followers"]["total"].as_u64();
+                let stats = followers
                     .map(|n| tr::followers(tr::grouped(n)))
                     .unwrap_or_default();
                 let _ = self.events.send(crate::account::Reply::ArtistHeader(
@@ -1044,11 +1189,17 @@ impl Spotify {
                     photo.clone(),
                     stats.clone(),
                 ));
-                Ok::<_, anyhow::Error>((photo, stats))
+                Ok::<_, anyhow::Error>((photo, stats, followers))
             };
             let (meta, info) = tokio::join!(self.private(crate::i18n::current(), &uri, 0), profile);
             let mut b = meta.unwrap_or_default();
-            if let Ok((photo, stats)) = info {
+            if let Ok((photo, stats, followers)) = info {
+                if let Some(count) = followers {
+                    b.artist_profile
+                        .get_or_insert_with(Default::default)
+                        .followers
+                        .get_or_insert(count);
+                }
                 if b.photo.is_empty() {
                     b.photo = photo;
                 }
@@ -1072,6 +1223,7 @@ impl Spotify {
                     || !b.bio.is_empty()
                     || !b.photo.is_empty()
                     || !b.stats.is_empty()
+                    || b.artist_profile.is_some()
                     || !b.banner.is_empty(),
                 "artist unavailable"
             );
@@ -1093,6 +1245,18 @@ impl Spotify {
     }
     pub async fn load(&self, target: Target, offset: usize, media: Option<&Item>) -> Result<Batch> {
         let path = match target {
+            Target::ArtistFacts(_, language) => {
+                let artist = media.context("missing artist")?;
+                ensure!(artist.kind == Kind::Artist);
+                let id = artist
+                    .uri
+                    .strip_prefix("spotify:artist:")
+                    .filter(|id| valid(id))
+                    .context("invalid artist")?;
+                return self
+                    .private(language, &format!("{ARTIST_FACTS}{id}"), 0)
+                    .await;
+            }
             Target::Home(language) => return self.private(language, HOME, 0).await,
             Target::Section(_, id, language) => {
                 return self.private(language, &id.uri(), offset).await;
@@ -1239,6 +1403,54 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artist_facts_require_matching_ids_and_keep_only_supported_facts() {
+        use crate::catalog::ArtistFact;
+        use librespot_protocol::{
+            entity_extension_data::EntityExtensionData, extended_metadata::EntityExtensionDataArray,
+        };
+        // Wire fixture independent of the generated types. The verified flag
+        // has no localized text. Registration alone does not imply verification.
+        let id = "4kI8Ie27vjvonwaB2ePh8T";
+        let mut bytes = vec![10, 22];
+        bytes.extend(id.as_bytes());
+        bytes.extend_from_slice(b"\x12\x02\x28\x01\x12\x06\x1a\x00\x32\x02UK");
+        bytes.extend_from_slice(b"\x12\x06\x10\x01\x32\x02OK\x12\x06\x28\x00\x32\x02NO");
+        bytes.extend_from_slice(b"\x12\x06\x3a\x00\x32\x02AI\x12\x02\x22\x00");
+        let mut row = EntityExtensionData::new();
+        row.entity_uri = format!("spotify:artist:{id}");
+        row.header.mut_or_insert_default().status_code = 200;
+        row.extension_data.mut_or_insert_default().value = bytes;
+        let mut group = EntityExtensionDataArray::new();
+        group.extension_kind = protobuf::EnumOrUnknown::from_i32(255);
+        group.extension_data.push(row);
+        let mut reply = BatchedExtensionResponse::new();
+        reply.extended_metadata.push(group);
+        let batch = unpack_artist_facts(id, reply.clone()).unwrap();
+        assert_eq!(
+            batch.artist_facts,
+            [
+                ArtistFact::Verified,
+                ArtistFact::Releases("UK".into()),
+                ArtistFact::Registered("OK".into()),
+            ]
+        );
+        let other = "0TnOYISbd1XYRBk9myaseg";
+        assert!(unpack_artist_facts(other, reply.clone()).is_err());
+        reply.extended_metadata[0].extension_data[0].entity_uri = format!("spotify:artist:{other}");
+        assert!(unpack_artist_facts(other, reply.clone()).is_err());
+        reply.extended_metadata[0].extension_data[0]
+            .header
+            .mut_or_insert_default()
+            .status_code = 404;
+        assert!(
+            unpack_artist_facts(other, reply)
+                .unwrap()
+                .artist_facts
+                .is_empty()
+        );
+    }
 
     #[test]
     fn decodes_track_metadata_and_uses_the_small_cover_for_rows() {
@@ -1646,6 +1858,46 @@ mod tests {
         artist["uri"] = json!("spotify:artist:2222222222222222222222");
         catalog.apply(Target::Detail(n), 0, artist_summary(&artist), vec![]);
         assert!(!catalog.entries[n].details.verified);
+    }
+
+    #[test]
+    fn audience_and_links_survive_worker_transport_and_refresh() {
+        let uri = "spotify:artist:1111111111111111111111";
+        let artist = json!({"uri":uri,"profile":{"name":"Artist","externalLinks":{"items":[
+            {"url":"https://www.instagram.com/example/"},
+            {"url":"https://en.wikipedia.org/wiki/Example"},
+            {"url":"https://instagram.com.evil.example/"},
+            {"url":"https://bad.example@facebook.com/"},
+            {"url":"file:///tmp/x"}
+        ]}},"stats":{"followers":"1520","monthlyListeners":3000,"topCities":{"items":[
+            {"city":"Kyiv","country":"UA","numberOfListeners":"106"},
+            {"city":"Kyiv","country":"UA","numberOfListeners":106},
+            {"city":null,"numberOfListeners":106},
+            {"city":"Berlin","country":"DE","numberOfListeners":97},
+            {"city":"Test","numberOfListeners":-1},
+            {"city":"Vienna","numberOfListeners":56},
+            {"city":"Paris","numberOfListeners":26},
+            {"city":"Tokyo","numberOfListeners":25},
+            {"city":"London","numberOfListeners":21}
+        ]}}});
+        let mut catalog = crate::catalog::Catalog::default();
+        let n = catalog.add(followed_artist(&artist, uri).unwrap());
+        let serialized = serde_json::to_vec(&artist_summary(&artist)).unwrap();
+        catalog.apply(
+            Target::Detail(n),
+            0,
+            serde_json::from_slice(&serialized).unwrap(),
+            vec![],
+        );
+        let p = catalog.entries[n].details.artist_profile.as_ref().unwrap();
+        assert_eq!((p.followers, p.listeners), (Some(1520), Some(3000)));
+        assert_eq!(p.cities.len(), 5);
+        assert_eq!(p.cities[0].name, "Kyiv, UA");
+        assert_eq!(p.cities[1].listeners, 97);
+        assert_eq!(p.cities[4].name, "Tokyo");
+        assert_eq!(p.links.len(), 2);
+        catalog.apply(Target::Detail(n), 0, artist_summary(&Value::Null), vec![]);
+        assert!(catalog.entries[n].details.artist_profile.is_none());
     }
 
     #[test]

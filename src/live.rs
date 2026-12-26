@@ -205,6 +205,13 @@ impl Live {
             .trim_start_matches("spotify:playlist:")
             .into()
     }
+    pub(super) fn intern_recent(&mut self, p: &mut Player, t: Track) -> Id {
+        // Prefer current metadata to a snapshot from an earlier session.
+        self.index
+            .get(&t.uri)
+            .copied()
+            .unwrap_or_else(|| self.intern(p, t))
+    }
     pub(super) fn intern(&mut self, p: &mut Player, mut t: Track) -> Id {
         if let Some(&id) = self.index.get(&t.uri) {
             let existing = &mut p.tracks[id];
@@ -749,6 +756,7 @@ impl Spot {
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
         match reply {
+            Reply::SearchHistory(entries) => self.find.recent = entries,
             Reply::Mix(rows, complete) => {
                 l.mix_busy.set(false);
                 l.mix_retry =
@@ -1380,7 +1388,7 @@ impl Spot {
                     | Start
                     | Choose(_)
                     | PlayFrom(..)
-                    | PlayEpisode(_)
+                    | PlaySingle(_)
                     | Mute
                     | QueueJump(_)
                     | QueueAdd(_)
@@ -1407,7 +1415,7 @@ impl Spot {
             cmd,
             Toggle
                 | Start
-                | PlayEpisode(_)
+                | PlaySingle(_)
                 | Choose(_)
                 | PlayFrom(..)
                 | QueueJump(_)
@@ -1616,7 +1624,7 @@ impl Spot {
                     l.request(Request::Change(l.list_id(p, index), uri(i), false))
                 }
             }
-            Toggle | Start | PlayEpisode(_) | Choose(_) | PlayFrom(..) | Next | Prev
+            Toggle | Start | PlaySingle(_) | Choose(_) | PlayFrom(..) | Next | Prev
             | QueueJump(_) | QueueAdd(_) | Mute | Shuffle | Repeat
                 if !auth =>
             {
@@ -1648,7 +1656,7 @@ impl Spot {
                 self.queue_selection = None;
                 self.message(tr::dj_no_queue())
             }
-            Toggle | Start | PlayEpisode(_) | Choose(_) | PlayFrom(..) | QueueJump(_) => {
+            Toggle | Start | PlaySingle(_) | Choose(_) | PlayFrom(..) | QueueJump(_) => {
                 let (page, index, rows, custom) = match cmd {
                     PlayFrom(page, index) => {
                         let ids = match page {
@@ -1660,7 +1668,7 @@ impl Spot {
                         };
                         (page, index, ids, false)
                     }
-                    PlayEpisode(ref id) => (Page::Search, Some(0), std::slice::from_ref(id), true),
+                    PlaySingle(ref id) => (Page::Search, Some(0), std::slice::from_ref(id), true),
                     QueueJump(index) => (p.source, Some(index), &[][..], true),
                     _ => (
                         self.page,
@@ -1703,7 +1711,7 @@ impl Spot {
                             send("play");
                         }
                     } else if !l.metadata_ready {
-                        self.go(Page::Settings, cx);
+                        self.open_settings(crate::ui::SettingsTab::Connections, cx);
                         self.message(tr::dj_requires_session());
                     } else {
                         p.upcoming.clear();
@@ -2002,6 +2010,56 @@ mod tests {
         assert!(jobs.is_empty());
     }
     #[gpui::test]
+    fn restored_search_track_plays_without_repeating_the_query(cx: &mut TestAppContext) {
+        use crate::search::Recent;
+        cx.update(crate::input::bind);
+        let (mut live, _, jobs) = mock();
+        live.user_id = "listener".into();
+        live.profile = "Listener".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            live.frame(
+                json!({"type":"auth_state","logged_in":true,"device_name":"Soloist"}),
+                &mut s.player,
+            );
+            s.live = Some(live);
+            s.page = Page::Home;
+            s.reply(
+                Reply::SearchHistory(vec![
+                    Recent::Query("Music".into()),
+                    Recent::Track(Track {
+                        uri: URI.into(),
+                        title: "Music".into(),
+                        artist: "Someone".into(),
+                        ..Default::default()
+                    }),
+                ]),
+                cx,
+            );
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.simulate_keystrokes("ctrl-k enter");
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        cx.update(|w, cx| {
+            spot.update(cx, |s, cx| {
+                s.dispatch(crate::Command::RecentSearch(1, true), w, cx)
+            })
+        });
+        let Request::SaveSearches(user, entries) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(user, "listener");
+        assert!(matches!(entries.as_slice(), [Recent::Track(t), Recent::Query(_)] if t.uri == URI));
+        let Request::Play(Page::Search, _, body) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(body, json!({"uris":[URI]}));
+        assert!(jobs.is_empty());
+    }
+
+    #[gpui::test]
     fn search_debounces_and_pages_one_category(cx: &mut TestAppContext) {
         use crate::search::{Batch, Tab};
         use std::time::Duration;
@@ -2155,6 +2213,99 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("loading-lyrics").is_some());
+    }
+
+    #[gpui::test]
+    fn artist_facts_load_in_about_and_respect_language(cx: &mut TestAppContext) {
+        use crate::{
+            Item, Kind, Target,
+            catalog::{ArtistFact, ArtistProfile, Batch},
+            i18n::Language,
+        };
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        live.profile = "test".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.live = Some(live);
+            s.player.prefs.settings.language = Language::Uk;
+            crate::i18n::set(Language::Uk);
+            let n = s.player.catalog.add(Item {
+                kind: Kind::Artist,
+                name: "Artist".into(),
+                uri: "spotify:artist:4kI8Ie27vjvonwaB2ePh8T".into(),
+                image: String::new(),
+                subtitle: String::new(),
+                art: 0,
+            });
+            let entry = &mut s.player.catalog.entries[n];
+            entry.data.loaded = true;
+            entry.details.bio = "Біографія".into();
+            entry.details.artist_profile = Some(Box::new(ArtistProfile {
+                followers: Some(200),
+                ..Default::default()
+            }));
+            s.page = Page::Media(n);
+            s
+        });
+        cx.simulate_resize(size(px(760.), px(650.)));
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        let uk = Target::ArtistFacts(0, Language::Uk);
+        let en = Target::ArtistFacts(0, Language::En);
+        spot.update(cx, |s, cx| {
+            s.go(Page::About(0), cx);
+            s.load_catalog(uk);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let Ok(Request::Discover(t, 0, Some(item))) = jobs.try_recv() else {
+            panic!()
+        };
+        assert_eq!(t, uk);
+        assert!(jobs.is_empty());
+        assert_ne!(
+            crate::cache::Store::catalog_key(uk, 0, Some(&item)),
+            crate::cache::Store::catalog_key(en, 0, Some(&item))
+        );
+        assert!(cx.debug_bounds("loading-artist-facts").is_some());
+        let batch = Batch {
+            artist_facts: vec![
+                ArtistFact::Verified,
+                ArtistFact::Releases("Випускає музику з 2006 року. ".repeat(8)),
+            ],
+            ..Default::default()
+        };
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::Discover(uk, 0, Ok(batch.clone())), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let facts = cx.debug_bounds("artist-facts").unwrap();
+        assert!(facts.top() > cx.debug_bounds("full-bio").unwrap().bottom());
+        assert!(facts.size.height > px(150.));
+        assert!(facts.right() <= px(760.));
+        assert_eq!(
+            cx.debug_bounds("artist-info").unwrap().bottom(),
+            facts.bottom()
+        );
+        spot.update(cx, |s, cx| {
+            s.go(Page::Settings, cx);
+            s.set_language(Language::En, cx);
+            s.travel(false, cx);
+            s.reply(Reply::Discover(uk, 0, Ok(batch)), cx);
+            assert!(s.player.catalog.data(en).busy);
+            s.reply(Reply::Discover(en, 0, Ok(Batch::default())), cx);
+            assert!(s.player.catalog.data(en).loaded && !s.player.catalog.data(en).busy);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // GPUI retains old debug bounds. Measure the live column instead:
+        // neither the skeleton nor an empty heading should take any space.
+        assert_eq!(
+            cx.debug_bounds("artist-info").unwrap().bottom(),
+            cx.debug_bounds("full-bio").unwrap().bottom()
+        );
     }
 
     #[gpui::test]
@@ -3658,6 +3809,79 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("queued-99999").is_some());
         assert!(cx.debug_bounds("queued-50000").is_none());
+    }
+    #[gpui::test]
+    fn settings_connections_and_compact_layout(cx: &mut TestAppContext) {
+        use crate::{Command, ui::SettingsTab};
+        let (mut live, _, _) = mock();
+        live.profile = "A long Spotify profile name ".repeat(4);
+        live.user_id = "listener".into();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::demo());
+            s.live = Some(live);
+            s.page = Page::Home;
+            s.dispatch(Command::SettingsTab(SettingsTab::Connections), w, cx);
+            s
+        });
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let pos = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked();
+        };
+        for width in [760., 940., 1080., 1360.] {
+            cx.simulate_resize(size(px(width), px(860.)));
+            cx.run_until_parked();
+            let page = cx.debug_bounds("settings-page").unwrap();
+            let mut end = page.left();
+            for id in [
+                "settings-general",
+                "settings-visualizer",
+                "settings-connections",
+                "settings-keyboard",
+            ] {
+                let b = cx.debug_bounds(id).unwrap();
+                assert!(
+                    b.left() >= end && b.right() < page.right(),
+                    "{width}: {id}: {b:?} in {page:?}"
+                );
+                end = b.right();
+            }
+            for id in [
+                "renew",
+                "logout-page",
+                "link-session",
+                "settings-device",
+                "settings-key-open",
+                "settings-key-paste",
+                "settings-update",
+            ] {
+                if id.starts_with("settings-")
+                    && id != "settings-device"
+                    && std::env::var_os("SPOTVORENY_SOLOIST_ADDR").is_some()
+                {
+                    continue;
+                }
+                let b = cx.debug_bounds(id).unwrap();
+                assert!(
+                    b.left() >= page.left() && b.right() < page.right(),
+                    "{width}: {id}: {b:?} in {page:?}"
+                );
+            }
+            assert!(
+                cx.debug_bounds("renew").unwrap().right()
+                    < cx.debug_bounds("logout-page").unwrap().left()
+            );
+        }
+        click(cx, "settings-general");
+        let dense = spot.read_with(cx, |s, _| s.player.prefs.settings.dense);
+        click(cx, "dense-setting");
+        assert_ne!(
+            dense,
+            spot.read_with(cx, |s, _| s.player.prefs.settings.dense)
+        );
+        click(cx, "settings-connections");
+        click(cx, "settings-close");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Home);
     }
     #[gpui::test]
     fn language_switch_updates_login_and_refetches_only_home(cx: &mut TestAppContext) {
