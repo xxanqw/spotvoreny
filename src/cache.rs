@@ -19,6 +19,7 @@ use std::{
 
 const MINUTE: u64 = 60;
 const SAVED_LIBRARY: &str = "library-v4";
+const SAVED_ALBUMS: &str = "saved-albums";
 const FOLLOWED_ARTISTS: &str = "followed-artists";
 const LIBRARY_TTL: u64 = 10 * MINUTE;
 const FULL_SYNC: u64 = 7 * 86400;
@@ -137,10 +138,30 @@ impl Store {
             return (item.kind == Kind::Playlist)
                 .then(|| (format!("mix-v2-{id}-{offset}"), LIBRARY_TTL));
         }
+        if let Target::BrowseSection(_, _, section, lang) = target {
+            return Some((
+                format!(
+                    "browse-{}-{}-{offset}",
+                    section.uri().replace(':', "-"),
+                    lang.locale()
+                ),
+                30 * MINUTE,
+            ));
+        }
         if offset != 0 {
             return None;
         }
         Some(match target {
+            Target::Browse(id, lang) => (
+                format!(
+                    "browse-{}-{}",
+                    // The previous category cache omitted section IDs and cursors.
+                    id.map(|id| format!("v2-{}", id.uri().replace(':', "-")))
+                        .unwrap_or_else(|| "all".into()),
+                    lang.locale()
+                ),
+                if id.is_none() { 24 * 3600 } else { 30 * MINUTE },
+            ),
             Target::Home(lang) => (format!("home-feed-{}", lang.locale()), 30 * MINUTE),
             Target::ArtistFacts(_, lang) => {
                 let id = item?
@@ -150,10 +171,13 @@ impl Store {
                 (format!("artist-facts-{id}-{}", lang.locale()), 60 * MINUTE)
             }
             Target::Library => (SAVED_LIBRARY.into(), LIBRARY_TTL),
-            Target::SavedAlbums => ("saved-albums".into(), LIBRARY_TTL),
+            Target::SavedAlbums => (SAVED_ALBUMS.into(), LIBRARY_TTL),
             Target::FollowedArtists => (FOLLOWED_ARTISTS.into(), LIBRARY_TTL),
             Target::Profile => ("public-profile".into(), LIBRARY_TTL),
-            Target::Detail(_) | Target::Releases(..) | Target::Section(..) => return None,
+            Target::Detail(_)
+            | Target::Releases(..)
+            | Target::Section(..)
+            | Target::BrowseSection(..) => return None,
         })
     }
     pub fn mix(&self, part: crate::mix::Part, uri: &str) -> Option<crate::mix::Data> {
@@ -191,21 +215,48 @@ impl Store {
         None
     }
     pub fn saved_item(&self, item: &Item, on: bool) {
-        self.update_saved(SAVED_LIBRARY, item, on);
-        if item.kind == Kind::Artist {
-            self.update_saved(FOLLOWED_ARTISTS, item, on)
+        // Retain the release format for the Singles & EPs filter on restart.
+        let release = if on && item.kind == Kind::Album {
+            Self::catalog_key(Target::Detail(0), 0, Some(item))
+                .and_then(|(key, _)| self.read::<(u64, Batch)>(&key))
+                .and_then(|(_, mut data)| data.releases.remove(&item.uri))
+        } else {
+            None
+        };
+        self.update_saved(SAVED_LIBRARY, item, on, release.as_ref());
+        match item.kind {
+            Kind::Artist => self.update_saved(FOLLOWED_ARTISTS, item, on, None),
+            Kind::Album => self.update_saved(SAVED_ALBUMS, item, on, release.as_ref()),
+            _ => (),
         }
     }
-    fn update_saved(&self, key: &str, item: &Item, on: bool) {
+    fn update_saved(
+        &self,
+        key: &str,
+        item: &Item,
+        on: bool,
+        release: Option<&crate::release::Release>,
+    ) {
         if let Some((at, mut batch)) = self.read::<(u64, Batch)>(key) {
             batch.items.retain(|x| x.uri != item.uri);
             if on {
                 // A shelf subtitle describes the mix. libraryV3 uses this
                 // field for the owner, which we learn on the next sync.
                 let mut saved = item.clone();
-                saved.subtitle.clear();
+                if matches!(item.kind, Kind::Playlist | Kind::Dj) {
+                    saved.subtitle.clear();
+                }
+                if let Some(release) = release {
+                    batch.releases.insert(item.uri.clone(), release.clone());
+                }
+                batch.library_added.insert(
+                    item.uri.clone(),
+                    librespot_core::date::Date::now_utc().as_timestamp_ms(),
+                );
                 batch.items.insert(0, saved)
             } else {
+                batch.library_added.remove(&item.uri);
+                batch.releases.remove(&item.uri);
                 batch.pinned.retain(|uri| uri != &item.uri)
             }
             if self.write(key, &(at, batch)).is_err() {
@@ -222,7 +273,7 @@ impl Collection {
         match self {
             Self::Liked => "liked".into(),
             Self::Library => "playlists-v2".into(), // includes owner IDs and collaboration flags
-            Self::Recent => "recent".into(),
+            Self::Recent => "recent-v2".into(),     // includes the cursor for older plays
             Self::List(id) => format!("list-{id}"),
         }
     }
@@ -237,11 +288,19 @@ struct Saved {
     lists: Vec<Playlist>,
     versions: HashMap<String, String>,
     revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recent_before: Option<i64>,
 }
 impl Saved {
     fn reply(self, c: Collection) -> Reply {
         if c == Collection::Library {
             Reply::Lists(0, self.lists)
+        } else if c == Collection::Recent {
+            Reply::Recent {
+                before: None,
+                tracks: self.tracks,
+                next: self.recent_before,
+            }
         } else {
             Reply::Tracks(c, 0, self.tracks, true)
         }
@@ -275,6 +334,44 @@ impl Saved {
         self.full_sync = old.full_sync;
         true
     }
+}
+// Spotify pages history by play time, not track ID. A track can occur many
+// times, but the boundary of the preceding page must not be added again.
+pub fn recent_page(page: &Value, before: Option<i64>) -> Result<(Vec<Track>, Option<i64>)> {
+    let rows = page["items"].as_array().context("missing history")?;
+    let cursor = &page["cursors"]["before"];
+    let next = cursor
+        .as_i64()
+        .or_else(|| cursor.as_str()?.parse().ok())
+        .or_else(|| {
+            let url = reqwest::Url::parse(page["next"].as_str()?).ok()?;
+            url.query_pairs()
+                .find(|(k, _)| k == "before")?
+                .1
+                .parse()
+                .ok()
+        })
+        .filter(|&n| n > 0);
+    if next
+        .zip(before)
+        .is_some_and(|(next, before)| next >= before)
+    {
+        return Ok((vec![], None));
+    }
+    let tracks: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            before.is_none_or(|limit| {
+                row["played_at"]
+                    .as_str()
+                    .and_then(|s| librespot_core::date::Date::from_iso8601(s).ok())
+                    .is_none_or(|date| date.as_timestamp_ms() < limit)
+            })
+        })
+        .filter_map(track)
+        .collect();
+    let more = !tracks.is_empty() && !page.get("next").is_some_and(Value::is_null);
+    Ok((tracks, next.filter(|_| more)))
 }
 #[derive(Default)]
 struct Pending {
@@ -339,7 +436,7 @@ impl Cache {
         let revision = self.revision(c, time);
         if force {
             load.refreshing = true;
-        } else if let Some(old) = self.store.read::<Saved>(&c.key()) {
+        } else if let Some(mut old) = self.store.read::<Saved>(&c.key()) {
             let ttl = if *c == Collection::Recent {
                 2 * MINUTE
             } else {
@@ -368,6 +465,8 @@ impl Cache {
                 if matches!(c, Collection::List(_)) && old.revision.is_some() {
                     plan = Plan::CheckRevision;
                 }
+                // Never append older plays to a snapshot about to be replaced.
+                old.recent_before = None;
                 let _ = events.send(old.reply(c.clone()));
                 load.refreshing = true;
             }
@@ -404,6 +503,8 @@ impl Cache {
         events: &flume::Sender<Reply>,
     ) -> Result<Option<usize>> {
         let rows = page["items"].as_array().context("missing items")?;
+        // History caches only its first page. The full view requests older
+        // plays as the user approaches the bottom, never at login.
         let mut more = page["next"].is_string() && *c != Collection::Recent;
         ensure!(!more || !rows.is_empty(), "empty page");
         let p = self.pending.get_mut(c).context("no pending collection")?;
@@ -415,7 +516,9 @@ impl Cache {
         }
         ensure!(total == p.data.total, "collection changed");
         let start = p.data.tracks.len();
-        if *c == Collection::Library {
+        if *c == Collection::Recent {
+            (p.data.tracks, p.data.recent_before) = recent_page(page, None)?;
+        } else if *c == Collection::Library {
             for row in rows {
                 if let Some(pl) = playlist(row) {
                     if let Some(rev) = row["snapshot_id"].as_str().filter(|s| !s.is_empty())

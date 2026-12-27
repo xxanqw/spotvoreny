@@ -90,7 +90,7 @@ pub(super) fn track(i: usize, cover: f32) -> Div {
     row()
         .size_full()
         .gap(px(12.))
-        .child(block(5.).size(px(cover)))
+        .when(cover > 0., |s| s.child(block(5.).size(px(cover))))
         .child(
             col()
                 .flex_1()

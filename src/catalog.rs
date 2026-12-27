@@ -112,6 +112,10 @@ pub struct HomeSection {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browse: Option<crate::browse::Response>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dj_menu: Option<crate::dj::Menu>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist: Option<Box<crate::playlist::Info>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mix: crate::mix::Rows,
@@ -125,6 +129,8 @@ pub struct Batch {
     pub profile: Option<PublicProfile>,
     #[serde(default)]
     pub pinned: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub library_added: std::collections::HashMap<String, i64>,
     pub tracks: Vec<Track>,
     pub items: Vec<Item>,
     pub related: Vec<Item>,
@@ -165,6 +171,8 @@ impl SectionId {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
+    Browse(Option<crate::browse::Id>, tr::Language),
+    BrowseSection(Option<crate::browse::Id>, usize, SectionId, tr::Language),
     Home(crate::i18n::Language),
     Section(usize, SectionId, crate::i18n::Language),
     Profile,
@@ -189,8 +197,15 @@ pub struct PageData {
     pub error: Option<LoadError>,
     pub loaded: bool,
     pub section_id: Option<SectionId>,
-    pub stalled: bool,
+    pub empty_pages: u8,
     pub strip: std::cell::OnceCell<crate::scroll::Strip>,
+}
+impl PageData {
+    pub fn stalled(&self) -> bool {
+        // A section can contain a page of duplicates or unsupported cards.
+        // Allow one advancing empty page before requiring manual continuation.
+        self.empty_pages >= if self.section_id.is_some() { 2 } else { 1 }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ArtistTab {
@@ -283,6 +298,7 @@ impl LibraryFilter {
 
 #[derive(Default)]
 pub struct Catalog {
+    pub browse: std::collections::HashMap<Option<crate::browse::Id>, crate::browse::Page>,
     pub mix: crate::mix::Library,
     pub plays: std::collections::HashMap<String, u64>,
     pub home: PageData,
@@ -296,6 +312,7 @@ pub struct Catalog {
     pub albums: PageData,
     pub artists: PageData,
     pub pinned: std::collections::HashSet<String>,
+    pub library_added: std::collections::HashMap<String, i64>,
     pub owners: std::collections::HashMap<usize, String>,
     pub entries: Vec<Entry>,
     pub recent: PageData,
@@ -311,7 +328,18 @@ impl Catalog {
                         .get(n)
                         .is_some_and(|e| e.item.kind == Kind::Artist)
             }
-            Target::Home(language) => language == crate::i18n::current(),
+            Target::Browse(_, language) | Target::Home(language) => {
+                language == crate::i18n::current()
+            }
+            Target::BrowseSection(page, row, id, language) => {
+                language == tr::current()
+                    && self
+                        .browse
+                        .get(&page)
+                        .and_then(|p| p.rows.get(row))
+                        .and_then(|row| row.media.section_id)
+                        == Some(id)
+            }
             Target::Section(i, id, language) => {
                 language == crate::i18n::current()
                     && self.sections.get(i).and_then(|(_, data)| data.section_id) == Some(id)
@@ -322,6 +350,10 @@ impl Catalog {
 
     pub fn data(&mut self, target: Target) -> &mut PageData {
         match target {
+            Target::Browse(id, _) => &mut self.browse.entry(id).or_default().data,
+            Target::BrowseSection(page, row, ..) => {
+                &mut self.browse.get_mut(&page).unwrap().rows[row].media
+            }
             Target::Home(_) => &mut self.home,
             Target::Section(i, ..) => &mut self.sections[i].1,
             Target::Library => &mut self.saved,
@@ -378,6 +410,9 @@ impl Catalog {
         self.shortcuts.clear();
     }
     pub fn apply(&mut self, target: Target, offset: usize, mut batch: Batch, tracks: Vec<Id>) {
+        if let Target::Browse(id, _) = target {
+            return self.apply_browse(id, offset, batch);
+        }
         if let Target::ArtistFacts(n, _) = target {
             let facts = self.entries[n]
                 .details
@@ -424,7 +459,9 @@ impl Catalog {
                         PageData {
                             ids,
                             section_id: section.section_id,
-                            next: section.next,
+                            // The feed, including cached previews, may be a
+                            // sample rather than a prefix of the full section.
+                            next: section.next.map(|_| 0),
                             loaded: true,
                             ..Default::default()
                         },
@@ -445,9 +482,10 @@ impl Catalog {
                     && item.kind == Kind::Playlist
                     && !item.subtitle.is_empty())
                 .then(|| item.subtitle.clone());
-                let description = (matches!(target, Target::Section(..))
-                    && item.kind == Kind::Playlist)
-                    .then(|| item.subtitle.clone());
+                let description =
+                    (matches!(target, Target::Section(..) | Target::BrowseSection(..))
+                        && item.kind == Kind::Playlist)
+                        .then(|| item.subtitle.clone());
                 let release = batch.releases.remove(&item.uri);
                 let i = self.add(item);
                 let entry = &mut self.entries[i];
@@ -485,9 +523,12 @@ impl Catalog {
         });
         if target == Target::Library {
             self.pinned = batch.pinned.into_iter().collect();
+            self.library_added = batch.library_added;
             // The streaming grant can arrive after the Web API fallback.
             self.albums = PageData::default();
             self.artists = PageData::default();
+        } else if target == Target::SavedAlbums {
+            self.library_added.extend(batch.library_added);
         }
         if target == Target::Profile && offset == 0 {
             self.profile_info = batch.profile;
@@ -497,7 +538,7 @@ impl Catalog {
         data.busy = false;
         data.loaded = true;
         data.next = batch.next;
-        if offset == 0 {
+        if offset == 0 && !(matches!(target, Target::Section(..)) && ids.is_empty()) {
             data.ids.clear();
         }
         if let Target::Releases(n, Group::All) = target
@@ -539,6 +580,7 @@ impl Catalog {
         if matches!(
             target,
             Target::Section(..)
+                | Target::BrowseSection(..)
                 | Target::Library
                 | Target::SavedAlbums
                 | Target::FollowedArtists
@@ -553,7 +595,11 @@ impl Catalog {
             }
             // A duplicate-only page can still have a valid continuation.
             // Keep manual paging available without starting a request loop.
-            data.stalled = offset > 0 && data.ids.len() == previous;
+            data.empty_pages = if offset > 0 && data.ids.len() == previous {
+                data.empty_pages.saturating_add(1)
+            } else {
+                0
+            };
             data.next = data.next.filter(|&n| n > offset);
             return;
         }
@@ -613,10 +659,21 @@ impl Catalog {
 
     pub fn set_saved(&mut self, n: usize, on: bool) {
         self.artists.ids.retain(|i| *i != n);
+        self.albums.ids.retain(|i| *i != n);
         self.saved.ids.retain(|i| *i != n);
         if on {
-            self.saved.ids.insert(0, n)
+            self.library_added.insert(
+                self.entries[n].item.uri.clone(),
+                librespot_core::date::Date::now_utc().as_timestamp_ms(),
+            );
+            if self.entries[n].item.kind == Kind::Album && self.albums.loaded && !self.saved.loaded
+            {
+                self.albums.ids.insert(0, n)
+            } else {
+                self.saved.ids.insert(0, n)
+            }
         } else {
+            self.library_added.remove(&self.entries[n].item.uri);
             self.pinned.remove(&self.entries[n].item.uri);
         }
     }

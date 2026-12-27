@@ -55,7 +55,14 @@ impl Spot {
                         )
                         .child(icon("right", 15., SUB)),
                 )
-                .child(settings::divider().my(px(4.)));
+                .child(settings::divider().my(px(4.)))
+                .child(entry(
+                    "profile-recents",
+                    "history",
+                    tr::recently_played(),
+                    Cmd::Go(Page::Recent),
+                    cx,
+                ));
         }
         menu = menu.child(
             entry(
@@ -95,7 +102,7 @@ impl Spot {
     pub(super) fn device_menu(&self, height: f32, cx: &Cx) -> Stateful<Div> {
         let devices = &self.live.as_ref().unwrap().devices;
         let mut menu = surface("connect-menu")
-            .bottom(px(FOOT + 4.))
+            .bottom(px(self.footer_height() + 4.))
             .right(px(12.))
             .w(px(324.))
             .child(
@@ -123,7 +130,7 @@ impl Spot {
             .child(settings::divider().mb(px(5.)));
         let mut list = col()
             .id("outputs")
-            .max_h(px((height - FOOT - 154.).min(380.)))
+            .max_h(px((height - self.footer_height() - 154.).min(380.)))
             .overflow_y_scroll();
         if devices.loading {
             for _ in 0..2 {

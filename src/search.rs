@@ -109,6 +109,27 @@ fn names(value: &Value) -> String {
         .join(", ")
 }
 
+// Only use Spotify's next offset. The request itself stays on our regular
+// search endpoint and changes from a mixed query to a single category.
+fn next_offset(page: &Value, offset: usize) -> Option<usize> {
+    let rows = page["items"].as_array()?;
+    let end = offset.checked_add(rows.len())?;
+    let next = if let Some(link) = page.get("next") {
+        let link = link.as_str().filter(|s| !s.is_empty())?;
+        if let Ok(url) = reqwest::Url::parse(link)
+            && let Some((_, n)) = url.query_pairs().find(|(k, _)| k == "offset")
+        {
+            n.parse().ok()?
+        } else {
+            // Count raw slots, even if a result is null or already visible.
+            end
+        }
+    } else {
+        (page["total"].as_u64()? > end as u64).then_some(end)?
+    };
+    (next > offset).then_some(next)
+}
+
 impl Batch {
     fn push(&mut self, v: &Value) {
         let uri = string(&v["uri"]);
@@ -180,11 +201,7 @@ impl Batch {
             for row in items(rows) {
                 batch.push(row)
             }
-            let count = items(rows).count();
-            let next = query.offset + count;
-            if count > 0 && next <= 990 && page["next"].is_string() {
-                batch.next[tab as usize] = Some(next);
-            }
+            batch.next[tab as usize] = next_offset(page, query.offset);
         }
         if query.tab == Tab::All {
             let best = &value["best_match"]["items"][0];
@@ -248,6 +265,7 @@ pub struct Results {
     pub strips: [scroll::Strip; 8],
     pub best: Option<(Tab, Id)>,
     next: [Option<usize>; 8],
+    empty_pages: [u8; 8],
     pub pending: Option<Query>,
     pub error: Option<&'static str>,
     pub recent: Vec<Recent>,
@@ -286,6 +304,20 @@ impl Results {
     }
     pub fn has_more(&self, tab: Tab) -> bool {
         self.next[tab as usize].is_some()
+    }
+
+    // The top match and one result from each category come first. Reuse
+    // the same IDs and first page as the full search, including offline.
+    pub fn suggestions(&self) -> impl Iterator<Item = (Tab, Id)> + '_ {
+        self.best
+            .into_iter()
+            .chain((0..QUICK_LIMIT).flat_map(move |i| {
+                Tab::CATEGORIES.into_iter().filter_map(move |tab| {
+                    let hit = (tab, *self.ids(tab).get(i)?);
+                    (Some(hit) != self.best).then_some(hit)
+                })
+            }))
+            .take(QUICK_LIMIT)
     }
 
     fn selection(&self, cmd: Command, rows: &[Id], player: &Player) -> Option<Recent> {
@@ -355,10 +387,18 @@ impl Results {
         }
         if q.tab == Tab::All {
             self.next = batch.next;
+            self.empty_pages = [0; 8];
             self.rank(p, &batch.best);
         } else {
-            self.next[q.tab as usize] =
-                batch.next[q.tab as usize].filter(|_| self.ids(q.tab).len() > old_len);
+            let i = q.tab as usize;
+            self.next[i] = batch.next[i];
+            // A whole page can be filtered or duplicated. Allow another page
+            // automatically, then keep the cursor for manual continuation.
+            self.empty_pages[i] = if self.ids(q.tab).len() == old_len {
+                self.empty_pages[i].saturating_add(1)
+            } else {
+                0
+            };
         }
     }
 
@@ -391,9 +431,49 @@ impl Spot {
     pub(super) fn search_history_open(&self, w: &Window, cx: &App) -> bool {
         self.page != Page::Search
             && self.popup.is_none()
-            && !self.find.recent.is_empty()
             && self.search.focus_handle(cx).is_focused(w)
-            && self.search.read(cx).content.is_empty()
+            && (!self.find.recent.is_empty() || !self.search.read(cx).content.trim().is_empty())
+    }
+
+    pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Search {
+            self.go(Page::Search, cx);
+        }
+        self.remember_search(Recent::Query(self.find.term.clone()));
+        if self.search_delay.is_some() {
+            self.send_search()
+        } else if self.find.error.is_some() {
+            self.load_search()
+        }
+    }
+
+    pub(super) fn open_suggestion(
+        &mut self,
+        tab: Tab,
+        id: Id,
+        play: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.find.suggestions().any(|hit| hit == (tab, id)) {
+            return;
+        }
+        let cmd = if tab.songs() {
+            self.remember_search(Recent::Track(self.player.tracks[id].clone()));
+            if play || tab == Tab::Episodes {
+                if self.player.current == id {
+                    Command::Toggle
+                } else {
+                    Command::PlaySingle(id)
+                }
+            } else {
+                Command::Visit(id, Destination::Album)
+            }
+        } else {
+            self.remember_search(Recent::Media(self.player.catalog.entries[id].item.clone()));
+            Command::Go(Page::Media(id))
+        };
+        self.dispatch(cmd, w, cx);
     }
 
     pub(super) fn save_searches(&self) {
@@ -442,6 +522,7 @@ impl Spot {
                 self.search.update(cx, |f, cx| f.set(&term, cx));
                 // Reopen on All, even if the previous search ended on a category.
                 self.find.tab = Tab::All;
+                self.go(Page::Search, cx);
                 self.search_changed(term, cx);
                 self.search.focus_handle(cx).focus(w);
                 return;
@@ -491,21 +572,18 @@ impl Spot {
     }
 
     pub(super) fn search_changed(&mut self, term: String, cx: &mut Context<Self>) {
-        if self.page != Page::Search {
-            if term.is_empty() {
-                return;
-            }
-            self.go(Page::Search, cx);
-            cx.notify();
-        }
         if self.find.term == term && !self.find.offline {
             return;
         }
         self.search_delay.take();
         self.find.reset(term);
-        self.invalidate();
-        self.sort = Sort::Custom;
-        self.desc = false;
+        // Typing in the floating field must not disturb a scrolled playlist.
+        if self.page == Page::Search {
+            self.invalidate();
+            self.controls_motion.reset();
+            self.sort = Sort::Custom;
+            self.desc = false;
+        }
         if !self.find.term.is_empty() {
             if self.live.is_none()
                 || self
@@ -544,8 +622,43 @@ impl Spot {
         self.load_search_tab(self.find.tab);
     }
 
-    pub(super) fn load_search_tab(&mut self, tab: Tab) {
-        if self.find.pending.is_some() || self.find.term.chars().count() > 250 {
+    pub(super) fn prefetch_search(&self, tab: Tab, cx: &mut Context<Self>) -> bool {
+        let selected = self.find.tab;
+        let serial = self.find.serial;
+        let ready = move |s: &Self| {
+            s.page == Page::Search
+                && s.find.tab == selected
+                && s.find.serial == serial
+                && s.find.has_more(tab)
+                && s.find.empty_pages[tab as usize] < 2
+                && s.find.pending.is_none()
+                && s.find.error.is_none()
+                && !s.find.offline
+                && s.live.as_ref().is_some_and(|l| l.issue.is_none())
+        };
+        if !ready(self) {
+            return false;
+        }
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |s, cx| {
+                if ready(s) {
+                    s.load_search_tab(tab);
+                    cx.notify();
+                }
+            });
+        });
+        true
+    }
+
+    fn load_search_tab(&mut self, tab: Tab) {
+        if self.live.is_none()
+            || self.find.offline
+            || self.find.pending.is_some()
+            || self.find.term.is_empty()
+            || self.find.term.chars().count() > 250
+            || (tab != Tab::All && !self.find.has_more(tab))
+        {
             return;
         }
         self.find.error = None;
@@ -562,7 +675,117 @@ impl Spot {
 
 #[cfg(test)]
 mod tests {
-    use super::{Player, Query, Results, Tab, Track};
+    use super::{Batch, Player, Query, Results, Tab, Track, next_offset};
+    use crate::{Kind, Page, Spot, input};
+    use gpui::{TestAppContext, px, size};
+    use serde_json::json;
+
+    #[test]
+    fn every_search_category_uses_its_own_advancing_offset() {
+        let mut page = json!({});
+        for tab in Tab::CATEGORIES {
+            let n = 10 * tab as usize;
+            page[format!("{}s", tab.types())] = json!({
+                "items": [null],
+                "next": format!("https://api.spotify.com/v1/search?q=test&offset={n}&limit=10"),
+            });
+        }
+        let mixed = Batch::parse(&page, &Query::default());
+        for tab in Tab::CATEGORIES {
+            assert_eq!(mixed.next[tab as usize], Some(10 * tab as usize));
+            let q = Query {
+                tab,
+                offset: 990,
+                ..Default::default()
+            };
+            let mut last = json!({});
+            last[format!("{}s", tab.types())] = json!({
+                "items": [null], "next": "https://api.spotify.com/v1/search?offset=1000"
+            });
+            let results = Batch::parse(&last, &q);
+            assert_eq!(results.next[tab as usize], Some(1000));
+            assert_eq!(results.next.iter().flatten().count(), 1);
+        }
+    }
+
+    #[test]
+    fn search_offsets_stop_at_the_end_or_when_the_cursor_repeats() {
+        let mut page = json!({"items":[null,null],"total":15});
+        assert_eq!(next_offset(&page, 10), Some(12));
+        assert_eq!(next_offset(&page, 13), None);
+        page["next"] = json!(null);
+        assert_eq!(next_offset(&page, 10), None);
+        page["next"] = json!("https://api.spotify.com/v1/search?offset=10");
+        assert_eq!(next_offset(&page, 10), None);
+        assert_eq!(next_offset(&page, 20), None);
+    }
+
+    #[gpui::test]
+    fn quick_search_keeps_the_playlist_in_place_and_opens_the_selected_match(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(input::bind);
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        spot.update(cx, |s, cx| {
+            s.motion[0].jump(110.);
+            s.selected = Some(3);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_input("Kavinsky");
+        cx.run_until_parked();
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.page, Page::List(0));
+            assert_eq!(s.motion[0].y, 110.);
+            assert_eq!(s.selected, Some(3));
+            let top = s.find.best.unwrap();
+            assert_eq!(top.0, Tab::Artists);
+            assert_eq!(s.find.suggestions().next(), Some(top));
+            assert_eq!(s.find.suggestions().filter(|hit| *hit == top).count(), 1);
+        });
+        let search = cx.debug_bounds("search").unwrap();
+        let menu = cx.debug_bounds("search-history").unwrap();
+        assert!(menu.top() >= search.bottom());
+        assert!(menu.contains(&cx.debug_bounds("suggestion-0").unwrap().center()));
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        spot.read_with(cx, |s, _| {
+            let Page::Media(i) = s.page else {
+                panic!("expected an artist")
+            };
+            assert_eq!(s.player.catalog.entries[i].item.kind, Kind::Artist);
+            assert!(matches!(
+                s.find.recent.as_slice(),
+                [super::Recent::Media(_)]
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn quick_search_enter_opens_compact_results_with_a_single_filter_row(cx: &mut TestAppContext) {
+        cx.update(input::bind);
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(760.), px(490.)));
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_input("Kavinsky");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        spot.read_with(cx, |s, _| {
+            assert_eq!(s.page, Page::Search);
+            assert_eq!(s.find.term, "Kavinsky");
+            assert_eq!(s.find.tracks(), &[0, 6, 16]);
+        });
+        let all = cx.debug_bounds("search-All").unwrap();
+        let album = cx.debug_bounds("search-Albums").unwrap();
+        let best = cx.debug_bounds("best-match").unwrap();
+        assert_eq!(all.top(), album.top());
+        assert!(best.top() > all.bottom());
+        assert_eq!(best.size.height, px(104.));
+        assert!(best.contains(&cx.debug_bounds("best-play").unwrap().center()));
+    }
+
     #[test]
     fn direct_links_are_bounded_to_supported_spotify_objects() {
         let id = "6rqhFgbbKwnb9MLmUQDhG6";

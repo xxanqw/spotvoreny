@@ -38,6 +38,7 @@ pub enum Request {
     CancelRestore,
     Logout,
     Load(Collection, usize),
+    OlderRecent(i64),
     Refresh(Collection),
     Search(crate::search::Query),
     SaveSearches(String, Vec<crate::search::Recent>),
@@ -53,8 +54,8 @@ pub enum Request {
     PlayDj(Page, String, String),
     Audio(u64, String, String, Vec<crate::playback::Setting>),
     JumpDj(String),
-    AskDj(String, Option<String>),
-    DjIdeas(String),
+    AskDj(u64, String, Option<String>),
+    DjIdeas(u64, String, Option<String>),
     Session(tokio::sync::oneshot::Receiver<()>),
     Reauthorize(tokio::sync::oneshot::Receiver<()>),
 }
@@ -135,6 +136,11 @@ pub enum Reply {
     LoginFailed(&'static str),
     Lists(usize, Vec<Playlist>),
     Tracks(Collection, usize, Vec<Track>, bool),
+    Recent {
+        before: Option<i64>,
+        tracks: Vec<Track>,
+        next: Option<i64>,
+    },
     Resolved(String, Option<Track>),
     Results(crate::search::Query, Box<crate::search::Batch>),
     SearchHistory(Vec<crate::search::Recent>),
@@ -157,8 +163,8 @@ pub enum Reply {
     Playing(Page),
     Audio(u64, Result<crate::playback::Settings, &'static str>),
     DjJumped(bool),
-    DjSent(Result<(), &'static str>),
-    DjIdeas(String, Vec<String>),
+    DjSent(u64, Result<(), crate::dj::Failure>),
+    DjIdeas(u64, crate::dj::Menu),
     PlaybackError(&'static str),
 }
 pub fn string(v: &Value) -> String {
@@ -291,6 +297,7 @@ impl Request {
             Play(..) | PlayDj(..) | JumpDj(..) | AskDj(..) | Connect(_) => Lane::Player,
             Audio(..) => Lane::Audio,
             Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
+            OlderRecent(_) => Lane::Collection(Collection::Recent),
             Like(..) => Lane::Collection(Collection::Liked),
             Edit(..) | Add(_, AddTo::New(_)) => Lane::Collection(Collection::Library),
             Add(_, AddTo::Existing(id)) => Lane::Collection(Collection::List(id.clone())),
@@ -601,11 +608,9 @@ impl Account {
     async fn dispatch(&mut self, job: Request) {
         let lane = job.lane();
         let worker = match &job {
-            Request::PlayDj(..)
-            | Request::JumpDj(..)
-            | Request::AskDj(..)
-            | Request::Audio(..)
-            | Request::DjIdeas(..) => &self.dj_worker,
+            Request::PlayDj(..) | Request::JumpDj(..) | Request::AskDj(..) | Request::Audio(..) => {
+                &self.dj_worker
+            }
             _ => &self.artist_worker,
         }
         .clone();
@@ -615,7 +620,10 @@ impl Account {
         if self.issue == Some(SessionIssue::Offline)
             && matches!(
                 job,
-                Request::Load(..) | Request::Refresh(_) | Request::Discover(..)
+                Request::Load(..)
+                    | Request::OlderRecent(_)
+                    | Request::Refresh(_)
+                    | Request::Discover(..)
             )
         {
             self.queue.deferred_reads.push_back(job);
@@ -676,8 +684,10 @@ impl Api {
             Request::SaveItem(n, item, _) => Some(Reply::SavedItem(*n, item.uri.clone(), None)),
             Request::Audio(key, ..) => Some(Reply::Audio(*key, Err(tr::request_failed()))),
             Request::JumpDj(_) => Some(Reply::DjJumped(false)),
-            Request::AskDj(..) => Some(Reply::DjSent(Err(tr::dj_request_failed()))),
-            Request::DjIdeas(uri) => Some(Reply::DjIdeas(uri.clone(), vec![])),
+            Request::AskDj(key, ..) => {
+                Some(Reply::DjSent(*key, Err(tr::dj_request_failed().into())))
+            }
+            Request::DjIdeas(key, ..) => Some(Reply::DjIdeas(*key, Default::default())),
             Request::Artist(uri, _) => Some(Reply::Artist(uri.clone(), Card::default())),
             _ => None,
         };
@@ -689,6 +699,7 @@ impl Api {
         let playback = matches!(job, Request::Play(..) | Request::PlayDj(..));
         let collection = match &job {
             Request::Load(c, _) | Request::Refresh(c) => Some(c.clone()),
+            Request::OlderRecent(_) => Some(Collection::Recent),
             _ => None,
         };
         let result = match auth {
@@ -812,29 +823,44 @@ impl Api {
         *slot = Some(worker);
         result.ok_or(error)
     }
-    async fn send_dj(&self, device: &str, action: crate::dj::Action) -> Result<(), &'static str> {
+    async fn send_dj(
+        &self,
+        device: &str,
+        action: crate::dj::Action,
+    ) -> Result<(), crate::dj::Failure> {
+        use crate::dj::{Action, Failure, Outcome};
         let credentials = self.credentials.as_ref().ok_or(tr::dj_requires_session())?;
+        let starting = matches!(action, Action::Start(_));
+        // For an active managed Soloist the local UUID is already known.
+        // Discovery is still required for custom endpoints and activation.
+        let target = async {
+            if !starting && let Some(id) = crate::soloist::device_id() {
+                return Ok(id);
+            }
+            let devices = self.get("/me/player/devices", &[]).await.map_err(|e| {
+                if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                    == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+                {
+                    Failure::RateLimited(None)
+                } else {
+                    Failure::Message(tr::devices_failed())
+                }
+            })?;
+            Ok::<_, Failure>(soloist_id(&devices, device, !starting)?.to_owned())
+        };
         let mut slot = self.worker.lock().await;
-        // Discover the Connect target while the metadata session signs in.
-        let (devices, worker) = tokio::join!(
-            self.get("/me/player/devices", &[]),
-            take_worker(&mut slot, credentials)
-        );
+        let (id, worker) = tokio::join!(target, take_worker(&mut slot, credentials));
         *slot = Some(worker.map_err(|_| tr::dj_failed())?);
-        let devices = devices.map_err(|_| tr::devices_failed())?;
-        let starting = matches!(action, crate::dj::Action::Start(_));
-        let id = soloist_id(&devices, device, !starting)?;
+        let id = id?;
         let mut worker = slot.take().expect("connected DJ worker");
-        let accepted = worker
-            .dj(id.to_owned(), action)
-            .await
-            .map_err(|_| tr::dj_timeout())?;
+        let outcome = worker.dj(id, action).await.map_err(|_| tr::dj_timeout())?;
         *slot = Some(worker);
-        accepted.then_some(()).ok_or(if starting {
-            tr::dj_start_failed()
-        } else {
-            tr::dj_request_failed()
-        })
+        match outcome {
+            Outcome::Accepted => Ok(()),
+            Outcome::RateLimited(seconds) => Err(Failure::RateLimited(seconds)),
+            Outcome::Rejected if starting => Err(tr::dj_start_failed().into()),
+            Outcome::Rejected => Err(tr::dj_request_failed().into()),
+        }
     }
 
     async fn process(&self, job: Request) -> Result<Option<Request>> {
@@ -936,8 +962,13 @@ impl Api {
             }
             SaveItem(n, item, on) => {
                 let uri = &item.uri;
-                let playlist = uri.strip_prefix("spotify:playlist:").is_some_and(valid);
-                ensure!(playlist || uri.strip_prefix("spotify:artist:").is_some_and(valid));
+                let prefix = match item.kind {
+                    crate::Kind::Playlist | crate::Kind::Dj => "spotify:playlist:",
+                    crate::Kind::Artist => "spotify:artist:",
+                    crate::Kind::Album => "spotify:album:",
+                    _ => anyhow::bail!("unsupported library item"),
+                };
+                ensure!(uri.strip_prefix(prefix).is_some_and(valid));
                 let ok = library_request(&self.http, &self.access, uri, on)
                     .send()
                     .await
@@ -946,6 +977,20 @@ impl Api {
                     self.cache().store.saved_item(&item, on);
                 }
                 Reply::SavedItem(n, item.uri, ok.then_some(on))
+            }
+            OlderRecent(before) => {
+                let page = self
+                    .get(
+                        "/me/player/recently-played",
+                        &[("limit", "50"), ("before", &before.to_string())],
+                    )
+                    .await?;
+                let (tracks, next) = cache::recent_page(&page, Some(before))?;
+                Reply::Recent {
+                    before: Some(before),
+                    tracks,
+                    next,
+                }
             }
             Load(collection, offset) => {
                 let path = match &collection {
@@ -1144,26 +1189,25 @@ impl Api {
             PlayDj(page, device, uri) => {
                 match self.send_dj(&device, crate::dj::Action::Start(uri)).await {
                     Ok(()) => Reply::Playing(page),
-                    Err(message) => Reply::PlaybackError(message),
+                    Err(error) => Reply::PlaybackError(error.message()),
                 }
             }
             Audio(key, name, id, changes) => Reply::Audio(key, self.audio(name, id, changes).await),
             JumpDj(device) => {
                 Reply::DjJumped(self.send_dj(&device, crate::dj::Action::Jump).await.is_ok())
             }
-            AskDj(device, text) => {
-                Reply::DjSent(self.send_dj(&device, crate::dj::Action::Prompt(text)).await)
-            }
-            DjIdeas(uri) => {
+            AskDj(key, device, text) => Reply::DjSent(
+                key,
+                self.send_dj(&device, crate::dj::Action::Prompt(text)).await,
+            ),
+            // Read-only menu lookups must never hold the DJ command worker.
+            DjIdeas(key, track, context) => {
                 let credentials = self
                     .credentials
                     .as_ref()
                     .context("missing streaming grant")?;
-                let mut slot = self.worker.try_lock().context("DJ busy")?;
-                let mut worker = take_worker(&mut slot, credentials).await?;
-                let ideas = worker.dj_ideas(uri.clone()).await?;
-                *slot = Some(worker);
-                Reply::DjIdeas(uri, ideas)
+                let menu = self.catalog.dj_menu(credentials, track, context).await?;
+                Reply::DjIdeas(key, menu)
             }
             _ => unreachable!(),
         };
@@ -1356,7 +1400,7 @@ mod tests {
     #[test]
     fn library_writes_send_uri_and_explicit_empty_body() {
         let http = Client::new();
-        for kind in ["track", "playlist", "artist"] {
+        for kind in ["track", "playlist", "artist", "album"] {
             let uri = format!("spotify:{kind}:0123456789abcdefghijkL");
             for (on, method) in [(true, Method::PUT), (false, Method::DELETE)] {
                 let request = library_request(&http, "test", &uri, on).build().unwrap();

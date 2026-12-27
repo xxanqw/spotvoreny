@@ -67,6 +67,8 @@ pub struct Live {
     pub loading_liked: bool,
     pub loading_library: bool,
     pub loading_recent: bool,
+    pub recent_before: Option<i64>,
+    pub recent_failed: bool,
     pending_liked: Option<usize>,
 }
 fn entity(v: &Value) -> Option<Track> {
@@ -158,6 +160,8 @@ impl Live {
             loading_liked: false,
             loading_library: false,
             loading_recent: false,
+            recent_before: None,
+            recent_failed: false,
             pending_liked: None,
         }
     }
@@ -170,6 +174,14 @@ impl Live {
     }
     pub fn request(&self, job: Request) {
         let _ = self.api.send(job);
+    }
+    pub fn load_older_recent(&mut self) {
+        if !self.loading_recent
+            && let Some(before) = self.recent_before
+        {
+            self.loading_recent = self.api.send(Request::OlderRecent(before)).is_ok();
+            self.recent_failed = !self.loading_recent;
+        }
     }
     pub fn add_items(
         &mut self,
@@ -288,24 +300,40 @@ impl Live {
         self.dj_narration && crate::dj::is_dj(&self.status.context)
     }
     fn send_prompt(&mut self, text: Option<String>) {
-        self.requests.state = dj::State::Sending;
-        self.request(Request::AskDj(self.status.name.clone(), text));
+        let key = rand::random();
+        self.requests.state = dj::State::Sending(key);
+        self.request(Request::AskDj(key, self.status.name.clone(), text));
     }
-    pub fn load_dj_ideas(&mut self, track: &str) {
-        if self.requests.track == track && !self.requests.ideas.is_empty() {
+    pub fn load_dj_menu(&mut self, player: &Player, page: Page) {
+        let track = &player.track().uri;
+        let context = if dj::is_dj(&self.status.context) {
+            self.status.context.as_str()
+        } else {
+            player.dj_uri(page).unwrap_or(dj::DJ)
+        };
+        let r = &mut self.requests;
+        if r.context != context {
+            r.context = context.to_owned();
+            r.host = None;
+            r.checked = None;
+            r.loading = None;
+        }
+        let refresh = r
+            .checked
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if !self.metadata_ready || (r.track == *track && (!refresh || r.loading.is_some())) {
             return;
         }
-        self.requests.track = track.to_owned();
-        self.requests.ideas = dj::default_ideas();
-        self.requests.loading = self.metadata_ready && account::track_id(track).is_some();
-        if self.requests.loading {
-            self.request(Request::DjIdeas(track.to_owned()));
-        }
+        let key = rand::random();
+        r.track.clone_from(track);
+        r.loading = Some((key, refresh));
+        let lookup = refresh.then(|| context.to_owned());
+        self.request(Request::DjIdeas(key, track.clone(), lookup));
     }
 
-    pub fn ask_dj(&mut self, page: Page, player: &Player, text: Option<String>) {
+    pub fn ask_dj(&mut self, page: Page, player: &Player, text: Option<String>) -> bool {
         if self.requests.busy() {
-            return;
+            return false;
         }
         let error = if self.devices.pending.is_some() {
             tr::switching_device()
@@ -319,7 +347,7 @@ impl Live {
             tr::dj_starting()
         } else if dj::is_dj(&self.status.context) && self.status.active {
             self.send_prompt(text);
-            return;
+            return true;
         } else if let Some(uri) = player.dj_uri(page) {
             self.requests.state = dj::State::Starting(text);
             self.dj_pending = Some(DjStart::Request);
@@ -328,11 +356,12 @@ impl Live {
                 self.status.name.clone(),
                 uri.to_owned(),
             ));
-            return;
+            return true;
         } else {
             tr::dj_request_failed()
         };
         self.requests.state = dj::State::Error(error);
+        false
     }
     fn socket(&self, msg: Value) -> bool {
         self.status.logged_in && self.link.socket.try_send(msg).is_ok()
@@ -508,6 +537,9 @@ impl Live {
             {
                 self.dj_pending = None;
             }
+            if status.context != uri && crate::dj::is_dj(uri) {
+                self.requests.checked = None;
+            }
             status.context = uri.into();
             if crate::dj::is_dj(uri) {
                 p.upcoming.clear();
@@ -530,7 +562,6 @@ impl Live {
             self.dj_narration = false;
         }
         if dj::is_dj(&status.context) {
-            self.requests.observe(&v);
             if status.active
                 && p.playing
                 && self.devices.pending.is_none()
@@ -539,7 +570,12 @@ impl Live {
                 let text = text.take();
                 self.send_prompt(text);
             }
-        } else if self.dj_pending.is_none() && self.requests.busy() {
+        } else if self.dj_pending.is_none()
+            && matches!(
+                self.requests.state,
+                dj::State::Sending(_) | dj::State::Starting(_)
+            )
+        {
             self.requests.state = dj::State::Error(tr::dj_request_failed());
         }
         if let Some(t) = entity(&v["item"]) {
@@ -661,13 +697,14 @@ impl Spot {
                             }
                             Event::Frame(v) => {
                                 l.frame(v, &mut s.player);
-                                if matches!(s.popup, Some(Popup::Dj(_))) {
-                                    l.load_dj_ideas(&s.player.track().uri);
+                                if let Some(Popup::Dj(page)) = s.popup {
+                                    l.load_dj_menu(&s.player, page);
                                 }
                                 if l.dj_active() {
                                     s.queue = false;
                                     s.queue_selection = None;
                                 }
+                                s.restore_dj_prompt(cx);
                             }
                             Event::Version(v) => l.status.version = v,
                             Event::Notice(note) => s.message(&note),
@@ -774,6 +811,16 @@ impl Spot {
             }
         }
     }
+    pub(crate) fn restore_dj_prompt(&mut self, cx: &mut Context<Self>) {
+        if let Some(l) = &mut self.live
+            && matches!(l.requests.state, dj::State::Error(_))
+            && let Some(text) = l.requests.restore.take()
+            && self.dj_input.read(cx).content.is_empty()
+        {
+            self.dj_input.update(cx, |f, cx| f.fill(&text, cx));
+        }
+    }
+
     fn reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         let l = self.live.as_mut().unwrap();
         let p = &mut self.player;
@@ -918,6 +965,9 @@ impl Spot {
                 }
                 self.load_catalog(Target::Library);
                 self.load_catalog(Target::Home(crate::i18n::current()));
+                if let Page::Browse(id) = self.page {
+                    self.load_catalog(Target::Browse(id, crate::i18n::current()));
+                }
                 self.message(tr::session_ready());
             }
             Reply::Profile(identity, connected) => {
@@ -967,6 +1017,8 @@ impl Spot {
                 l.avatar = identity.avatar;
                 p.catalog.profile_url = identity.url;
                 l.loading_recent = true;
+                l.recent_before = None;
+                l.recent_failed = false;
                 l.loading_library = true;
                 l.loading_liked = true;
                 l.pending_liked = None;
@@ -1021,6 +1073,8 @@ impl Spot {
                 l.mix_queue.clear();
                 l.loading_library = false;
                 l.loading_recent = false;
+                l.recent_before = None;
+                l.recent_failed = false;
                 l.loading_list = None;
                 l.loading_liked = false;
                 l.pending_liked = None;
@@ -1071,6 +1125,7 @@ impl Spot {
                 }
                 if collection == Some(Collection::Recent) {
                     l.loading_recent = false;
+                    l.recent_failed = true;
                 }
                 if collection == Some(Collection::Liked) {
                     l.loading_liked = false;
@@ -1124,8 +1179,30 @@ impl Spot {
                     p.source = source;
                 }
             }
+            Reply::Recent {
+                before,
+                tracks,
+                next,
+            } => {
+                if before.is_some() && (!l.loading_recent || before != l.recent_before) {
+                    return;
+                }
+                l.recent_before = next;
+                l.recent_failed = false;
+                let offset = if before.is_some() { p.recent.len() } else { 0 };
+                self.reply(Reply::Tracks(Collection::Recent, offset, tracks, true), cx);
+            }
             Reply::Tracks(collection, offset, tracks, done) => {
-                let ids: Vec<_> = tracks.into_iter().map(|t| l.intern(p, t)).collect();
+                let ids: Vec<_> = tracks
+                    .into_iter()
+                    .map(|t| {
+                        if collection == Collection::Recent && offset != 0 {
+                            l.intern_recent(p, t)
+                        } else {
+                            l.intern(p, t)
+                        }
+                    })
+                    .collect();
                 let (target, view) = match collection {
                     Collection::Liked => (&mut p.prefs.liked, Page::Liked),
                     Collection::Recent => {
@@ -1334,20 +1411,35 @@ impl Spot {
                     }
                 }
             }
-            Reply::DjIdeas(track, ideas) => {
-                if l.requests.track == track {
-                    l.requests.loading = false;
-                    if !ideas.is_empty() {
-                        l.requests.ideas = ideas;
+            Reply::DjIdeas(key, menu) => {
+                let r = &mut l.requests;
+                if let Some((pending, refresh)) = r.loading
+                    && pending == key
+                {
+                    r.loading = None;
+                    if refresh {
+                        r.checked = Some(std::time::Instant::now());
+                        r.host = menu.host;
                     }
+                    r.ideas = if menu.ideas.is_empty() && r.host.as_deref() == Some("DJ X") {
+                        dj::default_ideas()
+                    } else {
+                        menu.ideas
+                    };
                 }
             }
-            Reply::DjSent(result) => {
+            Reply::DjSent(key, result) => {
+                if !matches!(l.requests.state, dj::State::Sending(active) if active == key) {
+                    return;
+                }
                 l.requests.submitted(result);
-                if let Err(message) = result
-                    && !matches!(self.popup, Some(Popup::Dj(_)))
-                {
-                    self.message(message);
+                if let Err(error) = result {
+                    self.restore_dj_prompt(cx);
+                    if !matches!(self.popup, Some(Popup::Dj(_))) {
+                        self.message(error.message());
+                    }
+                } else {
+                    l.requests.restore = None;
                 }
             }
             Reply::DjJumped(accepted) => {
@@ -1385,6 +1477,7 @@ impl Spot {
                     l.socket(command("get_queue"));
                 }
                 l.dj_pending = None;
+                self.restore_dj_prompt(cx);
                 self.message(msg)
             }
             Reply::Lyrics(uri, words) => {
@@ -2111,6 +2204,244 @@ mod tests {
         assert!(jobs.is_empty());
     }
     #[gpui::test]
+    fn show_all_home_replaces_the_preview_and_follows_the_section(cx: &mut TestAppContext) {
+        use crate::{
+            Target,
+            catalog::{Batch, HomeSection, Item, Kind, SectionId},
+        };
+        let id = SectionId::parse("spotify:section:1111111111111111111111").unwrap();
+        let lang = crate::i18n::current();
+        let target = Target::Section(0, id, lang);
+        let cards = |range: std::ops::Range<usize>| {
+            range
+                .map(|i| Item {
+                    kind: Kind::Playlist,
+                    uri: format!("spotify:playlist:{i:022}"),
+                    name: format!("Mix {i}"),
+                    subtitle: String::new(),
+                    image: String::new(),
+                    art: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            p.catalog.apply(
+                Target::Home(lang),
+                0,
+                Batch {
+                    home: vec![HomeSection {
+                        section_id: Some(id),
+                        next: Some(10),
+                        title: "Mixes".into(),
+                        shortcuts: false,
+                        cards: cards(5..15),
+                    }],
+                    ..Default::default()
+                },
+                vec![],
+            );
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(live);
+            s.page = Page::Home;
+            s
+        });
+        cx.simulate_resize(size(px(1120.), px(820.)));
+        cx.run_until_parked();
+        let toggle = |cx: &mut VisualTestContext| {
+            let pos = cx.debug_bounds("all-shelf-10").unwrap().center();
+            cx.simulate_click(pos, Modifiers::default());
+            cx.run_until_parked();
+        };
+        assert!(jobs.is_empty());
+        toggle(cx);
+        for (offset, range, next) in [
+            (0, 0..20, Some(20)),
+            (20, 15..20, Some(25)),
+            (25, 20..25, None),
+        ] {
+            assert!(
+                matches!(jobs.try_recv(), Ok(Request::Discover(t, n, None)) if t == target && n == offset)
+            );
+            assert!(jobs.is_empty());
+            if offset == 0 {
+                toggle(cx); // Collapse while the first request is in flight.
+            }
+            spot.update(cx, |s, cx| {
+                let batch = Batch {
+                    items: cards(range),
+                    next,
+                    ..Default::default()
+                };
+                s.reply(Reply::Discover(target, offset, Ok(batch)), cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            if offset == 0 {
+                assert!(jobs.is_empty());
+                toggle(cx);
+            }
+        }
+        assert!(jobs.is_empty());
+        spot.read_with(cx, |s, _| {
+            let c = &s.player.catalog;
+            let row = &c.sections[0].1;
+            assert_eq!(row.next, None);
+            assert_eq!(row.ids.len(), 25);
+            for (i, &id) in row.ids.iter().enumerate() {
+                assert_eq!(c.entries[id].item.name, format!("Mix {i}"));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn show_all_charts_pages_past_vietnam_to_ukraine(cx: &mut TestAppContext) {
+        use crate::{Target, browse, catalog::SectionId};
+        let page = browse::Id::parse("spotify:page:0JQ5DAudkNjCgYMM0TZXDw").unwrap();
+        let section = SectionId::parse("spotify:section:0JQ5DAzQHECxDlYNI6xD1h").unwrap();
+        let lang = crate::i18n::current();
+        let charts = |start: usize, end: usize| {
+            (start..end)
+                .map(|i| {
+                    let name = match i {
+                        19 => "Vietnam",
+                        70 => "Ukraine",
+                        73 => "Japan",
+                        _ => "Chart",
+                    };
+                    json!({"content":{"data":{"uri":format!("spotify:playlist:{i:022}"),"name":name}}})
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = json!({"data":{"browse":{"sections":{"items":[{
+            "uri":section.uri(), "data":{"title":{"transformedLabel":"Weekly charts"}},
+            "sectionItems":{"totalCount":74,"items":charts(0,20)}
+        }]}}}});
+        let (mut live, _, jobs) = mock();
+        live.metadata_ready = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            p.catalog.apply(
+                Target::Browse(Some(page), lang),
+                0,
+                browse::parse(&initial, 0).unwrap(),
+                vec![],
+            );
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(live);
+            s.page = Page::Browse(Some(page));
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        let button = cx.debug_bounds("all-shelf-10").unwrap().center();
+        cx.simulate_click(button, Modifiers::default());
+        cx.run_until_parked();
+        let target = Target::BrowseSection(Some(page), 0, section, lang);
+        for offset in [20, 40, 60] {
+            assert!(
+                matches!(jobs.try_recv(), Ok(Request::Discover(t, n, None)) if t == target && n == offset)
+            );
+            assert!(jobs.is_empty());
+            let end = (offset + 20).min(74);
+            let response = json!({"data":{"browseSection":{
+                "__typename":"BrowseSection",
+                "sectionItems":{"totalCount":74,"items":charts(offset,end),
+                    "pagingInfo":{"nextOffset":(end < 74).then_some(end)}}
+            }}});
+            let batch = browse::parse_section(&response, offset).unwrap();
+            spot.update(cx, |s, cx| {
+                s.reply(Reply::Discover(target, offset, Ok(batch)), cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("end");
+            cx.run_until_parked();
+        }
+        assert!(jobs.is_empty());
+        spot.read_with(cx, |s, _| {
+            let c = &s.player.catalog;
+            let row = &c.browse[&Some(page)].rows[0].media;
+            assert_eq!(row.next, None);
+            assert_eq!(row.ids.len(), 74);
+            assert_eq!(c.entries[row.ids[19]].item.name, "Vietnam");
+            assert_eq!(c.entries[row.ids[70]].item.name, "Ukraine");
+            assert_eq!(c.entries[row.ids[73]].item.name, "Japan");
+        });
+        assert!(cx.debug_bounds("card-10-70").is_some());
+        assert!(cx.debug_bounds("card-10-73").is_some());
+    }
+
+    #[gpui::test]
+    fn older_history_loads_on_scroll_and_retries_only_on_request(cx: &mut TestAppContext) {
+        let (live, _, jobs) = mock();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.disable_now_playing = true;
+            p.prefs.settings.instant_scroll = true;
+            let mut s = Spot::new(w, cx, p);
+            s.live = Some(live);
+            s.page = Page::Liked;
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        let response = |before, n, next| Reply::Recent {
+            before,
+            tracks: vec![
+                Track {
+                    uri: URI.into(),
+                    title: "Test".into(),
+                    ..Default::default()
+                };
+                n
+            ],
+            next,
+        };
+        spot.update(cx, |s, cx| {
+            s.reply(response(None, 50, Some(100)), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            s.change(Page::Recent, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert!(matches!(jobs.try_recv(), Ok(Request::OlderRecent(100))));
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::Failure("error".into(), Some(account::Collection::Recent)),
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        let retry = cx.debug_bounds("recent-more").unwrap().center();
+        cx.simulate_click(retry, Modifiers::default());
+        cx.run_until_parked();
+        assert!(matches!(jobs.try_recv(), Ok(Request::OlderRecent(100))));
+        spot.update(cx, |s, cx| {
+            s.reply(response(Some(100), 5, None), cx);
+            s.reply(response(Some(100), 5, None), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(spot.read_with(cx, |s, _| s.rows.len()), 55);
+        assert!(jobs.is_empty());
+    }
+
+    #[gpui::test]
     fn restored_search_track_plays_without_repeating_the_query(cx: &mut TestAppContext) {
         use crate::search::Recent;
         cx.update(crate::input::bind);
@@ -2195,7 +2526,7 @@ mod tests {
         let page = json!({
             "best_match":{"items":[artist]},
             "artists":{"items":[artist]},
-            "tracks":{"items":[{"name":"artist:name","uri":URI}]},
+            "tracks":{"items":[{"name":"artist:name","uri":URI}],"next":"next"},
             "albums":{"items":[null,album],"next":"next"},
             "playlists":{"items":[{"name":"Mix","uri":"spotify:playlist:0TnOYISbd1XYRBk9myaseg"}]},
             "shows":{"items":[{"name":"Show","uri":"spotify:show:0TnOYISbd1XYRBk9myaseg"}]},
@@ -2215,23 +2546,82 @@ mod tests {
         let center = cx.debug_bounds("search-Albums").unwrap().center();
         cx.simulate_click(center, Modifiers::default());
         cx.run_until_parked();
-        assert!(jobs.is_empty());
-        spot.update(cx,|s,cx|{
+        spot.update(cx, |s, cx| {
             assert!(s.find.more());
-            s.load_search();
-            s.load_search();
-            let Request::Search(next)=jobs.try_recv().unwrap() else {panic!()};
-            assert_eq!((next.tab,next.offset),(Tab::Albums,2));
-            assert!(jobs.is_empty());
-            let data=json!({"albums":{"items":[album,{"name":"Second","uri":"spotify:album:6rqhFgbbKwnb9MLmUQDhG6"}]}});
-            s.reply(Reply::Results(query,Box::default()),cx);
             assert!(s.find.pending.is_some());
-            let batch=Box::new(Batch::parse(&data,&next));
-            s.reply(Reply::Results(next,batch),cx);
-            assert!(!s.find.more());
-            assert_eq!(s.find.ids(Tab::Albums).len(),2);
-            assert_eq!(s.find.ids(Tab::Tracks).len(),1);
+            s.load_search();
+            let Request::Search(next) = jobs.try_recv().unwrap() else { panic!() };
+            assert_eq!((next.tab, next.offset), (Tab::Albums, 2));
+            assert!(jobs.is_empty());
+            s.reply(Reply::Results(query, Box::default()), cx);
+            assert!(s.find.pending.is_some());
+            let data = json!({"albums":{"items":[null,album],"next":"https://api.spotify.com/v1/search?offset=10"}});
+            let batch = Box::new(Batch::parse(&data, &next));
+            s.reply(Reply::Results(next, batch), cx);
+            cx.notify();
         });
+        cx.run_until_parked();
+        let Request::Search(failed) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((failed.tab, failed.offset), (Tab::Albums, 10));
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::SearchFailed(failed, "temporary"), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+        let retry = cx.debug_bounds("search-more").unwrap().center();
+        cx.simulate_click(retry, Modifiers::default());
+        cx.run_until_parked();
+        let Request::Search(next) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((next.tab, next.offset), (Tab::Albums, 10));
+        spot.update(cx, |s, cx| {
+            let data = json!({"albums":{"items":[album,{"name":"Second","uri":"spotify:album:6rqhFgbbKwnb9MLmUQDhG6"}]}});
+            let batch = Box::new(Batch::parse(&data, &next));
+            s.reply(Reply::Results(next, batch), cx);
+            assert!(!s.find.more());
+            assert_eq!(s.find.ids(Tab::Albums).len(), 2);
+            assert_eq!(s.find.ids(Tab::Tracks).len(), 1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty());
+
+        let all = cx.debug_bounds("search-All").unwrap().center();
+        cx.simulate_click(all, Modifiers::default());
+        cx.run_until_parked();
+        let tracks = cx.debug_bounds("see-all-Tracks").unwrap().center();
+        cx.simulate_click(tracks, Modifiers::default());
+        cx.simulate_resize(size(px(960.), px(510.)));
+        cx.run_until_parked();
+        let Request::Search(next) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((next.tab, next.offset), (Tab::Tracks, 1));
+        spot.update(cx, |s, cx| {
+            let rows = (1..=10)
+                .map(|n| json!({"uri":format!("spotify:track:{n:022}"),"name":"More"}))
+                .collect::<Vec<_>>();
+            let data = json!({"tracks":{"items":rows,"next":"next"}});
+            let batch = Box::new(Batch::parse(&data, &next));
+            s.reply(Reply::Results(next, batch), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty(), "don't drain offscreen search pages");
+        spot.update(cx, |s, cx| {
+            s.motion[0].jump_fraction(1.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let Request::Search(last) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((last.tab, last.offset), (Tab::Tracks, 11));
+        assert!(jobs.is_empty());
     }
 
     #[test]
@@ -2535,8 +2925,37 @@ mod tests {
         // images must stay alive until a replacement has been presented.
         assert!(first_texture.upgrade().is_some());
         let video = cx.debug_bounds("canvas-video").unwrap();
-        assert_eq!(video, cx.debug_bounds("now-hero").unwrap());
-        assert!(video.contains(&cx.debug_bounds("side-album").unwrap().center()));
+        let compact = cx.debug_bounds("now-hero").unwrap();
+        assert_eq!(video.top(), compact.top());
+        assert!(video.bottom() > compact.bottom());
+        let title = cx.debug_bounds("side-album").unwrap();
+        assert!(compact.contains(&title.center()));
+        let tick = |cx: &mut VisualTestContext, ms| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(ms));
+            spot.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.debug_bounds("now-hero").unwrap()
+        };
+        cx.simulate_click(compact.center(), Modifiers::default());
+        let middle = tick(cx, 100);
+        let full = tick(cx, 450);
+        assert!(compact.bottom() < middle.bottom() && middle.bottom() < full.bottom());
+        assert_eq!(video, cx.debug_bounds("canvas-video").unwrap());
+        assert!(video.bottom() <= full.bottom());
+        assert!(cx.debug_bounds("side-album").unwrap().top() > title.top());
+        assert!(!stream.frames.is_closed() && jobs.is_empty());
+        cx.simulate_resize(size(px(1360.), px(490.)));
+        cx.run_until_parked();
+        let short = cx.debug_bounds("canvas-video").unwrap();
+        assert!(short.bottom() <= cx.debug_bounds("now-hero").unwrap().bottom());
+        assert!((short.size.width * 16. / 9. - short.size.height).abs() <= px(2.));
+        cx.simulate_click(short.center(), Modifiers::default());
+        tick(cx, 550);
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        assert_eq!(compact, cx.debug_bounds("now-hero").unwrap());
+        assert_eq!(title, cx.debug_bounds("side-album").unwrap());
         let expand = cx.debug_bounds("expand-now").unwrap().center();
         cx.simulate_click(expand, Modifiers::default());
         cx.run_until_parked();
@@ -2619,7 +3038,7 @@ mod tests {
         assert!(side.left() > card.left() && side.right() <= card.right() - px(16.));
         let profile = cx.debug_bounds("profile-verified").unwrap();
         assert!(profile.right() <= cx.debug_bounds("media-kind").unwrap().left());
-        assert!(profile.bottom() <= cx.debug_bounds("page-heading").unwrap().top());
+        assert!(profile.top() >= cx.debug_bounds("page-heading").unwrap().bottom());
     }
 
     #[gpui::test]
@@ -2876,7 +3295,10 @@ mod tests {
             jobs.try_recv(),
             Ok(Request::Connect(Job::Transfer(_)))
         ));
+        assert!(cx.debug_bounds("connect-status").is_none());
         reply(cx, Event::Transfer("phone".into(), Ok(())));
+        let bar = cx.debug_bounds("connect-status").unwrap();
+        assert!(bar.top() >= cx.debug_bounds("play").unwrap().bottom() && bar.bottom() <= px(490.));
         spot.update(cx, |s, _| {
             let l = s.live.as_mut().unwrap();
             l.frame(
@@ -3070,7 +3492,7 @@ mod tests {
         assert!(jobs.is_empty());
         l.frame(json!({"is_active":true}), &mut p);
         l.frame(json!({"is_active":true}), &mut p);
-        assert!(matches!(jobs.try_recv(), Ok(Request::AskDj(_, Some(text))) if text=="rock"));
+        assert!(matches!(jobs.try_recv(), Ok(Request::AskDj(_, _, Some(text))) if text=="rock"));
         assert!(jobs.is_empty());
     }
     #[test]
@@ -3160,9 +3582,26 @@ mod tests {
             assert!(panel.size.width < px(400.));
         };
         check_anchor(cx);
-        assert!(matches!(jobs.try_recv(), Ok(Request::DjIdeas(track)) if track == URI));
+        let Ok(Request::DjIdeas(key, track, Some(context))) = jobs.try_recv() else {
+            panic!("missing DJ menu")
+        };
+        assert_eq!(track, URI);
+        assert_eq!(context, crate::dj::DJ);
         spot.update(cx, |s, cx| {
-            s.reply(Reply::DjIdeas(URI.into(), vec!["Stadium rock".into()]), cx);
+            s.reply(
+                Reply::DjIdeas(
+                    key,
+                    crate::dj::Menu {
+                        host: Some("DJ Ben".into()),
+                        ideas: vec!["Stadium rock".into()],
+                    },
+                ),
+                cx,
+            );
+            assert_eq!(
+                s.live.as_ref().unwrap().requests.host.as_deref(),
+                Some("DJ Ben")
+            );
             cx.notify();
         });
         cx.run_until_parked();
@@ -3183,29 +3622,74 @@ mod tests {
         assert!(jobs.is_empty());
         cx.simulate_keystrokes("enter enter");
         cx.run_until_parked();
-        assert!(
-            matches!(jobs.try_recv(), Ok(Request::AskDj(device, Some(text))) if device=="Soloist" && text=="Stadium rock")
-        );
+        let Ok(Request::AskDj(first, device, Some(text))) = jobs.try_recv() else {
+            panic!("missing prompt")
+        };
+        assert_eq!(device, "Soloist");
+        assert_eq!(text, "Stadium rock");
         assert!(jobs.is_empty());
         spot.update(cx, |s, cx| {
-            s.reply(Reply::DjSent(Err("offline")), cx);
+            assert!(s.dj_input.read(cx).content.is_empty());
+            s.reply(Reply::DjSent(first, Err("offline".into())), cx);
             assert_eq!(s.dj_input.read(cx).content, "Stadium rock");
             cx.notify();
         });
         cx.run_until_parked();
-        click(cx, "dj-pick");
-        assert!(matches!(jobs.try_recv(), Ok(Request::AskDj(_, None))));
+        click(cx, "dj-send");
+        let Ok(Request::AskDj(second, _, Some(text))) = jobs.try_recv() else {
+            panic!("missing retry")
+        };
+        assert_eq!(text, "Stadium rock");
         spot.update(cx, |s, cx| {
-            s.reply(Reply::DjSent(Ok(())), cx);
-            let l = s.live.as_mut().unwrap();
-            l.frame(json!({"type":"queue_changed","upcoming":[{"item":{"metadata":{"idj_request_id":"abc"}}}]}), &mut s.player);
-            assert!(matches!(l.requests.state, crate::dj::State::Applied));
+            s.reply(Reply::DjSent(first, Ok(())), cx);
+            assert!(s.live.as_ref().unwrap().requests.busy());
+            s.reply(Reply::DjSent(second, Ok(())), cx);
+            assert!(!s.live.as_ref().unwrap().requests.busy());
+            assert!(s.dj_input.read(cx).content.is_empty());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Soloist doesn't include idj_request_id. A second request must
+        // work immediately without a queue event.
+        click(cx, "dj-pick");
+        let Ok(Request::AskDj(third, _, None)) = jobs.try_recv() else {
+            panic!("missing DJ pick")
+        };
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::DjSent(third, Ok(())), cx);
+            assert!(matches!(
+                s.live.as_ref().unwrap().requests.state,
+                crate::dj::State::Sent
+            ));
+            cx.notify();
+        });
+        click(cx, "dj-idea-0");
+        cx.simulate_keystrokes("enter n e x t");
+        cx.run_until_parked();
+        let Ok(Request::AskDj(last, _, Some(_))) = jobs.try_recv() else {
+            panic!("missing prompt")
+        };
+        spot.update(cx, |s, cx| {
+            s.reply(
+                Reply::DjSent(last, Err(crate::dj::Failure::RateLimited(Some(10)))),
+                cx,
+            );
+            assert_eq!(s.dj_input.read(cx).content, "next");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert!(jobs.is_empty());
+        spot.update(cx, |s, cx| {
+            let r = &mut s.live.as_mut().unwrap().requests;
+            assert!(r.tick(r.retry_at.unwrap()));
             cx.notify();
         });
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(commands.is_empty());
         click(cx, "dj-jump");
+        assert!(spot.read_with(cx, |s, cx| s.dj_input.read(cx).content == "next"));
         click(cx, "dj-change");
         click(cx, "dj-jump");
         assert!(matches!(jobs.try_recv(), Ok(Request::JumpDj(name)) if name=="Soloist"));
@@ -4685,9 +5169,9 @@ mod tests {
         cx.run_until_parked();
         let row = cx.debug_bounds("track-0").unwrap();
         let stride = row.size.height;
-        // Put row 50,000 just below the pinned header, leaving row 49,999 behind it.
+        // Place row 50,000 below the app bar, pinned playlist and column labels.
         let first = 50_000;
-        let delta = row.top() - px(64. + 45.) + stride * first as f32;
+        let delta = row.top() - px(64. + 64. + 45.) + stride * first as f32;
         cx.simulate_event(ScrollWheelEvent {
             delta: ScrollDelta::Pixels(point(px(0.), -delta)),
             position: row.center(),

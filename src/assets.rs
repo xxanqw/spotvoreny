@@ -12,7 +12,7 @@ impl Assets {
             icons.into_iter().map(|(k, v)| (k, v.as_bytes())).collect();
         macro_rules! embed {($($file:literal),*)=>{$(assets.insert($file,include_bytes!(concat!("../assets/", $file)));)*}}
         embed!(
-            "Spotvoreny.svg",
+            "Spotvoreny-Mark.svg",
             "Spotvoreny-Mark-White.svg",
             "vinyl-light.svg",
             "vinyl-grooves.svg",
@@ -263,6 +263,55 @@ fn resample(
     std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(scaled)]))
 }
 
+// Browse tiles use the same artwork at every window size. Rotate it once on
+// the asset executor so resizing and scrolling only move the cached texture.
+pub struct BrowseArt;
+impl gpui::Asset for BrowseArt {
+    type Source = gpui::Resource;
+    type Output = <Thumbnail as gpui::Asset>::Output;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut gpui::App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let photo = square(source, cx);
+        async move { Ok(browse_art(photo.await?)) }
+    }
+}
+
+fn browse_art(photo: std::sync::Arc<gpui::RenderImage>) -> std::sync::Arc<gpui::RenderImage> {
+    const SIZE: u32 = 192;
+    const RADIUS: f32 = 4.;
+    let (sin, cos) = 25f32.to_radians().sin_cos();
+    let edge = (SIZE as f32 / (sin + cos)).floor() as u32;
+    let photo = resample(crop::<1, 1>(photo), edge);
+    let pixels = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        edge,
+        edge,
+        photo.as_bytes(0).expect("decoded frame"),
+    )
+    .expect("BGRA buffer");
+    let half = edge as f32 * 0.5;
+    let tile = image::RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let center = (SIZE - 1) as f32 * 0.5;
+        let (x, y) = (x as f32 - center, y as f32 - center);
+        // Inverse mapping keeps the grid of destination samples gap-free.
+        let (u, v) = (x * cos + y * sin, y * cos - x * sin);
+        let dx = (u.abs() - half + RADIUS).max(0.);
+        let dy = (v.abs() - half + RADIUS).max(0.);
+        let coverage = (RADIUS + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+        if coverage == 0. {
+            return image::Rgba([0; 4]);
+        }
+        let coord = |value: f32| (value / edge as f32 + 0.5).clamp(0., 1.);
+        let mut sample = image::imageops::sample_bilinear(&pixels, coord(u), coord(v))
+            .expect("normalized coordinates");
+        sample[3] = (f32::from(sample[3]) * coverage).round() as u8;
+        sample
+    });
+    std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(tile)]))
+}
+
 pub struct CoverTone;
 impl gpui::Asset for CoverTone {
     type Source = gpui::Resource;
@@ -313,6 +362,26 @@ fn dominant(photo: &gpui::RenderImage) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browse_cover_is_rotated_clockwise_with_soft_edges_and_no_clipping() {
+        let source = image::RgbaImage::from_fn(160, 144, |x, _| {
+            image::Rgba([if x < 80 { 0 } else { 255 }, 80, 100, 255])
+        });
+        let tile = super::browse_art(std::sync::Arc::new(gpui::RenderImage::new([
+            image::Frame::new(source),
+        ])));
+        let pixels = tile.as_bytes(0).unwrap().as_chunks::<4>().0;
+        assert_eq!(pixels.len(), 192 * 192);
+        assert_eq!(pixels[48 * 192 + 96], [0, 80, 100, 255]);
+        assert_eq!(pixels[144 * 192 + 96], [255, 80, 100, 255]);
+        assert!(pixels.iter().any(|p| (1..255).contains(&p[3])));
+        for i in 0..192 {
+            for index in [i, 191 * 192 + i, i * 192, i * 192 + 191] {
+                assert_eq!(pixels[index][3], 0);
+            }
+        }
+    }
+
     #[test]
     fn cover_color_uses_bgra_and_ignores_transparent_margins() {
         let photo = image::RgbaImage::from_fn(160, 80, |x, _| {

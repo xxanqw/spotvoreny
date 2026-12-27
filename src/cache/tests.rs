@@ -43,6 +43,56 @@ fn open(dir: &tempfile::TempDir, user: &str) -> Cache {
 fn song(i: usize) -> Value {
     json!({"track":{"uri":format!("spotify:track:{i:022}"),"name":format!("Song {i}")}})
 }
+
+#[test]
+fn recent_cache_only_loads_the_first_page_and_restores_its_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = flume::unbounded();
+    let mut db = open(&dir, "me");
+    let c = Collection::Recent;
+    assert_eq!(db.begin(&c, T, &tx, false), Plan::Fetch);
+    let page = json!({
+        "items": (0..50).map(song).collect::<Vec<_>>(),
+        "cursors": {"before": "1735689600000", "after": "1735689700000"},
+        "next": "https://api.spotify.com/v1/me/player/recently-played?before=1735689600000"
+    });
+    assert_eq!(db.page(&c, 0, &page, T, &tx).unwrap(), None);
+    let mut reopened = open(&dir, "me");
+    assert_eq!(reopened.begin(&c, T + 1, &tx, false), Plan::Ready);
+    for _ in 0..2 {
+        assert!(matches!(rx.try_recv(), Ok(Reply::Recent {
+            before: None, next: Some(1735689600000), tracks
+        }) if tracks.len() == 50));
+    }
+    assert_eq!(reopened.begin(&c, T + 121, &tx, false), Plan::Fetch);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Reply::Recent { next: None, .. })
+    ));
+    assert!(rx.is_empty());
+}
+
+#[test]
+fn recent_history_preserves_replays_and_stops_at_repeated_or_empty_pages() {
+    let before = 1_735_689_600_000;
+    let mut plays = [song(1), song(1), song(1)];
+    plays[0]["played_at"] = json!("2025-01-01T00:00:00.000Z");
+    plays[1]["played_at"] = json!("2024-12-31T23:59:59.000Z");
+    plays[2]["played_at"] = json!("2024-12-31T23:59:58.000Z");
+    let mut data = json!({
+        "items": plays,
+        "next": "https://api.spotify.com/v1/me/player/recently-played?before=1735689598000"
+    });
+    let (tracks, next) = recent_page(&data, Some(before)).unwrap();
+    assert_eq!(next, Some(before - 2000));
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].uri, tracks[1].uri);
+    let (tracks, next) = recent_page(&data, next).unwrap();
+    assert!(tracks.is_empty() && next.is_none());
+    data["items"] = json!([]);
+    assert!(recent_page(&data, Some(before)).unwrap().1.is_none());
+}
+
 fn page(total: usize, offset: usize, added: usize) -> Value {
     let end = total.min(offset + 50);
     let rows = (offset..end)
@@ -273,6 +323,49 @@ fn saved_mix_is_persisted_without_changing_other_pins_or_cache_age() {
     let (_, b): (u64, Batch) = open(&dir, "me").store.read(SAVED_LIBRARY).unwrap();
     assert_eq!(b.items.len(), 1);
     assert_eq!(b.items[0].uri, mix.uri);
+}
+
+#[test]
+fn saving_an_ep_updates_both_album_sources_and_preserves_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir, "me").store;
+    let album = Item {
+        uri: format!("spotify:album:{ID}"),
+        kind: Kind::Album,
+        name: "One".into(),
+        subtitle: "Artist".into(),
+        image: String::new(),
+        art: 0,
+    };
+    let (key, _) = Store::catalog_key(Target::Detail(7), 0, Some(&album)).unwrap();
+    let mut detail = Batch::default();
+    detail.releases.insert(
+        album.uri.clone(),
+        crate::release::Release {
+            format: crate::release::Format::Ep,
+            ..Default::default()
+        },
+    );
+    store.save_home(&key, &detail);
+    for key in [SAVED_LIBRARY, SAVED_ALBUMS] {
+        store.write(key, &(T, Batch::default())).unwrap();
+    }
+    for on in [true, true, false] {
+        store.saved_item(&album, on);
+        for key in [SAVED_LIBRARY, SAVED_ALBUMS] {
+            let (at, batch): (u64, Batch) = store.read(key).unwrap();
+            assert_eq!(at, T);
+            assert_eq!(batch.items.len(), usize::from(on));
+            assert_eq!(batch.releases.contains_key(&album.uri), on);
+            if on {
+                assert_eq!(batch.items[0].subtitle, "Artist");
+                assert_eq!(
+                    batch.releases[&album.uri].format,
+                    crate::release::Format::Ep
+                );
+            }
+        }
+    }
 }
 
 #[test]

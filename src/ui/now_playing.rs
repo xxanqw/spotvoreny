@@ -1,11 +1,37 @@
 use super::*;
 use crate::canvas_video::{Picture, Stream};
+use std::time::Instant;
 use tokio::sync::{mpsc, watch};
+
+// Keep the reveal with the stream so switching tracks resets it, while
+// pausing, replacing frames and opening the large player preserve it.
+#[derive(Default)]
+struct CanvasReveal {
+    expanded: bool,
+    start: Option<Instant>,
+    from: f32,
+}
+
+impl CanvasReveal {
+    fn amount(&self, now: Instant) -> f32 {
+        let Some(start) = self.start else { return 0. };
+        let target = if self.expanded { 1. } else { 0. };
+        let t = (now.saturating_duration_since(start).as_secs_f32() / 0.48).min(1.);
+        target + (self.from - target) * (1. - t).powi(3)
+    }
+
+    fn toggle(&mut self, now: Instant) {
+        self.from = self.amount(now);
+        self.start = Some(now);
+        self.expanded = !self.expanded;
+    }
+}
 
 pub(crate) struct CanvasView {
     uri: String,
     picture: Option<Picture>,
     displayed: Option<Picture>,
+    reveal: CanvasReveal,
     playing: watch::Sender<bool>,
     _reader: Task<()>,
 }
@@ -46,6 +72,7 @@ impl CanvasView {
             uri,
             picture: None,
             displayed: None,
+            reveal: CanvasReveal::default(),
             playing,
             _reader: reader,
         }
@@ -161,7 +188,18 @@ impl Spot {
         let liked = self.likes.contains(&id);
         let video = self.ready_canvas(cx);
         let has_video = video.is_some();
-        let height = (width * 1.37).min((h - 12.).max(306.));
+        let reveal = video.map_or(0., |v| {
+            let motion = &v.read(cx).reveal;
+            let amount = motion.amount(cx.background_executor().now());
+            if (motion.expanded && amount < 1.) || (!motion.expanded && amount > 0.) {
+                window.request_animation_frame();
+            }
+            amount
+        });
+        let compact = (width * 1.37).min(h * 0.84);
+        let full = width * 16. / 9.;
+        let fitted = full.min(h - 48.);
+        let height = compact + (fitted + 48. - compact) * reveal;
         let m = &self.motion[Pane::Now as usize];
         let title = clickable(
             "side-album",
@@ -245,10 +283,51 @@ impl Spot {
             .debug_selector(|| "now-hero".into())
             .when(valid, |el| track_menu(el, id, cx));
         let hero = if let Some(video) = video {
+            // Reveal the bottom of the same top-aligned frame. Only shrink
+            // it when a short window can't fit a full-width portrait clip.
+            let frame_h = full + (fitted - full) * reveal;
+            let frame_w = frame_h * 9. / 16.;
+            let blend = |a: f32, b: f32| a + (b - a) * reveal;
+            let clear = blend((compact - 145.).min(full * 0.55), fitted * 0.80);
+            let mid = blend((compact - 64.).min(full * 0.72), fitted * 0.9325);
+            let solid = blend(compact, fitted * 0.99);
             hero.h(px(height))
-                .child(div().absolute().inset_0().child(video.clone()))
-                .child(at(height - 192., 192.).child(gradient(180., 0x12121200, 0x121212ff)))
-                .child(at(height - 124., 124.).child(gradient(180., 0x12121200, 0x121212ff)))
+                .child(
+                    div()
+                        .id("canvas-surface")
+                        .absolute()
+                        .inset_0()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                            if !e.standard_click() {
+                                return;
+                            }
+                            let Some(view) = s.ready_canvas(cx) else {
+                                return;
+                            };
+                            let expanded = view.update(cx, |v, cx| {
+                                v.reveal.toggle(cx.background_executor().now());
+                                v.reveal.expanded
+                            });
+                            if expanded {
+                                s.motion[Pane::Now as usize].slide_to(0.);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px((width - frame_w) * 0.5))
+                                .w(px(frame_w))
+                                .h(px(frame_h))
+                                .child(video.clone()),
+                        )
+                        .child(at(clear, mid - clear).child(gradient(180., 0x12121200, 0x121212cc)))
+                        .child(at(mid, solid - mid).child(gradient(180., 0x121212cc, 0x121212ff)))
+                        .child(at(solid, frame_h - solid).bg(rgb(BG))),
+                )
                 .child(info.absolute().bottom(px(28.)).left_0().right_0())
         } else {
             hero.flex()

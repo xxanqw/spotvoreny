@@ -71,7 +71,7 @@ impl Api {
                 if let Some(credentials) = &self.credentials
                     && let Ok(batch) = self
                         .catalog
-                        .load(credentials, crate::i18n::current(), &key, 0, &self.access)
+                        .load(credentials, crate::i18n::current(), &key, 0)
                         .await
                 {
                     return Ok(batch.playlist_uris);

@@ -1,4 +1,5 @@
 use crate::i18n as tr;
+mod browse;
 mod cache;
 mod canvas_video;
 mod catalog;
@@ -50,6 +51,7 @@ enum Popup {
     Profile,
     Device,
     Sort,
+    LibrarySort,
     Columns,
     Track(Id),
     Media(Page),
@@ -146,7 +148,10 @@ enum Command {
     SeekMs(u64),
     Go(Page),
     SearchTab(search::Tab),
+    SearchSubmit,
+    QuickResult(search::Tab, Id, bool),
     SearchMore,
+    RecentMore,
     ClearQuery,
     ShowSearches,
     RecentSearch(usize, bool),
@@ -155,6 +160,8 @@ enum Command {
     PlaySingle(Id),
     History(bool),
     LibraryCategory(LibraryFilter),
+    SortLibrary(LibrarySort),
+    ViewLibrary(LibraryView),
     QueueHistory(bool),
     Submenu(ui::Flyout),
     ToggleSaved(Page),
@@ -170,6 +177,7 @@ enum Command {
     LyricSource,
     ToggleCanvas,
     ToggleNowPlaying,
+    ToggleRemaining,
     SideLyrics,
     FollowLyrics,
     RetryLyrics,
@@ -332,6 +340,7 @@ struct Spot {
     settings_tab: ui::SettingsTab,
     audio: playback::Panel,
     settings_scroll: [ScrollHandle; 5],
+    panel_drag: Option<ui::PanelDrag>,
     drag_scroll: Option<(Pane, Pixels, f32)>,
     library_filter: LibraryFilter,
     filter_motion: Motion,
@@ -360,10 +369,10 @@ impl Spot {
         })
         .detach();
         let editor = cx.new(|cx| TextInput::new(tr::playlist_name, cx));
-        let dj_input = cx.new(|cx| TextInput::new(tr::dj_prompt, cx));
+        let dj_input = cx.new(|cx| TextInput::new(tr::dj_ask, cx));
         cx.subscribe(&dj_input, |s, _, _: &input::TextChanged, cx| {
             if let Some(l) = &mut s.live
-                && !l.requests.busy()
+                && matches!(l.requests.state, dj::State::Sent)
             {
                 l.requests.state = dj::State::Idle;
             }
@@ -373,12 +382,6 @@ impl Spot {
         cx.on_focus(&search.focus_handle(cx), window, |s, _, cx| {
             if s.page != Page::Search {
                 s.large = false;
-                if s.find.recent.is_empty() {
-                    // A fresh focus must not resurrect the last cleared query.
-                    s.search_delay.take();
-                    s.find.reset(String::new());
-                    s.go(Page::Search, cx);
-                }
                 s.find.highlight = None;
                 cx.notify();
             }
@@ -442,6 +445,7 @@ impl Spot {
             eq_input: cx.new(|cx| TextInput::new(tr::title, cx)),
             eq_selected: None,
             color_input: cx.new(|cx| TextInput::new(|| "#RRGGBB", cx)),
+            panel_drag: None,
             drag_scroll: None,
             library_filter: LibraryFilter::All,
             filter_motion: Default::default(),
@@ -469,8 +473,10 @@ impl Spot {
                         let now = std::time::Instant::now();
                         if let Some(l) = s.live.as_mut() {
                             l.poll_device(now);
-                            if matches!(l.requests.state, dj::State::Sent(until) if now >= until) {
-                                l.requests.state = dj::State::Error(tr::dj_no_confirmation());
+                            if l.requests.tick(now)
+                                || (l.requests.retry_at.is_some()
+                                    && matches!(s.popup, Some(Popup::Dj(_))))
+                            {
                                 cx.notify();
                             }
                             if l.status.check_stall(now) {
@@ -478,6 +484,7 @@ impl Spot {
                             }
                         }
                         if s.live.as_mut().is_some_and(|l| l.dj_timed_out(now)) {
+                            s.restore_dj_prompt(cx);
                             s.message(tr::dj_unconfirmed());
                             cx.notify();
                         }
@@ -625,6 +632,7 @@ impl Spot {
             // Previous requests are ignored by Catalog::current, including
             // responses that arrive after the new language has been selected.
             catalog.clear_home();
+            catalog.browse.clear();
             for entry in &mut catalog.entries {
                 entry.details.artist_facts = None;
             }
@@ -708,6 +716,14 @@ impl Spot {
             Page::Profile => tr::profile(),
             Page::Settings => tr::settings(),
             Page::Search => tr::results(),
+            Page::Browse(id) => self
+                .player
+                .catalog
+                .browse
+                .get(&id)
+                .map(|p| p.title.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tr::search()),
         }
     }
     fn change(&mut self, to: Page, cx: &mut Context<Self>) {
@@ -730,6 +746,11 @@ impl Spot {
         }
         if self.page == Page::Home {
             self.home_y = self.motion[0].y;
+        }
+        if let Page::Browse(id) = self.page
+            && let Some(data) = self.player.catalog.browse.get_mut(&id)
+        {
+            data.scroll = self.motion[0].y;
         }
         self.pending_link = None;
         self.play_motion = Default::default();
@@ -762,6 +783,13 @@ impl Spot {
         self.controls_motion.reset();
         self.page = to;
         self.invalidate();
+        if let Page::Browse(id) = to {
+            let page = self.player.catalog.browse.entry(id).or_default();
+            self.motion[0].restore(page.scroll);
+            if !page.data.loaded && self.live.as_ref().is_some_and(|l| l.metadata_ready) {
+                self.load_catalog(Target::Browse(id, tr::current()));
+            }
+        }
         if to == Page::Profile
             && !self.player.catalog.profile.loaded
             && self.live.as_ref().is_some_and(|l| l.metadata_ready)
@@ -925,6 +953,7 @@ impl Spot {
             return;
         }
         if self.search_history_open(w, cx) {
+            let typing = !self.search.read(cx).content.trim().is_empty();
             match key {
                 "escape" => {
                     self.focus.focus(w);
@@ -932,7 +961,14 @@ impl Spot {
                     return;
                 }
                 "up" | "down" => {
-                    let len = self.find.recent.len().min(search::QUICK_LIMIT);
+                    let len = if typing {
+                        self.find.suggestions().count()
+                    } else {
+                        self.find.recent.len().min(search::QUICK_LIMIT)
+                    };
+                    if len == 0 {
+                        return;
+                    }
                     self.find.highlight = Some(match (key, self.find.highlight) {
                         ("down", None) => 0,
                         ("down", Some(i)) => (i + 1) % len,
@@ -944,10 +980,18 @@ impl Spot {
                 }
                 "enter" => {
                     cx.stop_propagation();
-                    let cmd = self
-                        .find
-                        .highlight
-                        .map_or(Command::ShowSearches, |i| Command::RecentSearch(i, false));
+                    let cmd = if typing {
+                        self.find
+                            .highlight
+                            .and_then(|i| self.find.suggestions().nth(i))
+                            .map_or(Command::SearchSubmit, |(tab, id)| {
+                                Command::QuickResult(tab, id, false)
+                            })
+                    } else {
+                        self.find
+                            .highlight
+                            .map_or(Command::ShowSearches, |i| Command::RecentSearch(i, false))
+                    };
                     self.dispatch(cmd, w, cx);
                     return;
                 }
@@ -1013,9 +1057,21 @@ impl Spot {
             self.dispatch(Command::Go(Page::Settings), w, cx);
             return;
         }
-        if e.keystroke.modifiers.control && key == "k" {
+        if e.keystroke.modifiers.control && matches!(key, "k" | "l") {
             self.large = false;
+            if key == "k"
+                && self.page != Page::Search
+                && self.find.recent.is_empty()
+                && self.search.read(cx).content.is_empty()
+            {
+                self.dispatch(Command::ShowSearches, w, cx);
+            }
+            if key == "l" {
+                self.search
+                    .update(cx, |field, cx| field.set(&field.content.clone(), cx));
+            }
             self.search.focus_handle(cx).focus(w);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1027,12 +1083,7 @@ impl Spot {
                 }
                 if self.search.focus_handle(cx).is_focused(w) {
                     cx.stop_propagation();
-                    self.remember_search(search::Recent::Query(self.find.term.clone()));
-                    if self.search_delay.is_some() {
-                        self.send_search()
-                    } else if self.find.error.is_some() {
-                        self.load_search()
-                    }
+                    self.submit_search(cx);
                     cx.notify();
                 }
                 self.focus.focus(w)
@@ -1040,6 +1091,10 @@ impl Spot {
             return;
         }
         match key {
+            "n" if e.keystroke.modifiers.control && !e.is_held => {
+                self.dispatch(Command::Open(Popup::Edit(None)), w, cx);
+                cx.stop_propagation();
+            }
             "r" if e.keystroke.modifiers.control && !e.is_held => {
                 if let Some(l) = &self.live
                     && !l.profile.is_empty()
@@ -1300,7 +1355,16 @@ impl Spot {
                     if !pick && !dj::valid_prompt(text) {
                         return;
                     }
-                    l.ask_dj(page, &self.player, (!pick).then(|| text.to_owned()));
+                    let prompt = (!pick).then(|| text.to_owned());
+                    if l.ask_dj(page, &self.player, prompt.clone()) {
+                        l.requests.restore = prompt;
+                        if !pick {
+                            self.dj_input.update(cx, |field, cx| {
+                                field.reset();
+                                cx.notify();
+                            });
+                        }
+                    }
                     if l.dj_active() {
                         self.queue = false;
                         self.queue_selection = None;
@@ -1386,6 +1450,16 @@ impl Spot {
                     l.request(account::Request::Load(account::Collection::Recent, 0));
                 }
             }
+            SortLibrary(sort) => {
+                self.player.prefs.settings.library_sort = sort;
+                self.save();
+                self.filter_library(cx);
+            }
+            ViewLibrary(view) => {
+                self.player.prefs.settings.library_view = view;
+                self.motion[Pane::Library as usize].reset();
+                self.save();
+            }
             LibraryCategory(filter) => {
                 self.library_filter = if self.library_filter == filter {
                     LibraryFilter::All
@@ -1411,7 +1485,14 @@ impl Spot {
                     self.invalidate();
                 }
             }
+            SearchSubmit => self.submit_search(cx),
+            QuickResult(tab, id, play) => self.open_suggestion(tab, id, play, w, cx),
             SearchMore => self.load_search(),
+            RecentMore => {
+                if let Some(l) = &mut self.live {
+                    l.load_older_recent();
+                }
+            }
             ClearQuery => {
                 self.search.update(cx, |field, cx| field.set("", cx));
                 self.search.focus_handle(cx).focus(w);
@@ -1506,7 +1587,18 @@ impl Spot {
                 self.invalidate();
             }
             ExpandShelf(r) => {
-                self.expanded_shelf = (self.expanded_shelf != Some(r)).then_some(r);
+                let expanded = if let Page::Browse(id) = self.page {
+                    &mut self
+                        .player
+                        .catalog
+                        .browse
+                        .entry(id)
+                        .or_default()
+                        .expanded_shelf
+                } else {
+                    &mut self.expanded_shelf
+                };
+                *expanded = (*expanded != Some(r)).then_some(r);
                 self.play_motion = Default::default();
             }
             OpenProfile => {
@@ -1633,6 +1725,10 @@ impl Spot {
             ScrollMode => {
                 self.player.prefs.settings.instant_scroll ^= true;
                 self.save()
+            }
+            ToggleRemaining => {
+                self.player.prefs.settings.remaining_time ^= true;
+                self.save();
             }
             ToggleNowPlaying => {
                 self.player.prefs.settings.disable_now_playing ^= true;
@@ -1812,11 +1908,10 @@ impl Spot {
                         self.languages.open(w, cx);
                         return;
                     }
-                    Popup::Dj(_) => {
+                    Popup::Dj(page) => {
                         if let Some(l) = &mut self.live {
-                            l.load_dj_ideas(&self.player.track().uri);
-                            if matches!(l.requests.state, dj::State::Applied) {
-                                self.dj_input.update(cx, |field, _| field.reset());
+                            l.load_dj_menu(&self.player, page);
+                            if matches!(l.requests.state, dj::State::Sent) {
                                 l.requests.state = dj::State::Idle;
                             }
                         }
@@ -2024,6 +2119,7 @@ mod tests {
         let assets = assets::Assets::new();
         let demo = Player::demo();
         for path in [
+            "Spotvoreny-Mark.svg",
             "Spotvoreny-Mark-White.svg",
             "drive.webp",
             "heart",
@@ -2210,6 +2306,57 @@ mod tests {
             if dense {
                 assert!(title.right() < artists.left())
             }
+        }
+    }
+
+    #[gpui::test]
+    fn playlist_and_liked_songs_pin_the_title_and_playback_control(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollWheelEvent, point};
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.playlists[0].tracks = (0..60).map(|i| i % 20).collect();
+            p.prefs.playlists[0].title = "Very long playlist name ".repeat(20);
+            p.prefs.liked = (0..20).collect();
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("playlist-pinned").is_none());
+        for page in [Page::List(0), Page::Liked] {
+            if page == Page::Liked {
+                spot.update(cx, |s, cx| {
+                    s.go(page, cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            let pos = cx.debug_bounds("column-cell-Title").unwrap().center();
+            cx.simulate_event(ScrollWheelEvent {
+                delta: ScrollDelta::Pixels(point(px(0.), px(-480.))),
+                position: pos,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let bar = cx.debug_bounds("playlist-pinned").unwrap();
+            let title = cx.debug_bounds("pinned-title").unwrap();
+            assert!(
+                title.left() >= cx.debug_bounds("pinned-play").unwrap().right()
+                    && title.right() <= bar.right()
+            );
+            assert!(cx.debug_bounds("column-cell-Title").unwrap().top() >= bar.bottom());
+            click(cx, "pinned-play");
+            spot.read_with(cx, |s, _| {
+                assert_eq!(s.player.source, page);
+                assert_eq!(s.player.playing, page == Page::Liked);
+            });
+            let y = spot.read_with(cx, |s, _| s.motion[0].y);
+            cx.simulate_event(ScrollWheelEvent {
+                position: bar.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(65.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(spot.read_with(cx, |s, _| s.motion[0].y < y));
         }
     }
 
@@ -2417,6 +2564,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn show_all_searches_reaches_the_last_saved_entry(cx: &mut TestAppContext) {
+        use crate::search::{HISTORY_LIMIT, Recent};
+        cx.update(input::bind);
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut s = Spot::new(w, cx, Player::demo());
+            s.find.recent = (0..HISTORY_LIMIT)
+                .map(|i| Recent::Query(format!("Search {i}")))
+                .collect();
+            s.player.recent.clear();
+            s
+        });
+        cx.simulate_resize(size(px(1040.), px(760.)));
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        click(cx, "show-searches");
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::Search);
+        assert!(cx.debug_bounds("recent-search-29").is_none());
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recent-search-29").is_some());
+    }
+
+    #[gpui::test]
     fn recent_searches_open_in_place_and_clear_only_after_confirmation(cx: &mut TestAppContext) {
         use crate::search::Recent;
         cx.update(input::bind);
@@ -2546,6 +2716,11 @@ mod tests {
             cx.simulate_resize(size(px(width), px(720.)));
             cx.run_until_parked();
             let original = cx.debug_bounds("seek").unwrap();
+            click(cx, "duration");
+            assert!(spot.read_with(cx, |s, _| s.player.prefs.settings.remaining_time));
+            assert_eq!(cx.debug_bounds("seek").unwrap(), original);
+            click(cx, "duration");
+            assert!(!spot.read_with(cx, |s, _| s.player.prefs.settings.remaining_time));
             for second in [9, 10, 11, 59, 60, 599, 600, 5999, 6000] {
                 spot.update(cx, |s, cx| {
                     s.player.position = second;
@@ -3008,7 +3183,8 @@ mod tests {
             let d = &mut c.entries[n].details;
             d.artist_pages[ArtistTab::AppearsOn as usize].ids = vec![album];
             d.artist_pages[ArtistTab::DiscoveredOn as usize].ids = vec![playlist];
-            s.motion[0].jump_fraction(1.);
+            // Keep the tabs in view below the sticky playback bar.
+            s.motion[0].jump_fraction(0.75);
             cx.notify();
         });
         cx.run_until_parked();
@@ -3143,6 +3319,22 @@ mod tests {
         assert!(!settings.disable_now_playing);
     }
     #[gpui::test]
+    fn home_filter_stays_above_scrolled_cards_and_shortcut_opens_editor(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(1040.), px(680.)));
+        cx.run_until_parked();
+        click(cx, "home");
+        let chip = cx.debug_bounds("home-music").unwrap();
+        cx.simulate_keystrokes("pagedown");
+        assert!(spot.read_with(cx, |s, _| s.motion[0].y > 0.));
+        assert_eq!(cx.debug_bounds("home-music").unwrap(), chip);
+        click(cx, "home-music");
+        assert!(spot.read_with(cx, |s, _| s.home_filter == super::ui::HomeFilter::Music));
+        cx.simulate_keystrokes("ctrl-n");
+        assert!(spot.read_with(cx, |s, _| s.popup == Some(super::Popup::Edit(None))));
+    }
+
+    #[gpui::test]
     fn home_and_preferences(cx: &mut TestAppContext) {
         let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
         cx.simulate_resize(size(px(1360.), px(860.)));
@@ -3153,6 +3345,11 @@ mod tests {
             cx.simulate_resize(size(px(width), px(height)));
             cx.run_until_parked();
             let shortcut = cx.debug_bounds("shortcut-0").unwrap();
+            let last = cx.debug_bounds("shortcut-7").unwrap();
+            assert!(
+                last.bottom() > shortcut.bottom()
+                    && last.right() <= cx.debug_bounds("home-feed").unwrap().right()
+            );
             let first = cx.debug_bounds("card-10-0").unwrap();
             assert!(first.top() > shortcut.bottom() && first.right() < px(width));
         }

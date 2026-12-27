@@ -18,6 +18,14 @@ pub(super) struct Grid {
     pub(super) height: f32,
 }
 impl Grid {
+    fn card_grid_height(&self, count: usize) -> f32 {
+        self.height + count.div_ceil(self.columns).saturating_sub(1) as f32 * (self.height - 44.)
+    }
+
+    pub(super) fn shelf_height(&self, count: usize, data: &PageData) -> f32 {
+        self.card_grid_height(count) + if data.next.is_some() { 68. } else { 0. }
+    }
+
     pub(super) fn new(width: f32) -> Self {
         let columns = (((width - 24.) / 162.) as usize).max(2);
         let stride = (width - 24.) / columns as f32;
@@ -78,28 +86,63 @@ pub(super) fn more(data: &PageData, target: Target, y: f32, cx: &Cx) -> Div {
 pub(super) fn picture(item: &Item, d: f32, remote: bool) -> Div {
     art_shape(&item.image, item.art, d, remote, item.kind == Kind::Artist)
 }
-fn release_summary(n: usize, release: &Release, total: u64, complete: bool, cx: &Cx) -> Div {
+fn release_summary(
+    n: usize,
+    release: &Release,
+    width: f32,
+    spot: &Spot,
+    window: &Window,
+    cx: &Cx,
+) -> Div {
+    let catalog = &spot.player.catalog;
     let mut artists = row().min_w_0().overflow_hidden();
+    let mut artist_width = 0.;
     for (i, (id, name)) in release.artists.iter().enumerate() {
         if i > 0 {
-            artists = artists.child(label(", ", 14., INK).flex_none());
+            artists = artists.child(label(", ", 13., INK).flex_none());
+            artist_width += 8.;
+        } else if account::valid(id)
+            && let Some(entry) = catalog.entries.iter().find(|e| {
+                e.item.uri.strip_prefix("spotify:artist:") == Some(id.as_str())
+                    && !e.item.image.is_empty()
+            })
+        {
+            artists = artists.child(
+                clickable("release-artist-avatar", Cmd::AlbumArtist(n, i), cx)
+                    .mr(px(5.))
+                    .child(picture(&entry.item, 20., true)),
+            );
+            artist_width += 25.;
         }
-        let name = bold(name.clone(), 14., INK);
+        artist_width += text_width(name, 13., window) * 1.1;
+        let name = bold(name.clone(), 13., INK);
         artists = if account::valid(id) {
             artists.child(
                 clickable(("album-artist", i), Cmd::AlbumArtist(n, i), cx)
                     .min_w_0()
+                    .debug_selector(move || format!("album-artist-{i}"))
                     .child(name.hover_underline(None)),
             )
         } else {
             artists.child(name)
         };
     }
-    let mut facts = vec![release.date_text()];
+    let mut facts = vec![
+        release
+            .date
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+    ];
     if release.total > 0 {
         facts.push(count(release.total));
     }
-    if complete && total > 0 {
+    let total = spot.total;
+    if catalog.entries[n].data.next.is_none()
+        && (release.total == 0 || release.total == spot.rows.len())
+        && total > 0
+    {
         facts.push(if total >= 3600 {
             tr::hours_minutes(total / 3600, total / 60 % 60)
         } else {
@@ -107,10 +150,20 @@ fn release_summary(n: usize, release: &Release, total: u64, complete: bool, cx: 
         });
     }
     facts.retain(|v| !v.is_empty());
-    col()
-        .gap(px(4.))
+    let facts = facts.join(" • ");
+    let inline = !release.artists.is_empty()
+        && !facts.is_empty()
+        && artist_width + 20. + text_width(&facts, 13., window) <= width;
+    let summary = if inline {
+        row().gap(px(4.))
+    } else {
+        col().gap(px(3.))
+    };
+    summary
+        .min_w_0()
         .when(!release.artists.is_empty(), |el| el.child(artists))
-        .child(label(facts.join("  •  "), 14., INK).debug_selector(|| "album-facts".into()))
+        .when(inline, |el| el.child(label("•", 13., 0xd5d5d5)))
+        .child(label(facts, 13., 0xd5d5d5).debug_selector(|| "album-facts".into()))
 }
 
 // The page uses absolute scroll offsets. Measure long rights notices at the
@@ -122,6 +175,11 @@ fn credits(release: &Release, width: f32, window: &Window) -> (Div, f32) {
         .debug_selector(|| "album-credits".into());
     let mut height = 0.;
     let wrap = px(width - 52.);
+    let date = release.date_text();
+    if !date.is_empty() {
+        block = block.child(label(date, 14., SUB).debug_selector(|| "release-date".into()));
+        height += 23.;
+    }
     for text in release
         .rights
         .iter()
@@ -190,13 +248,15 @@ impl Spot {
             6 => tr::discography(),
             7..=9 if artist_tabs => tr::explore_artist(),
             7..=9 => ArtistTab::ALL[r - 7].title(),
-            10.. => &p.catalog.sections[r - 10].0,
+            10.. => match self.page {
+                Page::Browse(id) => &p.catalog.browse[&id].rows[r - 10].title,
+                _ => &p.catalog.sections[r - 10].0,
+            },
             3 => tr::recently_played(),
             _ => unreachable!("unknown shelf"),
         };
         let tabs = r == 6;
         let card_top = if tabs || artist_tabs { 82. } else { 36. };
-        let mut shelf = at(y, g.height + card_top - 36.);
         let recent = r == 3;
         let mut seen = std::collections::HashSet::new();
         let indices: Cow<'_, [Id]> = if recent {
@@ -211,32 +271,52 @@ impl Spot {
             Cow::Borrowed(&data.ids)
         };
         let total = indices.len();
-        let expanded = self.page == Page::Home && self.expanded_shelf == Some(r);
+        let expanded = match self.page {
+            Page::Home => self.expanded_shelf == Some(r),
+            Page::Browse(id) => p.catalog.browse[&id].expanded_shelf == Some(r),
+            _ => false,
+        };
+        let mut shelf = at(
+            y,
+            if expanded {
+                g.shelf_height(total, data)
+            } else {
+                g.height + card_top - 36.
+            },
+        );
         let strip = (!expanded)
             .then(|| strip::CardStrip::new(data.strip.get_or_init(Default::default), g, r, total));
         let target = match (r, self.page) {
-            (10.., Page::Home) => data
+            // A cached preview may be replaced by different sections.
+            (10.., Page::Home) if !p.catalog.home.busy => data
                 .section_id
-                .map(|id| Target::Section(r - 10, id, crate::i18n::current())),
+                .map(|id| Target::Section(r - 10, id, tr::current())),
+            (10.., Page::Browse(page)) => {
+                let root = &p.catalog.browse[&page].data;
+                data.section_id
+                    .filter(|_| !root.busy || root.next.is_some())
+                    .map(|id| Target::BrowseSection(page, r - 10, id, tr::current()))
+            }
             (6, Page::Media(n)) => Some(Target::Releases(n, p.catalog.entries[n].details.group)),
             _ => None,
         };
-        let near_end = strip.as_ref().map_or_else(
-            || y + total.div_ceil(g.columns) as f32 * (g.height - 44.) <= h + g.height,
-            strip::CardStrip::near_end,
-        );
+        // Show all requests the rest of this section while it's open. In
+        // the horizontal view, only fetch when approaching the last card.
         if let (Some(target), Some(offset)) = (target, data.next)
-            && near_end
+            && strip.as_ref().is_none_or(strip::CardStrip::near_end)
             && total > 0
             && !data.busy
-            && !data.stalled
+            && !data.stalled()
             && data.error.is_none()
             && self.live.is_some()
         {
             let weak = cx.weak_entity();
+            let page = self.page;
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |s, cx| {
-                    s.prefetch_catalog(target, offset, cx);
+                    if s.page == page {
+                        s.prefetch_catalog(target, offset, cx);
+                    }
                 });
             });
         }
@@ -263,7 +343,9 @@ impl Spot {
                 clickable("all-recent", Cmd::Go(Page::Recent), cx)
                     .child(bold(all_label, 13., SUB).hover_underline(None)),
             )
-        } else if self.page == Page::Home && (expanded || total > g.columns) {
+        } else if matches!(self.page, Page::Home | Page::Browse(_))
+            && (expanded || total > g.columns || data.next.is_some())
+        {
             head = head.child(
                 clickable(("all-shelf", r), Cmd::ExpandShelf(r), cx)
                     .debug_selector(|| format!("all-shelf-{r}"))
@@ -282,7 +364,8 @@ impl Spot {
         if total > 0 && data.next.is_some() {
             if data.busy {
                 head = head.child(skeleton::block(12.).size(px(24.)));
-            } else if data.stalled
+            } else if data.stalled()
+                && data.error.is_none()
                 && let Some(target) = target
             {
                 head = head.child(
@@ -387,6 +470,22 @@ impl Spot {
         }
         if let Some(strip) = strip {
             return shelf.child(strip.cards(self, &indices, card_top, cx));
+        }
+        // The heading can be many screens above the last row. Keep loading
+        // and retry controls in reach for every expanded section.
+        let bottom = g.card_grid_height(total);
+        if let Some(target) = target
+            && data.next.is_some()
+            && y + bottom < h
+            && (data.busy || data.error.is_some() || data.stalled())
+        {
+            shelf = shelf.child(
+                div()
+                    .id(("section-status", r))
+                    .absolute()
+                    .inset_0()
+                    .child(more(data, target, bottom, cx)),
+            );
         }
         let stride = g.height - 44.;
         let rows = scroll::visible(y + card_top, h, stride, total.div_ceil(g.columns));
@@ -497,6 +596,7 @@ impl Spot {
             return self.playlist_page(n, width, h, window, cx);
         }
         let artist = item.kind == Kind::Artist;
+        let album = item.kind == Kind::Album;
         let verified = artist && detail.verified;
         let release = detail.release.as_deref();
         let discography = &detail.discography[detail.group as usize];
@@ -521,15 +621,22 @@ impl Spot {
             };
 
         let grid = Grid::new(width);
-        let hero = if h < 460. {
+        let banner = artist && !detail.banner.is_empty();
+        let pad = if width < 680. { 16. } else { 24. };
+        let album_size = (width * 0.235).clamp(96., 232.).min(h * 0.42);
+        let hero = if banner {
+            (h * 0.49).clamp(210., 384.)
+        } else if album {
+            album_size + 58.
+        } else if h < 460. {
             164.
         } else {
             (width * 0.33).clamp(210., 287.)
         };
-        let banner = artist && !detail.banner.is_empty();
-        let d = hero - 48.;
+        let d = if album { album_size } else { hero - 48. };
         let stride = if p.prefs.settings.dense { 40. } else { 56. };
-        let header = hero + 85. + if artist { 37. } else { 0. };
+        let toolbar = if width < 680. { 80. } else { 88. };
+        let header = hero + toolbar + if artist { 44. } else { 0. };
         let count = self.table_len();
         let column_header = if artist || count == 0 { 0. } else { 51. };
         let tracks_end = header + column_header + count as f32 * stride;
@@ -577,17 +684,62 @@ impl Spot {
         );
         let y = self.motion[0].y;
         let mut v = viewport(Pane::Main, h, cx);
-        let tinted = matches!(item.kind, Kind::Playlist | Kind::Album | Kind::Radio);
-        if tinted && y < hero + 83. {
-            let tone = cover_tone(&item.image, item.art, self.live.is_some(), window, cx)
-                .unwrap_or(0x484767ff);
-            v = v.child(at(-y, hero).child(glow(tone, hero)));
+        let tinted = artist || album || item.kind == Kind::Radio;
+        let tone = if tinted {
+            let image = if banner { &detail.banner } else { &item.image };
+            cover_tone(image, item.art, self.live.is_some(), window, cx).unwrap_or(if artist {
+                0x40655fff
+            } else {
+                0x484767ff
+            })
+        } else {
+            0x484767ff
+        };
+        let dark = glow_base(tone);
+        if tinted && y < hero + 220. {
+            v = v.child(at(hero - y, 220.).child(gradient(180., dark, 0x121212ff)));
         }
         if y < hero {
-            let title_width = width - 48. - if banner { 0. } else { d + 23. };
+            let title_width = width - 2. * pad - if banner { 0. } else { d + pad };
             // Leave room for the type, gaps, artist links and release facts
             // even in the compact header on short windows.
-            let max_size = (d * 0.43).min(86.).min((d - 76.) / 1.2);
+            let max_size = if banner {
+                (width * 0.102).clamp(36., 92.).min((hero - 126.) / 1.2)
+            } else if album {
+                (width * 0.06)
+                    .clamp(32., 80.)
+                    .min((hero - 2. * pad - 78.) / 1.2)
+            } else {
+                (d * 0.43).min(86.).min((d - 76.) / 1.2)
+            };
+            let kind = row()
+                .gap(px(7.))
+                .when(verified, |el| {
+                    el.child(artist::verified_badge("profile-verified", 24., 0xbfeacb))
+                })
+                .child(
+                    bold(
+                        if verified {
+                            tr::verified_artist()
+                        } else {
+                            release.map_or(item.kind.title(), |r| r.format.title())
+                        },
+                        13.,
+                        INK,
+                    )
+                    .min_w_0()
+                    .debug_selector(|| "media-kind".into()),
+                )
+                .when_some(detail.world_rank, |el, rank| {
+                    el.child(artist::rank_badge(rank))
+                });
+            let title = page_heading(&item.name, title_width, max_size, window);
+            let summary = col().min_w_0().flex_1().gap(px(7.));
+            let summary = if artist {
+                summary.child(title).child(kind)
+            } else {
+                summary.child(kind).child(title)
+            };
             v = v.child(
                 at(-y, hero)
                     .overflow_hidden()
@@ -601,23 +753,27 @@ impl Spot {
                                 .size_full()
                                 .object_fit(ObjectFit::Cover),
                         )
-                        .child(gradient(180., 0x00000012, 0x000000be))
+                        .child(gradient(180., 0x00000000, 0x00000099))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(dark))
+                                .opacity((y / (hero * 0.65)).min(1.)),
+                        )
                     })
-                    .when(!banner && !tinted, |el| {
-                        el.child(gradient(
-                            175.,
-                            if artist { 0x40655fff } else { 0x484767ff },
-                            0x151619ff,
-                        ))
+                    .when(!banner, |el| {
+                        el.child(gradient(180., tone, if tinted { dark } else { 0x151619ff }))
                     })
                     .child(
                         page_menu(row().id("media-header"), p, Page::Media(n), cx)
                             .debug_selector(|| "media-header".into())
                             .relative()
                             .size_full()
-                            .p(px(24.))
+                            .p(px(pad))
+                            .when(banner, |s| s.pb(px(22.)))
                             .items_end()
-                            .gap(px(23.))
+                            .gap(px(pad))
                             .when(!banner, |el| {
                                 if entry.data.busy && item.image.is_empty() {
                                     el.child(
@@ -625,43 +781,15 @@ impl Spot {
                                             .size(px(d)),
                                     )
                                 } else {
-                                    el.child(picture(item, d, self.live.is_some()).shadow_lg())
+                                    el.child(
+                                        picture(item, d, self.live.is_some())
+                                            .shadow_lg()
+                                            .debug_selector(|| "media-art".into()),
+                                    )
                                 }
                             })
                             .child(
-                                col()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap(px(7.))
-                                    .child(
-                                        row()
-                                            .gap(px(7.))
-                                            .when(verified, |el| {
-                                                el.child(artist::verified_badge(
-                                                    "profile-verified",
-                                                    21.,
-                                                    0x4cb3ff,
-                                                ))
-                                            })
-                                            .child(
-                                                bold(
-                                                    if verified {
-                                                        tr::verified_artist()
-                                                    } else {
-                                                        release.map_or(item.kind.title(), |r| {
-                                                            r.format.title()
-                                                        })
-                                                    },
-                                                    13.,
-                                                    INK,
-                                                )
-                                                .debug_selector(|| "media-kind".into()),
-                                            )
-                                            .when_some(detail.world_rank, |el, rank| {
-                                                el.child(artist::rank_badge(rank))
-                                            }),
-                                    )
-                                    .child(page_heading(&item.name, title_width, max_size, window))
+                                summary
                                     .children(self.description_link(title_width, window, cx))
                                     .when(
                                         entry.data.busy
@@ -671,17 +799,32 @@ impl Spot {
                                     )
                                     .when(
                                         release.is_none()
-                                            && self.playlist_description(self.page).is_none()
-                                            && item.has_subtitle(),
-                                        |e| e.child(label(item.subtitle_text(), 14., INK)),
+                                            && self.playlist_description(self.page).is_none(),
+                                        |e| {
+                                            if let Some(value) = detail
+                                                .artist_profile
+                                                .as_deref()
+                                                .and_then(|p| p.listeners)
+                                            {
+                                                e.child(label(
+                                                    tr::artist_monthly(tr::grouped(value)),
+                                                    15.,
+                                                    INK,
+                                                ))
+                                            } else {
+                                                e.when(item.has_subtitle(), |e| {
+                                                    e.child(label(item.subtitle_text(), 14., INK))
+                                                })
+                                            }
+                                        },
                                     )
                                     .when_some(release, |e, r| {
                                         e.child(release_summary(
                                             n,
                                             r,
-                                            self.total,
-                                            entry.data.next.is_none()
-                                                && (r.total == 0 || r.total == self.rows.len()),
+                                            title_width,
+                                            self,
+                                            window,
                                             cx,
                                         ))
                                     }),
@@ -690,14 +833,22 @@ impl Spot {
             );
         }
         if y < header {
-            let mut controls =
-                row()
-                    .h(px(84.))
-                    .px(px(24.))
-                    .gap(px(if width < 460. { 8. } else { 16. }));
+            let mut controls = row()
+                .w_full()
+                .h(px(toolbar))
+                .px(px(pad))
+                .gap(px(if width < 480. { 8. } else { 16. }));
             if item.kind.context() || !self.rows.is_empty() {
-                controls =
-                    controls.child(play("start", p.playing && p.source == self.page, true, cx));
+                controls = controls.child(
+                    play("start", p.playing && p.source == self.page, true, cx)
+                        .when(width < 680., |s| s.size(px(48.))),
+                );
+            }
+            if (artist || album) && !self.rows.is_empty() {
+                controls = controls.child(self.track_preview_button(cx)).when(
+                    !self.live.as_ref().is_some_and(live::Live::dj_active),
+                    |s| s.child(self.shuffle_button(true, cx)),
+                );
             }
             if artist {
                 let follow = match (detail.saving, detail.follow) {
@@ -713,10 +864,8 @@ impl Spot {
                     })
                     .when(!pending, |s| {
                         s.child(
-                            pill(
+                            clickable(
                                 "follow",
-                                follow,
-                                false,
                                 if detail.follow.is_none() && !entry.data.busy {
                                     Cmd::SettingsTab(SettingsTab::Connections)
                                 } else {
@@ -725,19 +874,18 @@ impl Spot {
                                 cx,
                             )
                             .debug_selector(|| "follow".into())
+                            .h(px(32.))
+                            .min_w_0()
+                            .px(px(16.))
+                            .rounded_full()
                             .border_1()
-                            .border_color(rgb(0x727272)),
-                        )
-                    })
-                    .when(has_about, |el| {
-                        el.child(
-                            clickable("artist-bio", Cmd::ShowBioCard, cx)
-                                .debug_selector(|| "artist-bio".into())
-                                .child(bold(tr::about_artist(), 14., INK).hover_underline(None)),
+                            .border_color(rgb(0x888888))
+                            .hover(|s| s.border_color(rgb(INK)))
+                            .child(bold(follow, 13., INK).min_w_0()),
                         )
                     });
-                v = v.child(at(hero + 85. - y, 37.).px(px(24.)).child(
-                    bold(tr::popular(), 23., INK).debug_selector(|| "popular-heading".into()),
+                v = v.child(at(hero + toolbar - y, 44.).px(px(pad)).pt(px(6.)).child(
+                    bold(tr::popular(), 24., INK).debug_selector(|| "popular-heading".into()),
                 ));
             }
             if let Some(saved) = p.playlist_saved(n) {
@@ -745,9 +893,55 @@ impl Spot {
             }
             let link = Link::Page(Page::Media(n));
             if link.available(p) {
-                controls = controls.child(share_button("share-media", link, SUB, cx));
+                controls = controls.child(
+                    button(
+                        "media-options",
+                        "more",
+                        24.,
+                        SUB,
+                        Cmd::Open(Popup::Media(Page::Media(n))),
+                        cx,
+                    )
+                    .debug_selector(|| "media-options".into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::actions())).into()),
+                );
             }
-            v = v.child(at(hero - y, 84.).child(controls));
+            if has_about {
+                controls = controls.child(space()).child(
+                    clickable("artist-bio", Cmd::ShowBioCard, cx)
+                        .debug_selector(|| "artist-bio".into())
+                        .h(px(32.))
+                        .min_w(px(32.))
+                        .justify_center()
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr::about_artist())).into())
+                        .child(if width >= 680. {
+                            bold(tr::about_artist(), 14., INK)
+                                .min_w_0()
+                                .hover_underline(None)
+                                .into_any_element()
+                        } else {
+                            icon("artist", 19., SUB).into_any_element()
+                        }),
+                );
+            } else if album {
+                controls = controls.child(space()).child(
+                    button(
+                        "album-density",
+                        if p.prefs.settings.dense {
+                            "compact"
+                        } else {
+                            "list"
+                        },
+                        20.,
+                        if p.prefs.settings.dense { GREEN } else { SUB },
+                        Cmd::Dense,
+                        cx,
+                    )
+                    .debug_selector(|| "album-density".into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::compact_list())).into()),
+                );
+            }
+            v = v.child(at(hero - y, toolbar).child(controls));
         }
         if count > 0 && header - y < h && tracks_end > y {
             v = v.child(self.table(width, h, header - y, stride, window, cx));
@@ -835,6 +1029,95 @@ impl Spot {
                     .child(self.artist_preview(n, about_width, about_height, cx)),
             );
         }
+        if !artist || !self.rows.is_empty() {
+            v = v.children(self.pinned_playlist(width, hero - y, dark, window, cx));
+        }
         panel(width).child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Page, Player, Spot};
+    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, point, px, size};
+
+    #[gpui::test]
+    fn album_and_artist_keep_playback_controls_while_scrolling(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            for shelf in [2, 3] {
+                let i = p.catalog.sections[shelf].1.ids[0];
+                p.catalog.entries[i].data.ids = (0..15).collect();
+                p.catalog.entries[i].details.verified = shelf == 3;
+            }
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1150.), px(750.)));
+        for shelf in [2, 3] {
+            let page = spot.update(cx, |s, cx| {
+                let page = Page::Media(s.player.catalog.sections[shelf].1.ids[0]);
+                s.go(page, cx);
+                cx.notify();
+                page
+            });
+            cx.run_until_parked();
+            let header = cx.debug_bounds("media-header").unwrap();
+            let title = cx.debug_bounds("page-heading").unwrap();
+            let kind = cx.debug_bounds("media-kind").unwrap();
+            if shelf == 3 {
+                assert!(title.bottom() <= kind.top());
+                assert!(cx.debug_bounds("profile-verified").unwrap().right() <= kind.left());
+            } else {
+                assert!(kind.bottom() <= title.top());
+                assert!(cx.debug_bounds("media-art").unwrap().size.width < px(160.));
+            }
+            let preview = cx.debug_bounds("playlist-preview").unwrap();
+            assert!(cx.debug_bounds("start").unwrap().right() <= preview.left());
+            assert!(preview.right() <= cx.debug_bounds("mix").unwrap().left());
+            cx.simulate_event(ScrollWheelEvent {
+                delta: ScrollDelta::Pixels(point(px(0.), -header.size.height - px(100.))),
+                position: header.center(),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let bar = cx.debug_bounds("playlist-pinned").unwrap();
+            if shelf == 2 {
+                assert!(cx.debug_bounds("column-cell-Title").unwrap().top() >= bar.bottom());
+            }
+            let play = cx.debug_bounds("pinned-play").unwrap().center();
+            cx.simulate_click(play, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(spot.read_with(cx, |s, _| s.player.source), page);
+        }
+    }
+
+    #[gpui::test]
+    fn save_album_and_remove_from_either_library_source(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let p = Player::demo();
+            let n = p.catalog.sections[2].1.ids[0];
+            let mut s = Spot::new(w, cx, p);
+            s.page = Page::Media(n);
+            s
+        });
+        cx.simulate_resize(size(px(1150.), px(750.)));
+        for fallback in [false, true] {
+            spot.update(cx, |s, cx| {
+                s.player.catalog.saved.loaded = !fallback;
+                s.player.catalog.albums.loaded = fallback;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            for on in [true, false] {
+                let save = cx.debug_bounds("save-playlist").unwrap();
+                cx.simulate_click(save.center(), Modifiers::default());
+                cx.run_until_parked();
+                spot.read_with(cx, |s, _| {
+                    let Page::Media(n) = s.page else { panic!() };
+                    assert_eq!(s.player.playlist_saved(n), Some(on));
+                    assert_eq!(s.library_order.contains(&(s.page, false)), on);
+                });
+            }
+        }
     }
 }

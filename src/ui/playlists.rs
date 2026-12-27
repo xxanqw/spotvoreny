@@ -1,7 +1,7 @@
 use super::*;
 use crate::playlist::Info;
 
-pub(super) const PIN: f32 = 64.;
+const PIN: f32 = 64.;
 
 fn controls(
     info: &Info,
@@ -57,6 +57,63 @@ impl Spot {
     pub(super) fn spotify_playlist(&self) -> bool {
         matches!(self.page,Page::Media(n) if self.player.catalog.entries[n].details.playlist.as_ref().is_some_and(|p|p.spotify))
     }
+    pub(super) fn playlist_pin_height(&self) -> f32 {
+        match self.page {
+            Page::Liked | Page::List(_) => PIN,
+            Page::Media(n) | Page::About(n)
+                if matches!(
+                    self.player.catalog.entries[n].item.kind,
+                    Kind::Playlist | Kind::Album | Kind::Artist
+                ) =>
+            {
+                PIN
+            }
+            _ => 0.,
+        }
+    }
+
+    pub(super) fn pinned_playlist(
+        &self,
+        width: f32,
+        hero_bottom: f32,
+        dark: u32,
+        window: &Window,
+        cx: &Cx,
+    ) -> Option<Div> {
+        let pin = self.playlist_pin_height();
+        if pin == 0. || hero_bottom >= pin {
+            return None;
+        }
+        let progress = ((pin - hero_bottom) / 82.).min(1.);
+        let active = self.player.playing && self.player.source == self.page;
+        let title = single_line_weight(
+            self.page_title(self.page),
+            width - 98.,
+            22.,
+            FontWeight::BOLD,
+            window,
+        );
+        Some(
+            at(0., pin)
+                .block_mouse_except_scroll()
+                .bg(rgba(dark))
+                .opacity(progress)
+                .debug_selector(|| "playlist-pinned".into())
+                .child(
+                    row()
+                        .size_full()
+                        .px(px(17.))
+                        .gap(px(12.))
+                        .child(play("pinned-play", active, true, cx).size(px(46.)))
+                        .child(
+                            bold(title, 22., INK)
+                                .min_w_0()
+                                .debug_selector(|| "pinned-title".into()),
+                        ),
+                ),
+        )
+    }
+
     pub(super) fn playlist_page(
         &mut self,
         n: usize,
@@ -273,36 +330,31 @@ impl Spot {
                 });
             }
         }
-        if y > hero - PIN {
-            let progress = ((y - hero + PIN) / 82.).clamp(0., 1.);
-            let active = self.player.playing && self.player.source == self.page;
-            v = v.child(
-                at(0., PIN)
-                    .block_mouse_except_scroll()
-                    .bg(rgba(dark))
-                    .opacity(progress)
-                    .debug_selector(|| "playlist-pinned".into())
-                    .child(
-                        row()
-                            .size_full()
-                            .px(px(17.))
-                            .gap(px(12.))
-                            .child(play("pinned-play", active, true, cx).size(px(46.)))
-                            .child(bold(
-                                single_line_weight(
-                                    &item.name,
-                                    width - 98.,
-                                    22.,
-                                    FontWeight::BOLD,
-                                    window,
-                                ),
-                                22.,
-                                INK,
-                            )),
-                    ),
-            );
-        }
+        v = v.children(self.pinned_playlist(width, hero - y, dark, window, cx));
         panel(width).child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))
+    }
+
+    pub(super) fn track_preview_button(&self, cx: &Cx) -> Stateful<Div> {
+        let tip = if self.popular_artist().is_some() {
+            tr::popular()
+        } else if matches!(self.page, Page::Media(n) if self.player.catalog.entries[n].item.kind == Kind::Album)
+        {
+            tr::tracks()
+        } else {
+            tr::playlist_preview()
+        };
+        clickable("browse-tracks", Cmd::Open(Popup::PlaylistPreview(0)), cx)
+            .debug_selector(|| "playlist-preview".into())
+            .w(px(33.))
+            .h(px(42.))
+            .flex_none()
+            .justify_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(SUB))
+            .hover(|e| e.border_color(rgb(INK)))
+            .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
+            .child(track_art(&self.player.tracks[self.rows[0]], 29.))
     }
 
     pub(super) fn playlist_preview(&self, index: usize, width: f32, height: f32, cx: &Cx) -> Div {

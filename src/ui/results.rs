@@ -3,6 +3,8 @@ use crate::search::{Recent, Tab};
 use discover::Grid;
 
 const TOP: f32 = 252.;
+const COMPACT_CARD: f32 = 104.;
+const COMPACT_ROW: f32 = 64.;
 const ROW: f32 = 52.;
 
 impl Spot {
@@ -28,7 +30,12 @@ impl Spot {
                             .h(px(32.)),
                     )
                     .child(skeleton::line(0.32, 22.))
-                    .child(skeleton::block(8.).w_full().h(px(208.)).flex_none())
+                    .child(
+                        skeleton::block(8.)
+                            .w_full()
+                            .h(px(if width < 800. { COMPACT_CARD } else { 208. }))
+                            .flex_none(),
+                    )
                     .child(skeleton::line(0.24, 22.))
                     .child(
                         row()
@@ -59,23 +66,14 @@ impl Spot {
             return panel(width).child(body);
         };
 
-        // Pack whole filter chips, including on narrow windows with both sidebars open.
-        let mut filters = col().gap(px(8.)).px(px(24.)).pt(px(16.)).flex_none();
-        let mut line = row().gap(px(8.));
+        let mut line = row().gap(px(FILTER_GAP)).flex_none();
+        let mut ends = Vec::new();
         let mut used = 0.;
-        let mut bar = 64.;
         for tab in std::iter::once(Tab::All).chain(Tab::CATEGORIES) {
             if tab != Tab::All && self.find.ids(tab).is_empty() {
                 continue;
             }
-            let size = text_width(tab.label(), 13., window).ceil() + 28.;
-            if used > 0. && used + size > width - 48. {
-                filters = filters.child(line);
-                line = row().gap(px(8.));
-                bar += 40.;
-                used = 0.;
-            }
-            used += size + 8.;
+            let size = text_width(tab.label(), 13., window).ceil() + 26.;
             line = line.child(
                 pill(
                     ("search-tab", tab as usize),
@@ -85,11 +83,24 @@ impl Spot {
                     cx,
                 )
                 .debug_selector(move || format!("search-{tab:?}"))
+                .w(px(size))
+                .px(px(10.))
+                .justify_center()
                 .flex_none(),
             );
+            used += size;
+            ends.push(used);
+            used += FILTER_GAP;
         }
-        let h = (h - bar).max(0.);
-        let filters = filters.child(line).h(px(bar));
+        let h = (h - 64.).max(0.);
+        let filters = row().h(px(64.)).flex_none().px(px(16.)).child(chip_strip(
+            line,
+            &ends,
+            &mut self.controls_motion,
+            width - 32.,
+            true,
+            cx,
+        ));
         let tab = self.find.tab;
         let mut v = viewport(Pane::Main, h, cx);
         if tab == Tab::All {
@@ -118,6 +129,8 @@ impl Spot {
                 m.jump(51. + (i as f32 + 0.5) * stride - h * 0.55);
             }
             let y = m.y;
+            let ahead = if tab.songs() { stride * 3. } else { step };
+            let loading = h > 0. && end - m.target() <= h + ahead && self.prefetch_search(tab, cx);
             if tab.songs() {
                 v = v.child(self.table(width, h, -y, stride, window, cx));
             } else {
@@ -127,7 +140,7 @@ impl Spot {
             }
             if self.find.more() && end - y < h {
                 let mut more = row().gap(px(12.)).px(px(24.)).h_full();
-                if self.find.pending.is_some() {
+                if loading || self.find.pending.is_some() {
                     more = more.child(skeleton::block(16.).w(px(130.)).h(px(32.)));
                 } else {
                     if let Some(msg) = self.find.error {
@@ -145,6 +158,7 @@ impl Spot {
                             Cmd::SearchMore,
                             cx,
                         )
+                        .debug_selector(|| "search-more".into())
                         .flex_none(),
                     );
                 }
@@ -157,61 +171,140 @@ impl Spot {
     }
 
     pub(super) fn recent_dropdown(&self, width: f32, height: f32, cx: &Cx) -> Div {
-        let w = (width * 0.358).clamp(360., 490.);
+        let w = (width * 0.358).min(490.);
         // The home button sits to the left of the centered search group.
         let left = (width - w) * 0.5 + 27.;
+        let typing = !self.search.read(cx).content.trim().is_empty();
         let mut menu = col()
             .id("search-history")
             .debug_selector(|| "search-history".into())
             .absolute()
-            .top(px(BAR - 4.))
+            .top(px(BAR))
             .left(px(left))
             .w(px(w))
+            .max_h(px((height - BAR - 8.).min(428.)))
+            .overflow_y_scroll()
             .p(px(8.))
             .occlude()
-            .rounded(px(10.))
+            .rounded(px(8.))
             .shadow_lg()
-            .bg(rgb(0x282828))
-            .child(
+            .bg(rgb(0x2d2d2d));
+        if typing {
+            let hint = |key: &'static str| {
+                label(key, 12., SUB)
+                    .px(px(4.))
+                    .border_1()
+                    .border_color(rgb(0x999999))
+                    .rounded(px(3.))
+            };
+            menu = menu
+                .child(
+                    row()
+                        .h(px(26.))
+                        .px(px(6.))
+                        .gap(px(6.))
+                        .flex_none()
+                        .child(hint("↑"))
+                        .child(hint("↓"))
+                        .child(space())
+                        .child(hint("Enter"))
+                        .child(label(tr::search(), 12., SUB)),
+                )
+                .child(
+                    action("submit-search", Cmd::SearchSubmit, cx)
+                        .debug_selector(|| "submit-search".into())
+                        .h(px(54.))
+                        .flex_none()
+                        .px(px(8.))
+                        .gap(px(12.))
+                        .child(
+                            row()
+                                .size(px(44.))
+                                .rounded_full()
+                                .flex_none()
+                                .justify_center()
+                                .bg(rgb(0x292929))
+                                .child(icon("search", 22., SUB)),
+                        )
+                        .child(label(self.find.term.clone(), 15., INK).min_w_0()),
+                );
+            if self.find.pending.is_some() && self.find.best.is_none() {
+                for i in 0..3 {
+                    menu = menu.child(
+                        div()
+                            .flex_none()
+                            .h(px(64.))
+                            .px(px(8.))
+                            .py(px(8.))
+                            .child(skeleton::track(i, 48.)),
+                    );
+                }
+            }
+            if self.find.pending.is_none() && self.find.best.is_none() {
+                let message = self
+                    .find
+                    .error
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| tr::nothing_found(&self.find.term));
+                menu = menu.child(label(message, 14., SUB).m(px(8.)));
+            }
+            for (i, (tab, id)) in self.find.suggestions().enumerate() {
+                let content = if tab.songs() {
+                    self.track_content(&self.player.tracks[id], 48.)
+                } else {
+                    self.media_content(&self.player.catalog.entries[id].item, 48.)
+                };
+                let play = tab.songs().then_some(Cmd::QuickResult(tab, id, true));
+                menu = menu.child(
+                    self.quick_row(i, Cmd::QuickResult(tab, id, false), content, play, cx)
+                        .debug_selector(move || format!("suggestion-{i}"))
+                        .when(tab == Tab::Tracks, |el| {
+                            el.child(heart(id, self.likes.contains(&id), cx))
+                        }),
+                );
+            }
+        } else {
+            menu = menu.child(
                 row()
-                    .h(px(42.))
-                    .px(px(10.))
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex_none()
                     .justify_between()
-                    .child(bold(tr::recent_searches(), 16., INK))
+                    .child(bold(tr::recent_searches(), 15., INK).min_w_0())
                     .child(
                         clickable("show-searches", Cmd::ShowSearches, cx)
                             .debug_selector(|| "show-searches".into())
+                            .flex_none()
                             .child(bold(tr::show_all(), 13., SUB).hover_underline(None)),
                     ),
             );
-        for (i, entry) in self
-            .find
-            .recent
-            .iter()
-            .take(search::QUICK_LIMIT)
-            .enumerate()
-        {
-            let (cover, title, caption) = self.recent_content(entry, 44.);
+            for (i, entry) in self
+                .find
+                .recent
+                .iter()
+                .take(search::QUICK_LIMIT)
+                .enumerate()
+            {
+                let content = self.recent_content(entry, 48.);
+                let play = matches!(entry, Recent::Track(_)).then_some(Cmd::RecentSearch(i, true));
+                menu = menu.child(
+                    self.quick_row(i, Cmd::RecentSearch(i, false), content, play, cx)
+                        .debug_selector(move || format!("quick-search-{i}"))
+                        .child(
+                            forget(i, cx)
+                                .opacity(0.)
+                                .group_hover("quick-row", |s| s.opacity(1.)),
+                        ),
+                );
+            }
             menu = menu.child(
-                action(("quick-search", i), Cmd::RecentSearch(i, false), cx)
-                    .debug_selector(move || format!("quick-search-{i}"))
-                    .h(px(60.))
-                    .px(px(8.))
-                    .gap(px(12.))
-                    .when(self.find.highlight == Some(i), |s| s.bg(rgb(0x404040)))
-                    .child(cover)
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(label(title, 15., INK).w_full())
-                            .child(label(caption, 13., SUB).w_full()),
-                    )
-                    .child(forget(i, cx)),
+                row()
+                    .h(px(44.))
+                    .flex_none()
+                    .justify_center()
+                    .child(clear_searches(cx)),
             );
         }
-        menu = menu.child(row().h(px(48.)).justify_center().child(clear_searches(cx)));
         div()
             .absolute()
             .inset_0()
@@ -220,6 +313,50 @@ impl Spot {
                 cx.listener(|s, _, w, cx| s.dispatch(Cmd::Close, w, cx)),
             ))
             .child(menu)
+    }
+
+    fn quick_row(
+        &self,
+        i: usize,
+        cmd: Cmd,
+        (cover, title, caption): (Div, String, String),
+        play: Option<Cmd>,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        action(("quick-search", i), cmd, cx)
+            .h(px(64.))
+            .flex_none()
+            .px(px(8.))
+            .gap(px(12.))
+            .group("quick-row")
+            .when(self.find.highlight == Some(i), |s| s.bg(rgb(0x404040)))
+            .child(
+                div()
+                    .relative()
+                    .size(px(48.))
+                    .flex_none()
+                    .child(cover)
+                    .when_some(play, |s, cmd| {
+                        s.child(
+                            clickable("quick-play", cmd, cx)
+                                .absolute()
+                                .inset_0()
+                                .justify_center()
+                                .bg(rgba(0x00000088))
+                                .opacity(0.)
+                                .group_hover("quick-row", |s| s.opacity(1.))
+                                .child(icon("play", 18., INK)),
+                        )
+                    }),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(label(title, 15., INK).w_full())
+                    .child(label(caption, 13., SUB).w_full()),
+            )
     }
 
     fn recent_content(&self, entry: &Recent, d: f32) -> (Div, String, String) {
@@ -235,27 +372,31 @@ impl Spot {
                 q.clone(),
                 tr::search().into(),
             ),
-            Recent::Track(t) => {
-                let caption = if t.uri.starts_with("spotify:episode:") {
-                    format!("{} • {}", tr::episode(), t.artist)
-                } else {
-                    tr::track_by(&t.artist)
-                };
-                (track_art(t, d), t.title.clone(), caption)
-            }
-            Recent::Media(m) => {
-                let caption = if m.kind == Kind::Artist || !m.has_subtitle() {
-                    m.kind.title().to_owned()
-                } else {
-                    format!("{} • {}", m.kind.title(), m.subtitle_text())
-                };
-                (
-                    discover::picture(m, d, self.live.is_some()),
-                    m.name.clone(),
-                    caption,
-                )
-            }
+            Recent::Track(t) => self.track_content(t, d),
+            Recent::Media(m) => self.media_content(m, d),
         }
+    }
+
+    fn track_content(&self, t: &Track, d: f32) -> (Div, String, String) {
+        let caption = if t.uri.starts_with("spotify:episode:") {
+            format!("{} • {}", tr::episode(), t.artist)
+        } else {
+            tr::track_by(&t.artist)
+        };
+        (track_art(t, d), t.title.clone(), caption)
+    }
+
+    fn media_content(&self, m: &Item, d: f32) -> (Div, String, String) {
+        let caption = if m.kind == Kind::Artist || !m.has_subtitle() {
+            m.kind.title().to_owned()
+        } else {
+            format!("{} • {}", m.kind.title(), m.subtitle_text())
+        };
+        (
+            discover::picture(m, d, self.live.is_some()),
+            m.name.clone(),
+            caption,
+        )
     }
 
     fn recent_card(&self, i: usize, g: &Grid, cx: &Cx) -> Stateful<Div> {
@@ -408,17 +549,20 @@ impl Spot {
         cx: &mut Cx,
     ) -> Div {
         let has_tracks = !self.rows.is_empty();
-        let split = has_tracks && width >= 700.;
+        let compact = width < 800.;
+        let split = has_tracks && !compact;
+        let card_height = if compact { COMPACT_CARD } else { TOP };
+        let row_height = if compact { COMPACT_ROW } else { ROW };
         let left = if split {
             ((width - 64.) * 0.41).floor()
         } else {
-            width - 48.
+            width - 32.
         };
-        let tracks_y = if split { 0. } else { TOP + 18. };
+        let tracks_y = if split { 0. } else { card_height + 24. };
         let top = if !has_tracks || split {
-            TOP
+            card_height
         } else {
-            tracks_y + 44. + ROW * self.rows.len().min(4) as f32
+            tracks_y + 44. + row_height * self.rows.len().min(4) as f32
         };
         let mut sections = Vec::new();
         let mut end = top + 24.;
@@ -428,7 +572,7 @@ impl Spot {
                 continue;
             }
             let extent = if tab == Tab::Episodes {
-                64. + ROW * ids.len().min(4) as f32
+                64. + row_height * ids.len().min(4) as f32
             } else {
                 g.height + 8.
             };
@@ -437,26 +581,28 @@ impl Spot {
         }
         self.motion[0].constrain(end, h);
         let y = self.motion[0].y;
-        if y < TOP {
+        if y < card_height {
             v = v.child(
-                at(-y, TOP)
-                    .left(px(24.))
+                at(-y, card_height)
+                    .left(px(if compact { 16. } else { 24. }))
                     .w(px(left))
-                    .child(bold(
-                        tr::top_result(),
-                        if left < 282. { 20. } else { 23. },
-                        INK,
-                    ))
-                    .child(at(44., ROW * 4.).child(self.best_card(best, cx))),
+                    .when(!compact, |s| s.child(bold(tr::top_result(), 23., INK)))
+                    .child(
+                        at(
+                            if compact { 0. } else { 44. },
+                            if compact { COMPACT_CARD } else { ROW * 4. },
+                        )
+                        .child(self.best_card(best, compact, cx)),
+                    ),
             );
         }
         if has_tracks && y < top && tracks_y - y < h {
-            let x = if split { left + 48. } else { 24. };
+            let x = if split { left + 48. } else { 16. };
             v = v.child(
-                at(tracks_y - y, TOP)
+                at(tracks_y - y, top - tracks_y)
                     .left(px(x))
-                    .w(px(width - x - 24.))
-                    .child(self.song_preview(Tab::Tracks, cx)),
+                    .w(px(width - x - if compact { 16. } else { 24. }))
+                    .child(self.song_preview(Tab::Tracks, compact, cx)),
             );
         }
         for (tab, start, extent) in sections {
@@ -468,7 +614,7 @@ impl Spot {
                 v.child(
                     at(start, extent)
                         .px(px(24.))
-                        .child(self.song_preview(tab, cx)),
+                        .child(self.song_preview(tab, compact, cx)),
                 )
             } else {
                 let ids = self.find.ids(tab);
@@ -478,27 +624,8 @@ impl Spot {
                     8 + tab as usize,
                     ids.len(),
                 );
-                if start + 36. + g.d / 2. < h
-                    && strip.near_end()
-                    && self.find.has_more(tab)
-                    && self.find.pending.is_none()
-                    && self.find.error.is_none()
-                    && self.live.is_some()
-                {
-                    let weak = cx.weak_entity();
-                    cx.defer(move |cx| {
-                        let _ = weak.update(cx, |s, cx| {
-                            if s.page == Page::Search
-                                && s.find.tab == Tab::All
-                                && s.find.has_more(tab)
-                                && s.find.pending.is_none()
-                                && s.find.error.is_none()
-                            {
-                                s.load_search_tab(tab);
-                                cx.notify();
-                            }
-                        });
-                    });
+                if start + 36. + g.d / 2. < h && strip.near_end() {
+                    self.prefetch_search(tab, cx);
                 }
                 let mut head = strip.controls(section_heading(tab, cx).gap(px(5.)), cx);
                 if self.find.pending.as_ref().is_some_and(|q| q.tab == tab) {
@@ -529,8 +656,9 @@ impl Spot {
         }
     }
 
-    fn best_card(&self, (tab, id): (Tab, Id), cx: &Cx) -> Stateful<Div> {
+    fn best_card(&self, (tab, id): (Tab, Id), compact: bool, cx: &Cx) -> Stateful<Div> {
         let p = &self.player;
+        let cover_size = if compact { 72. } else { 94. };
         let (cover, title, caption, cmd, play) = if tab.songs() {
             let t = &p.tracks[id];
             let cmd = self.search_play(tab, id);
@@ -544,7 +672,13 @@ impl Spot {
             } else {
                 cmd
             };
-            (track_art(t, 94.), t.title.clone(), caption, open, Some(cmd))
+            (
+                track_art(t, cover_size),
+                t.title.clone(),
+                caption,
+                open,
+                Some(cmd),
+            )
         } else {
             let m = &p.catalog.entries[id].item;
             let cmd = Cmd::Go(Page::Media(id));
@@ -556,7 +690,7 @@ impl Spot {
                 m.kind.title()
             };
             (
-                discover::picture(m, 94., self.live.is_some()),
+                discover::picture(m, cover_size, self.live.is_some()),
                 m.name.clone(),
                 caption.into(),
                 cmd,
@@ -564,33 +698,56 @@ impl Spot {
             )
         };
         let slot = Slot::Tile(0);
-        let amount = self.play_motion.amount(slot);
+        let amount = if compact {
+            1.
+        } else {
+            self.play_motion.amount(slot)
+        };
         let card = clickable("best-match", cmd, cx)
             .debug_selector(|| "best-match".into())
             .relative()
             .size_full()
-            .flex_col()
-            .items_start()
-            .bg(rgb(0x181818))
-            .hover(|s| s.bg(rgb(0x262626)))
-            .p(px(18.))
-            .rounded(px(9.))
+            .when(!compact, |s| s.flex_col().items_start())
+            .when(compact, |s| s.gap(px(16.)))
+            .bg(rgb(if compact { 0x303030 } else { 0x181818 }))
+            .hover(move |s| s.bg(rgb(if compact { 0x393939 } else { 0x262626 })))
+            .p(px(16.))
+            .rounded(px(8.))
             .child(cover)
-            .child(space())
-            .child(bold(title, 27., INK).w_full().hover_underline(None))
-            .child(label(caption, 14., SUB).mt(px(3.)).w_full())
-            .when(play.is_some(), |s| self.play_motion.watch(s, slot))
+            .when(!compact, |s| s.child(space()))
+            .child(
+                col()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .when(compact, |s| s.flex_1())
+                    .when(!compact, |s| {
+                        s.w_full().when(play.is_some(), |s| s.pr(px(54.)))
+                    })
+                    .child(
+                        bold(title, if compact { 20. } else { 27. }, INK)
+                            .w_full()
+                            .hover_underline(None),
+                    )
+                    .child(label(caption, 14., SUB).w_full()),
+            )
+            .when(play.is_some() && !compact, |s| {
+                self.play_motion.watch(s, slot)
+            })
             .when_some(play.filter(|_| amount > 0.), |s, play| {
                 let playing = p.playing
                     && (matches!(play, Cmd::Toggle)
                         || matches!(play,Cmd::PlayFrom(page,_) if p.source==page));
                 s.child(
                     clickable("best-play", if playing { Cmd::Toggle } else { play }, cx)
-                        .absolute()
-                        .right(px(16.))
-                        .bottom(px(16. - 10. * (1. - amount)))
+                        .debug_selector(|| "best-play".into())
+                        .when(!compact, |s| {
+                            s.absolute()
+                                .right(px(16.))
+                                .bottom(px(16. - 10. * (1. - amount)))
+                        })
                         .opacity(amount)
                         .size(px(48.))
+                        .flex_none()
                         .rounded_full()
                         .justify_center()
                         .bg(rgb(GREEN))
@@ -605,7 +762,8 @@ impl Spot {
         }
     }
 
-    fn song_preview(&self, tab: Tab, cx: &Cx) -> Div {
+    fn song_preview(&self, tab: Tab, compact: bool, cx: &Cx) -> Div {
+        let cover_size = if compact { 48. } else { 40. };
         let mut list = col().w_full().child(section_heading(tab, cx).mb(px(8.)));
         for (i, &id) in self.find.ids(tab).iter().take(4).enumerate() {
             let t = &self.player.tracks[id];
@@ -617,8 +775,9 @@ impl Spot {
                 .rounded(px(6.))
                 .hover(|s| s.bg(rgba(0xffffff1a)))
                 .w_full()
-                .h(px(ROW))
-                .px(px(6.))
+                .h(px(if compact { COMPACT_ROW } else { ROW }))
+                .flex_none()
+                .px(px(if compact { 12. } else { 6. }))
                 .gap(px(10.))
                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                     if e.click_count() == 2 {
@@ -628,9 +787,9 @@ impl Spot {
                 .child(
                     div()
                         .relative()
-                        .size(px(40.))
+                        .size(px(cover_size))
                         .flex_none()
-                        .child(track_art(t, 40.))
+                        .child(track_art(t, cover_size))
                         .child(
                             clickable("preview-play", cmd, cx)
                                 .absolute()
@@ -660,15 +819,14 @@ impl Spot {
                 .when(tab == Tab::Tracks, |s| {
                     s.child(heart(id, self.likes.contains(&id), cx))
                 })
-                .child(label(duration(t.seconds), 13., SUB).flex_none())
-                .child(button(
-                    "more",
-                    "more",
-                    17.,
-                    SUB,
-                    Cmd::Open(Popup::Track(id)),
-                    cx,
-                ));
+                .when(!compact, |s| {
+                    s.child(label(duration(t.seconds), 13., SUB).flex_none())
+                })
+                .child(
+                    button("more", "more", 17., SUB, Cmd::Open(Popup::Track(id)), cx)
+                        .opacity(0.)
+                        .group_hover("preview-song", |s| s.opacity(1.)),
+                );
             list = list.child(track_menu(item, id, cx));
         }
         list
@@ -686,6 +844,7 @@ fn section_heading(tab: Tab, cx: &Cx) -> Div {
         .child(space())
         .child(
             clickable(("see-all", tab as usize), Cmd::SearchTab(tab), cx)
+                .debug_selector(move || format!("see-all-{tab:?}"))
                 .child(bold(tr::show_all(), 13., SUB).hover_underline(None)),
         )
 }

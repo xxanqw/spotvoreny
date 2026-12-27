@@ -37,13 +37,22 @@ fn timezone() -> String {
         })
         .unwrap_or_else(|| "UTC".into())
 }
-fn section_query(uri: &str, country: &str, token: &str, offset: usize) -> Value {
-    let (name, hash, variables) = (
-        "homeSection",
-        "eb3fba2d388cf4fc4d696b1757a58584e9538a3b515ea742e9cc9465807340be",
-        json!({"uri":uri,"country":country,"timeZone":timezone(),"sp_t":token,"sectionItemsLimit":20,"sectionItemsOffset":offset}),
-    );
-    json!({"operationName":name,"variables":variables,"extensions":{"persistedQuery":{"version":1,"sha256Hash":hash}}})
+fn section_query(id: crate::catalog::SectionId, offset: usize) -> Value {
+    // homeSection can return its first page again for a non-zero offset.
+    // browseSection accepts the same URI and honors the continuation.
+    if offset > 0 {
+        return crate::browse::section_query(id, offset);
+    }
+    json!({
+        "operationName":"homeSection",
+        "variables":{
+            "uri":id.uri(), "homeEndUserIntegration":"INTEGRATION_DESKTOP",
+            "timeZone":timezone(), "sp_t":"", "sectionItemsLimit":20, "sectionItemsOffset":0,
+            "includeHomeChapterVideoCards":false, "includeEpisodeContentRatingsV2":false
+        },
+        "extensions":{"persistedQuery":{"version":1,
+            "sha256Hash":"5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1"}}
+    })
 }
 
 pub(crate) fn item(data: &Value, kind: Kind, subtitle: String, image: String) -> Option<Item> {
@@ -103,26 +112,16 @@ fn playlist_card(obj: &Value, uri: &str) -> Option<Item> {
     item_with_uri(obj, uri, Kind::Playlist, by, image)
 }
 fn parse_shelf(data: &Value, offset: usize) -> Result<Batch> {
-    ensure!(data["errors"].is_null() || data["errors"] == json!([]));
-    let pages: Vec<_> = items(&data["data"]["homeSections"]["sections"])
-        .map(|s| &s["sectionItems"])
-        .collect();
-    ensure!(!pages.is_empty());
-    let mut batch = Batch::default();
-    for page in pages {
-        let rows = page["items"].as_array().context("missing section items")?;
-        batch.next = page_next(page, offset, rows.len());
-        for raw in rows {
-            if let Some(card) = home_item(raw, &mut batch)
-                && !batch.items.iter().any(|i| i.uri == card.uri)
-            {
-                batch.items.push(card)
-            }
-        }
+    if offset > 0 {
+        return crate::browse::parse_section(data, offset);
     }
-    Ok(batch)
+    ensure!(data["errors"].is_null() || data["errors"] == json!([]));
+    let page = &data["data"]["homeSections"]["sections"][0]["sectionItems"];
+    crate::browse::section_items(page, offset)
 }
 pub const PLAYLIST_ITEMS: &str = "playlist-items:";
+// The first page of a Home section uses a different operation from Browse.
+const BROWSE_SECTION: &str = "browse-section:";
 const ALBUM_COUNTS: &str = "album-counts:";
 const ARTIST_FACTS: &str = "artist-facts:";
 const HOME: &str = "spotify:collection:home-feed";
@@ -181,6 +180,20 @@ fn followed_artist(obj: &Value, uri: &str) -> Option<Item> {
     })
 }
 
+fn library_added(row: &Value, uri: &str, batch: &mut Batch) {
+    let added = &row["addedAt"];
+    let timestamp = added["isoString"]
+        .as_str()
+        .or_else(|| added.as_str())
+        .or_else(|| row["added_at"].as_str())
+        .and_then(|s| librespot_core::date::Date::from_iso8601(s).ok())
+        .map(|date| date.as_timestamp_ms())
+        .or_else(|| added["timestamp"].as_i64());
+    if let Some(ms) = timestamp.filter(|&ms| ms > 0) {
+        batch.library_added.insert(uri.to_owned(), ms);
+    }
+}
+
 fn parse_library(data: &Value, b: &mut Batch, offset: usize) -> Result<Option<usize>> {
     ensure!(data["errors"].is_null() || data["errors"] == json!([]));
     let library = &data["data"]["me"]["libraryV3"];
@@ -234,6 +247,7 @@ fn parse_library(data: &Value, b: &mut Batch, offset: usize) -> Result<Option<us
         if row["pinned"] == true {
             b.pinned.push(card.uri.clone());
         }
+        library_added(row, &card.uri, b);
         b.items.push(card);
     }
     Ok(page_next(library, offset, rows.len()))
@@ -720,7 +734,7 @@ fn public_profile(data: &Value, offset: usize) -> Result<Batch> {
     })
 }
 
-fn home_item(row: &Value, batch: &mut Batch) -> Option<Item> {
+pub(crate) fn home_item(row: &Value, batch: &mut Batch) -> Option<Item> {
     let wrapper = &row["content"];
     let obj = &wrapper["data"];
     let uri = obj["uri"].as_str().or_else(|| wrapper["_uri"].as_str())?;
@@ -770,7 +784,12 @@ fn parse_home(body: &Value) -> Result<Batch> {
             .into_iter()
             .filter_map(Value::as_str)
             .find_map(crate::catalog::SectionId::parse);
-        let next = section_id.and_then(|_| page_next(page, 0, items(&page["items"]).count()));
+        // Home previews can omit cards even when pagingInfo.nextOffset is
+        // null. Fetch the full first page before trusting its cursor.
+        let next = section_id.and_then(|_| {
+            page_next(page, 0, items(&page["items"]).count())
+                .or_else(|| crate::browse::section_next(page, 0))
+        });
         for row in items(&page["items"]) {
             let card = home_item(row, &mut batch);
             if let Some(card) = card {
@@ -867,13 +886,21 @@ fn unpack_artist_facts(id: &str, response: BatchedExtensionResponse) -> Result<B
     })
 }
 
-pub async fn metadata(session: &Session, uri: &str, offset: usize, access: &str) -> Result<Batch> {
+pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Batch> {
+    if let Some(section) = uri.strip_prefix(BROWSE_SECTION) {
+        let id = crate::catalog::SectionId::parse(section).context("invalid browse section")?;
+        let query = crate::browse::section_query(id, offset);
+        return crate::browse::parse_section(&partner(session, &query).await?, offset);
+    }
     if let Some(id) = uri.strip_prefix(ARTIST_FACTS) {
         return artist_facts(session, id).await;
     }
-    if crate::catalog::SectionId::parse(uri).is_some() {
-        let body = section_query(uri, &session.country(), access, offset);
+    if let Some(id) = crate::catalog::SectionId::parse(uri) {
+        let body = section_query(id, offset);
         return parse_shelf(&partner(session, &body).await?, offset);
+    }
+    if let Some(query) = crate::browse::query(uri, offset) {
+        return crate::browse::parse(&partner(session, &query).await?, offset);
     }
     if uri == HOME {
         let query = json!({
@@ -1102,9 +1129,7 @@ impl Spotify {
             .credentials
             .as_ref()
             .context("missing streaming grant")?;
-        self.worker
-            .load(credentials, language, uri, offset, &self.token)
-            .await
+        self.worker.load(credentials, language, uri, offset).await
     }
     async fn get(&self, path: &str) -> Result<Value> {
         Ok(self
@@ -1132,6 +1157,7 @@ impl Spotify {
                 if let Some(card) =
                     saved_release(album, album["uri"].as_str().unwrap_or_default(), &mut b)
                 {
+                    library_added(row, &card.uri, &mut b);
                     b.items.push(card);
                 }
             }
@@ -1281,6 +1307,17 @@ impl Spotify {
                     .context("invalid artist")?;
                 return self
                     .private(language, &format!("{ARTIST_FACTS}{id}"), 0)
+                    .await;
+            }
+            Target::Browse(id, language) => {
+                let uri = id
+                    .map(|id| id.uri())
+                    .unwrap_or_else(|| crate::browse::ROOT.into());
+                return self.private(language, &uri, offset).await;
+            }
+            Target::BrowseSection(_, _, id, language) => {
+                return self
+                    .private(language, &format!("{BROWSE_SECTION}{}", id.uri()), offset)
                     .await;
             }
             Target::Home(language) => return self.private(language, HOME, 0).await,
@@ -1608,7 +1645,7 @@ mod tests {
         c.apply(all, 4, next, vec![]);
         assert_eq!(c.data(all).ids, [1, 2, 3, 4]);
         assert_eq!(c.data(all).next, Some(5));
-        assert!(c.data(all).stalled);
+        assert!(c.data(all).stalled());
         assert_eq!(c.data(singles).next, None);
         assert_eq!(c.entries[artist].data.ids, [42]);
     }
@@ -1694,7 +1731,7 @@ mod tests {
         let album = json!({"content":{"data":{"uri":"spotify:album:2222222222222222222222","name":"Album"}}});
         let data = json!({"data":{"home":{"sectionContainer":{"sections":{"items":[
             {"data":{"__typename":"HomeShortsSectionData"},"sectionItems":{"items":[card]}},
-            {"uri":"spotify:section:3333333333333333333333","data":{"title":{"transformedLabel":"More"}},"sectionItems":{"totalCount":6,"items":[{},album,card,album]}},
+            {"uri":"spotify:section:3333333333333333333333","data":{"title":{"transformedLabel":"More"}},"sectionItems":{"totalCount":6,"pagingInfo":{"nextOffset":null},"items":[{},album,card,album]}},
             {"data":{"title":{"text":"Other"}},"sectionItems":{"items":[card]}},
             {"data":{"title":{"text":"Other"}},"sectionItems":{"items":[album]}},
             {"data":{"title":{"text":"Duplicate"}},"sectionItems":{"items":[card]}}
@@ -1710,10 +1747,17 @@ mod tests {
         let id = c.sections[0].1.section_id.unwrap();
         let target = Target::Section(0, id, crate::i18n::current());
         assert!(c.current(target));
-        // Spotify offsets count skipped/duplicate rows, not just displayed cards.
-        assert_eq!(c.data(target).next, Some(4));
-        let next = json!({"data":{"homeSections":{"sections":[{"sectionItems":{"totalCount":6,"items":[album,{"content":{"data":{"uri":"spotify:artist:4444444444444444444444","profile":{"name":"A"}}}}]}}]}}});
-        c.apply(target, 4, parse_shelf(&next, 4).unwrap(), vec![]);
+        assert_eq!(c.data(target).next, Some(0));
+        let first = json!({"data":{"homeSections":{"sections":[{"sectionItems":{
+            "totalCount":6, "pagingInfo":{"nextOffset":5}, "items":[album,card,{},album]
+        }}]}}});
+        c.apply(target, 0, parse_shelf(&first, 0).unwrap(), vec![]);
+        assert_eq!(c.data(target).next, Some(5));
+        let next = json!({"data":{"browseSection":{"__typename":"BrowseSection","sectionItems":{
+            "totalCount":6,"pagingInfo":{"nextOffset":null},
+            "items":[{"content":{"data":{"uri":"spotify:artist:4444444444444444444444","profile":{"name":"A"}}}}]
+        }}}});
+        c.apply(target, 5, parse_shelf(&next, 5).unwrap(), vec![]);
         assert_eq!(c.data(target).ids, [1, 0, 2]);
         assert_eq!(c.data(target).next, None);
         c.apply(
@@ -1739,11 +1783,15 @@ mod tests {
         assert_eq!(result.items[0].subtitle, "With Artists");
         assert_eq!(result.items[0].image, "https://i.scdn.co/image/cover");
         assert_eq!(result.items[2].name, "Second");
-        assert_eq!(
-            section_query("spotify:section:1111111111111111111111", "UA", "test", 20)["variables"]
-                ["sectionItemsOffset"],
-            20
-        );
+        let id =
+            crate::catalog::SectionId::parse("spotify:section:1111111111111111111111").unwrap();
+        let first = section_query(id, 0);
+        assert_eq!(first["operationName"], "homeSection");
+        assert_eq!(first["variables"]["sectionItemsOffset"], 0);
+        let next = section_query(id, 20);
+        assert_eq!(next["operationName"], "browseSection");
+        assert_eq!(next["variables"]["uri"], id.uri());
+        assert_eq!(next["variables"]["pagination"]["offset"], 20);
         assert!(parse_shelf(&json!({"errors":[{}]}), 0).is_err());
     }
     #[test]
@@ -1756,7 +1804,7 @@ mod tests {
         let artist = "spotify:artist:2222222222222222222222";
         let single = "spotify:album:3333333333333333333333";
         let data = json!({"data":{"me":{"libraryV3":{"items":[
-            {"item":{"__typename":"AlbumResponseWrapper","data":{"uri":album,"name":"Record","type":"ALBUM",
+            {"addedAt":{"isoString":"2024-01-01T00:00:00Z"},"item":{"__typename":"AlbumResponseWrapper","data":{"uri":album,"name":"Record","type":"ALBUM",
                 "artists":{"items":[{"uri":artist,"profile":{"name":"Artist"}}]},"coverArt":{"sources":[{"url":"album-art"}]}}}},
             {"pinned":true,"item":{"__typename":"ArtistResponseWrapper","_uri":artist,"data":{
                 "profile":{"name":"Artist"},"visuals":{"avatarImage":{"sources":[{"url":"portrait"}]}}}}},
@@ -1778,6 +1826,8 @@ mod tests {
             ]
         );
         assert_eq!(c.entries[0].item.image, "album-art");
+        assert_eq!(c.library_added.get(album), Some(&1704067200000));
+        assert!(!c.library_added.contains_key(artist));
         assert_eq!(c.entries[1].item.image, "portrait");
         assert_eq!(c.entries[0].item.subtitle, "Artist");
         assert!(LibraryFilter::Artists.matches(Page::Media(1), &c));

@@ -28,15 +28,15 @@ enum Query {
     Canvas(String),
     Lyrics(String, Option<String>),
     Dj(String, crate::dj::Action),
-    DjIdeas(String),
     Audio(String, String, Vec<crate::playback::Setting>),
     Catalog(u64, LookupKind),
 }
 #[derive(Serialize, Deserialize)]
 enum LookupKind {
+    DjMenu(String, Option<String>),
     Smart(String),
     Tune(String, String),
-    Page(tr::Language, String, usize, String),
+    Page(tr::Language, String, usize),
     Mix(crate::mix::Request),
 }
 pub struct Worker {
@@ -91,7 +91,11 @@ impl Worker {
     pub async fn canvas(&mut self, uri: &str) -> Result<Option<String>> {
         self.exchange(&Query::Canvas(uri.into())).await
     }
-    pub async fn dj(&mut self, device: String, action: crate::dj::Action) -> Result<bool> {
+    pub async fn dj(
+        &mut self,
+        device: String,
+        action: crate::dj::Action,
+    ) -> Result<crate::dj::Outcome> {
         self.exchange(&Query::Dj(device, action)).await
     }
     pub async fn audio(
@@ -101,9 +105,6 @@ impl Worker {
         changes: Vec<crate::playback::Setting>,
     ) -> Result<Option<crate::playback::Settings>> {
         self.exchange(&Query::Audio(id, name, changes)).await
-    }
-    pub async fn dj_ideas(&mut self, uri: String) -> Result<Vec<String>> {
-        self.exchange(&Query::DjIdeas(uri)).await
     }
     pub async fn lyrics(&mut self, track: &crate::model::Track) -> Result<Option<Words>> {
         let cover = track
@@ -149,13 +150,20 @@ impl CatalogClient {
         language: crate::i18n::Language,
         uri: &str,
         offset: usize,
-        token: &str,
     ) -> Result<Batch> {
-        self.lookup(
-            credentials,
-            LookupKind::Page(language, uri.into(), offset, token.into()),
-        )
-        .await
+        self.lookup(credentials, LookupKind::Page(language, uri.into(), offset))
+            .await
+    }
+    pub async fn dj_menu(
+        &self,
+        credentials: &Credentials,
+        track: String,
+        context: Option<String>,
+    ) -> Result<crate::dj::Menu> {
+        self.lookup(credentials, LookupKind::DjMenu(track, context))
+            .await?
+            .dj_menu
+            .context("missing DJ menu")
     }
     pub async fn smart(
         &self,
@@ -282,14 +290,20 @@ pub fn run() -> Result<()> {
                 rt.spawn(async move {
                     let result = timeout(Duration::from_secs(16), async {
                         match kind {
-                            LookupKind::Page(language, uri, offset, access) => {
+                            LookupKind::Page(language, uri, offset) => {
                                 tr::REQUEST_LANGUAGE
                                     .scope(
                                         language,
-                                        crate::discovery::metadata(&session, &uri, offset, &access),
+                                        crate::discovery::metadata(&session, &uri, offset),
                                     )
                                     .await
                             }
+                            LookupKind::DjMenu(track, context) => Ok(Batch {
+                                dj_menu: Some(
+                                    crate::dj::menu(&session, &track, context.as_deref()).await,
+                                ),
+                                ..Default::default()
+                            }),
                             LookupKind::Smart(uri) => {
                                 crate::discovery::playlist_recommendations(&session, &uri).await
                             }
@@ -321,23 +335,10 @@ pub fn run() -> Result<()> {
                     .ok();
                 serde_json::to_writer(&mut output, &settings)?
             }
-            Query::DjIdeas(uri) => {
-                let ideas = rt.block_on(async {
-                    timeout(
-                        Duration::from_secs(3),
-                        crate::dj::suggestions(&session, &uri),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default()
-                });
-                serde_json::to_writer(&mut output, &ideas)?
-            }
             Query::Dj(device, action) => {
                 let played = rt
                     .block_on(crate::dj::send(&session, &device, action))
-                    .is_ok();
+                    .unwrap_or(crate::dj::Outcome::Rejected);
                 serde_json::to_writer(&mut output, &played)?
             }
             Query::Lyrics(uri, cover) => {
@@ -691,7 +692,7 @@ async fn catalog_routes_out_of_order_replies_and_skips_cancelled_pages() {
         results.push(Some(result));
         assert!(
             tx.send(Lookup {
-                kind: LookupKind::Page(Default::default(), "test".into(), offset, String::new()),
+                kind: LookupKind::Page(Default::default(), "test".into(), offset),
                 reply,
             })
             .await
@@ -703,7 +704,7 @@ async fn catalog_routes_out_of_order_replies_and_skips_cancelled_pages() {
         for index in [3, 4, 1, 2, 0] {
             while ids.len() <= index {
                 let line = requests.next_line().await.unwrap().unwrap();
-                let Query::Catalog(id, LookupKind::Page(_, _, offset, _)) =
+                let Query::Catalog(id, LookupKind::Page(_, _, offset)) =
                     serde_json::from_str(&line).unwrap()
                 else {
                     panic!()

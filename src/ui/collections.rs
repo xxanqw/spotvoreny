@@ -93,6 +93,61 @@ impl Spot {
                 self.filtered_library.push((page, pinned));
             }
         }
+        let sort = self.library_sort();
+        if sort != LibrarySort::Recent {
+            let p = &self.player;
+            // Pinned entries keep the account order in every sort mode.
+            let unpinned = self.filtered_library.partition_point(|&(_, pinned)| pinned);
+            if sort == LibrarySort::Added {
+                // Stable sorting puts missing timestamps last, in Spotify order.
+                self.filtered_library[unpinned..].sort_by_cached_key(|&(page, _)| {
+                    let uri = match page {
+                        Page::List(i) => p.prefs.playlists[i].uri.as_str(),
+                        Page::Media(n) => p.catalog.entries[n].item.uri.as_str(),
+                        _ => catalog::LIKED_URI,
+                    };
+                    std::cmp::Reverse(p.catalog.library_added.get(uri).copied())
+                });
+                return;
+            }
+            self.filtered_library[unpinned..].sort_by_cached_key(|&(page, _)| {
+                let (name, creator) = match page {
+                    Page::List(i) => {
+                        let pl = &p.prefs.playlists[i];
+                        (pl.title.as_str(), pl.owner.as_str())
+                    }
+                    Page::Media(n) => {
+                        let entry = &p.catalog.entries[n];
+                        let creator = if entry.item.kind == Kind::Artist {
+                            entry.item.name.as_str()
+                        } else {
+                            p.catalog
+                                .owners
+                                .get(&n)
+                                .map(String::as_str)
+                                .or_else(|| {
+                                    entry
+                                        .details
+                                        .release
+                                        .as_ref()?
+                                        .artists
+                                        .first()
+                                        .map(|(_, artist)| artist.as_str())
+                                })
+                                .unwrap_or(&entry.item.subtitle)
+                        };
+                        (entry.item.name.as_str(), creator)
+                    }
+                    _ => (tr::liked_songs(), ""),
+                };
+                let group = if sort == LibrarySort::Creator {
+                    creator.to_lowercase()
+                } else {
+                    String::new()
+                };
+                (group, name.to_lowercase())
+            });
+        }
     }
 
     pub(crate) fn filter_library(&mut self, cx: &App) {

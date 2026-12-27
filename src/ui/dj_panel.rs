@@ -68,17 +68,27 @@ impl Spot {
         let count = text.encode_utf16().count();
         let disabled = r.busy() || l.dj_speaking() || l.dj_jumping || l.dj_progress().is_some();
         let send = !disabled && dj::valid_prompt(text);
-        let status = match r.state {
-            State::Starting(_) => tr::dj_starting(),
-            State::Sending => tr::dj_sending(),
-            State::Sent(_) => tr::dj_sent(),
-            _ if count > dj::LIMIT => tr::dj_length(),
-            _ if l.dj_speaking() => tr::dj_talking(),
-            _ if l.dj_jumping => tr::changing_theme(),
-            State::Error(message) => message,
-            State::Applied => tr::dj_applied(),
-            _ if !l.dj_active() => tr::dj_start_hint(),
-            _ => "",
+        let status: SharedString = if let Some(until) = r.retry_at {
+            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            format!(
+                "{} · {}",
+                tr::rate_limited(),
+                duration(remaining.as_secs_f64().ceil() as u32)
+            )
+            .into()
+        } else {
+            match r.state {
+                State::Starting(_) => tr::dj_starting(),
+                State::Sending(_) => tr::dj_sending(),
+                _ if count > dj::LIMIT => tr::dj_length(),
+                _ if l.dj_speaking() => tr::dj_talking(),
+                _ if l.dj_jumping => tr::changing_theme(),
+                State::Error(message) => message,
+                State::Sent if count == 0 => tr::dj_sent(),
+                _ if !l.dj_active() => tr::dj_start_hint(),
+                _ => "",
+            }
+            .into()
         };
 
         let mut header = row()
@@ -86,7 +96,7 @@ impl Spot {
             .pl(px(8.))
             .gap(px(9.))
             .child(icon("dj-jump", 20., 0x74b5ff))
-            .child(bold("DJ X", 16., INK))
+            .child(bold(r.host.clone().unwrap_or_else(|| "DJ".into()), 16., INK).min_w_0())
             .child(space());
         let attached = trigger.is_some();
         if attached {
@@ -183,10 +193,10 @@ impl Spot {
                         .py(px(4.))
                         .text_size(px(12.))
                         .line_height(px(16.))
-                        .text_color(rgb(if matches!(r.state, State::Applied) {
-                            GREEN
-                        } else {
-                            0xc9defa
+                        .text_color(rgb(match r.state {
+                            State::Error(_) => 0xffb49e,
+                            State::Sent if status.as_ref() == tr::dj_sent() => GREEN,
+                            _ => 0xc9defa,
                         }))
                         .child(status),
                 )
@@ -204,8 +214,10 @@ impl Spot {
                 .child(icon("shuffle", 17., 0x7dbaff))
                 .child(bold(tr::dj_pick(), 14., INK)),
             )
-            .child(div().h(px(1.)).bg(rgba(0xffffff19)).mx(px(8.)).my(px(4.)));
-        if r.loading {
+            .when(r.loading.is_some() || !r.ideas.is_empty(), |s| {
+                s.child(div().h(px(1.)).bg(rgba(0xffffff19)).mx(px(8.)).my(px(4.)))
+            });
+        if r.loading.is_some() {
             for w in [0.8, 0.65, 0.75] {
                 card = card.child(row().h(px(36.)).pl(px(10.)).child(skeleton::line(w, 12.)));
             }

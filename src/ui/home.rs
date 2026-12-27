@@ -69,21 +69,18 @@ impl Spot {
 
     pub(super) fn home(&mut self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         use HomeFilter::*;
-        let cols = if width >= 700. {
-            4
-        } else if width >= 535. {
-            3
-        } else {
-            2
-        };
-        let order = self.shortcuts(cols * 2);
+        let cols = if width >= 700. { 4 } else { 2 };
+        let compact = cols == 2 && h < 400.;
+        let height = if compact { 40. } else { 50. };
+        let step = height + 8.;
+        let order = self.shortcuts(8);
         let quick = if self.player.catalog.home.busy && order.is_empty() && self.home_filter == All
         {
-            cols * 2
+            8
         } else {
             order.len()
         };
-        let top = 72. + quick.div_ceil(cols) as f32 * 58.;
+        let top = 72. + quick.div_ceil(cols) as f32 * step;
         let setup = self.live.as_ref().is_some_and(|l| !l.metadata_ready);
         let grid = Grid::new(width);
         let p = &self.player;
@@ -99,13 +96,7 @@ impl Spot {
         for (r, data) in rows {
             let expanded = self.expanded_shelf == Some(r);
             let height = if expanded {
-                grid.height
-                    + self
-                        .home_cards(data)
-                        .count()
-                        .div_ceil(grid.columns)
-                        .saturating_sub(1) as f32
-                        * (grid.height - 44.)
+                grid.shelf_height(self.home_cards(data).count(), data)
             } else {
                 grid.height
             };
@@ -144,22 +135,6 @@ impl Spot {
                 .unwrap_or(0x304966ff);
             v = v.child(at(-y, top + 195.).child(gradient(180., tone, 0x121212ff)));
         }
-        if y < 58. {
-            let mut filters = row().gap(px(7.)).px(px(24.));
-            for (id, name, tab) in [
-                ("home-all", tr::all(), All),
-                ("home-music", tr::music(), Music),
-                ("home-podcasts", tr::podcasts(), Shows),
-                ("home-books", tr::audiobooks(), Books),
-            ] {
-                filters = filters.child(
-                    pill(id, name, self.home_filter == tab, Cmd::HomeFilter(tab), cx)
-                        .debug_selector(move || id.into())
-                        .when(width < 475., |s| s.px(px(9.))),
-                );
-            }
-            v = v.child(at(16. - y, 32.).child(filters));
-        }
         let w = (width - 40.) / cols as f32;
         if y < top {
             for i in order.len()..quick {
@@ -167,18 +142,18 @@ impl Spot {
                     row()
                         .absolute()
                         .left(px(24. + (i % cols) as f32 * w))
-                        .top(px(60. - y + (i / cols) as f32 * 58.))
-                        .h(px(50.))
+                        .top(px(60. - y + (i / cols) as f32 * step))
+                        .h(px(height))
                         .w(px(w - 8.))
                         .rounded(px(6.))
                         .bg(rgba(0xffffff0d))
                         .gap(px(10.))
-                        .child(skeleton::block(6.).size(px(50.)))
+                        .child(skeleton::block(6.).size(px(height)))
                         .child(skeleton::line(0.5, 13.)),
                 );
             }
             for (i, &page) in order.iter().take(quick).enumerate() {
-                let (title, cover) = library_art(p, page, 50., self.live.is_some());
+                let (title, cover) = library_art(p, page, height, self.live.is_some());
                 let title = title.to_owned();
                 let slot = Slot::Shortcut(i);
                 let amount = self.play_motion.amount(slot);
@@ -194,10 +169,10 @@ impl Spot {
                     .debug_selector(|| format!("shortcut-{i}"))
                     .absolute()
                     .left(px(24. + (i % cols) as f32 * w))
-                    .top(px(60. - y + (i / cols) as f32 * 58.))
+                    .top(px(60. - y + (i / cols) as f32 * step))
                     .bg(rgba(0xffffff18))
                     .hover(|e| e.bg(rgba(0xffffff32)))
-                    .h(px(50.))
+                    .h(px(height))
                     .w(px(w - 8.))
                     .overflow_hidden()
                     .gap(px(10.))
@@ -212,7 +187,10 @@ impl Spot {
                             .hover_underline(None),
                     )
                     .when(playable && amount > 0., |s| {
-                        s.child(card_play(slot, amount, page, None, p, cx))
+                        s.child(
+                            card_play(slot, amount, page, None, p, cx)
+                                .bottom(px((height - 38.) * 0.5 - (1. - amount) * 6.)),
+                        )
                     }),
                 );
             }
@@ -311,7 +289,31 @@ impl Spot {
                     );
             }
         }
-        panel(width).child(v.child(thumb(&self.motion[0], h, Pane::Main, cx)))
+        let mut filters = row().gap(px(7.)).px(px(24.));
+        for (id, name, tab) in [
+            ("home-all", tr::all(), All),
+            ("home-music", tr::music(), Music),
+            ("home-podcasts", tr::podcasts(), Shows),
+            ("home-books", tr::audiobooks(), Books),
+        ] {
+            filters = filters.child(
+                pill(id, name, self.home_filter == tab, Cmd::HomeFilter(tab), cx)
+                    .debug_selector(move || id.into())
+                    .when(width < 475., |s| s.px(px(9.))),
+            );
+        }
+
+        let header = at(0., 60.)
+            .block_mouse_except_scroll()
+            .pt(px(14.))
+            .when(y > 0., |s| {
+                s.bg(rgba(0x12121200 | (255. * (y / 24.).min(1.)) as u32))
+            })
+            .child(filters);
+        panel(width).child(
+            v.child(header)
+                .child(thumb(&self.motion[0], h, Pane::Main, cx)),
+        )
     }
 
     fn discovery_tile(&self, n: usize, w: f32, h: f32, cx: &Cx) -> Stateful<Div> {

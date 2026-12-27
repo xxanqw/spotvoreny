@@ -9,16 +9,17 @@ pub(super) struct Layout {
 impl Layout {
     pub fn new(width: f32, columns: &Columns) -> Self {
         let duration = columns.0.contains(&Duration);
-        // Leave the track name, cover, number and row actions usable. When
-        // space is tight, prefer the columns the listener enabled most recently.
-        let mut room = width
-            - 2. * PAD
-            - 40.
-            - 2. * 46.
-            - if duration { 59. } else { 0. }
-            - (width * 0.185).clamp(116., 160.);
+        // Standard playlists drop Date added before Album, then keep the
+        // remaining room for the cover and song. With a custom layout, keep
+        // the most recently enabled column visible for as long as possible.
+        let (priority, title) = match columns.0.as_slice() {
+            [Album, Added, Duration] => (&[Added, Album, Duration][..], 232.),
+            [Album, Duration] => (columns.0.as_slice(), 232.),
+            custom => (custom, (width * 0.185).clamp(116., 160.)),
+        };
+        let mut room = width - 2. * PAD - 40. - 2. * 46. - if duration { 59. } else { 0. } - title;
         let mut cells = Vec::new();
-        for &c in columns.0.iter().rev() {
+        for &c in priority.iter().rev() {
             let minimum = match c {
                 Album => 80.,
                 Added | Released => 100.,
@@ -195,6 +196,20 @@ fn paint_wave(bounds: Bounds<Pixels>, samples: &[[u8; 3]], window: &mut Window) 
 #[cfg(test)]
 mod tests {
     use super::{Bpm, Column, Columns, Key, Layout, Released, Waveform};
+    #[test]
+    fn standard_playlist_keeps_the_title_readable_between_two_sidebars() {
+        let visible = |width| {
+            Layout::new(width, &Columns::default())
+                .cells
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect::<Vec<_>>()
+        };
+        assert!(visible(528.).is_empty());
+        assert_eq!(visible(628.), [Column::Album]);
+        assert_eq!(visible(720.), [Column::Album, Column::Added]);
+    }
+
     #[test]
     fn all_columns_fit_a_desktop_table_and_the_latest_survives_narrowing() {
         let all = Columns(Column::ALL.to_vec());

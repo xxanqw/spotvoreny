@@ -54,6 +54,24 @@ pub struct Preferences {
     #[serde(flatten)]
     pub settings: Settings,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum LibrarySort {
+    #[default]
+    Recent,
+    Added,
+    Alphabetical,
+    Creator,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum LibraryView {
+    Compact,
+    #[default]
+    List,
+    CompactGrid,
+    Grid,
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -69,8 +87,13 @@ pub struct Settings {
     pub disable_canvas: bool,
     pub disable_now_playing: bool,
     pub manual_lyrics: bool,
+    pub remaining_time: bool,
     pub dense: bool,
     pub folded: bool,
+    pub library_width: Option<u16>,
+    pub player_width: Option<u16>,
+    pub library_sort: LibrarySort,
+    pub library_view: LibraryView,
 }
 fn state_file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
@@ -112,6 +135,7 @@ impl Preferences {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
+    Browse(Option<crate::browse::Id>),
     Media(usize),
     About(usize),
     List(usize),
@@ -228,6 +252,15 @@ impl Player {
     }
     pub fn playlist_saved(&self, n: usize) -> Option<bool> {
         let e = self.catalog.entries.get(n)?;
+        if e.item.kind == crate::Kind::Album {
+            // libraryV3 contains albums. Without a streaming grant this
+            // membership comes from the Web API's separate album list.
+            let c = &self.catalog;
+            if c.saved.busy || c.albums.busy || !(c.saved.loaded || c.albums.loaded) {
+                return None;
+            }
+            return Some(c.saved.ids.contains(&n) || c.albums.ids.contains(&n));
+        }
         if !matches!(e.item.kind, crate::Kind::Playlist | crate::Kind::Dj)
             || !self.catalog.saved.loaded
             || self.catalog.saved.busy
@@ -325,7 +358,7 @@ impl Player {
             Page::List(i) => self.prefs.playlists[i].tracks.clone(),
             Page::Liked => self.prefs.liked.clone(),
             Page::Recent => self.recent.clone(),
-            Page::Home => vec![],
+            Page::Home | Page::Browse(_) => vec![],
             Page::Media(n) | Page::About(n) => self.catalog.entries[n].data.ids.clone(),
             Page::Settings | Page::Profile => vec![],
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),

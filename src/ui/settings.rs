@@ -613,13 +613,7 @@ fn about_app() -> Div {
                 row()
                     .py(px(12.))
                     .gap(px(16.))
-                    .child(
-                        img(ImageSource::Resource(Resource::Embedded(
-                            "Spotvoreny.svg".into(),
-                        )))
-                        .size(px(64.))
-                        .flex_none(),
-                    )
+                    .child(icon("Spotvoreny-Mark.svg", 56., 0x24e678))
                     .child(
                         col()
                             .min_w_0()
@@ -702,7 +696,8 @@ fn shortcuts() -> Div {
         .child(shortcut_group(
             tr::navigation(),
             &[
-                (tr::search(), &["Ctrl", "K"]),
+                (tr::search(), &["Ctrl", "K / L"]),
+                (tr::new_playlist(), &["Ctrl", "N"]),
                 (tr::queue(), &["Q"]),
                 (tr::settings(), &["Ctrl", ","]),
                 (tr::refresh_tracks(), &["Ctrl", "R"]),
