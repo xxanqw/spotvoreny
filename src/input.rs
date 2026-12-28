@@ -30,6 +30,7 @@ impl EventEmitter<TextChanged> for TextInput {}
 
 pub struct TextInput {
     masked: bool,
+    text_size: f32,
     focus_handle: FocusHandle,
     pub content: SharedString,
     placeholder: fn() -> &'static str,
@@ -487,7 +488,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            ((input.placeholder)().into(), rgb(0xb4b4bf).into())
+            ((input.placeholder)().into(), rgb(0xb3b3b3).into())
         } else {
             (content, style.color)
         };
@@ -646,7 +647,7 @@ impl Render for TextInput {
             .overflow_hidden()
             .items_center()
             .line_height(px(22.))
-            .text_size(px(14.))
+            .text_size(px(self.text_size))
             .child(TextElement { input: cx.entity() })
     }
 }
@@ -657,9 +658,17 @@ impl Focusable for TextInput {
 }
 
 impl TextInput {
+    pub fn search(placeholder: fn() -> &'static str, cx: &mut Context<Self>) -> Self {
+        Self {
+            text_size: 16.,
+            ..Self::new(placeholder, cx)
+        }
+    }
+
     pub fn new(placeholder: fn() -> &'static str, cx: &mut Context<Self>) -> Self {
         Self {
             masked: false,
+            text_size: 14.,
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder,

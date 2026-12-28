@@ -25,13 +25,13 @@ fn tile(card: &Tile, index: usize, w: f32, h: f32, cx: &Cx) -> Stateful<Div> {
             img(image)
                 .absolute()
                 .size(px(h * 1.04))
-                .bottom(px(-h * 0.19))
-                .right(px(-h * 0.2)),
+                .bottom(px(-h * 0.12))
+                .right(px(-h * 0.18)),
         )
     })
     .child(
-        bold(card.name.clone(), (w * 0.08).clamp(14., 23.), INK)
-            .m(px(14.))
+        bold(card.name.clone(), if w < 220. { 16. } else { 24. }, INK)
+            .m(px(16.))
             .w(px(w * 0.69))
             .whitespace_normal()
             .line_clamp(3),
@@ -60,12 +60,19 @@ impl Spot {
             ));
         };
         let data = &page.data;
-        let gap = if width < 480. { 12. } else { 20. };
-        let cols = ((width / 216.) as usize).max(2);
-        let w = (width - 32. - gap * (cols - 1) as f32) / cols as f32;
-        let step = (w * 0.56).max(106.) + gap;
-        let grid = Grid::new(width);
-        let mut offset = if !page.title.is_empty() { 144. } else { 48. };
+        let layout = MediaLayout::new(width, h);
+        let pad = layout.pad;
+        let gap = 24.;
+        let cols = ((width / 250.) as usize).max(2);
+        let w = (width - 2. * pad - gap * (cols - 1) as f32) / cols as f32;
+        let step = w * 9. / 16. + gap;
+        let grid = Grid::fit(width, pad);
+        let header = if page.title.is_empty() {
+            0.
+        } else {
+            layout.hero
+        };
+        let mut offset = header + 66.;
         let mut positions = Vec::new();
         for (i, row) in page.rows.iter().enumerate() {
             let media = !row.media.ids.is_empty();
@@ -96,23 +103,30 @@ impl Spot {
                 view = view.child(
                     skeleton::block(8.)
                         .absolute()
-                        .left(px(16. + (i % cols) as f32 * (w + gap)))
-                        .top(px(84. + (i / cols) as f32 * step))
+                        .left(px(pad + (i % cols) as f32 * (w + gap)))
+                        .top(px(116. + (i / cols) as f32 * step))
                         .w(px(w))
                         .h(px(step - gap)),
                 );
             }
             return panel(width).child(view);
         }
-        if !page.title.is_empty() && y < 238. {
-            view = view
-                .child(at(-y, 238.).child(gradient(180., page.color << 8 | 0xff, 0x121212ff)))
-                .child(at(46. - y, 76.).px(px(20.)).child(page_heading(
-                    &page.title,
-                    width - 40.,
-                    54.,
-                    window,
-                )));
+        if header > 0. && y < header + GLOW_HEIGHT {
+            let tone = page.color << 8 | 0xff;
+            let dark = glow_base(tone);
+            view = view.child(glow_tail(header - y, dark)).child(
+                at(-y, header)
+                    .flex()
+                    .items_end()
+                    .p(px(pad))
+                    .child(gradient(180., tone, dark))
+                    .child(page_heading(
+                        &page.title,
+                        width - 2. * pad,
+                        if width < 500. { 64. } else { 96. },
+                        window,
+                    )),
+            );
         }
         let mut base = 0;
         for (i, (row, (start, tiles))) in page.rows.iter().zip(positions).enumerate() {
@@ -124,7 +138,7 @@ impl Spot {
                     view = view.child(self.shelf(&grid, start - y, 10 + i, &row.media, h, cx));
                 }
             } else if !row.title.is_empty() && tiles > y {
-                view = view.child(at(start - y, 50.).px(px(16.)).child(bold(
+                view = view.child(at(start - y, 50.).px(px(pad)).child(bold(
                     row.title.clone(),
                     24.,
                     INK,
@@ -137,7 +151,7 @@ impl Spot {
                         tile(card, base + j, w, step - gap, cx)
                             .absolute()
                             .top(px(top))
-                            .left(px(16. + (j % cols) as f32 * (w + gap))),
+                            .left(px(pad + (j % cols) as f32 * (w + gap))),
                     );
                 }
             }

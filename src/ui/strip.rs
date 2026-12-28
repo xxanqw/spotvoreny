@@ -17,8 +17,12 @@ pub(super) struct CardStrip<'a> {
 
 impl<'a> CardStrip<'a> {
     pub fn new(motion: &'a Strip, grid: &'a Grid, row: usize, total: usize) -> Self {
-        let width = grid.columns as f32 * grid.stride;
-        let extent = total as f32 * grid.stride;
+        let width = grid.width;
+        let extent = if total <= grid.columns {
+            width
+        } else {
+            total as f32 * grid.stride + 2. * (grid.inset - 12.)
+        };
         let mut m = motion.borrow_mut();
         m.constrain(extent, width);
         let moving = m.step(std::time::Instant::now());
@@ -38,7 +42,7 @@ impl<'a> CardStrip<'a> {
         self.limit == 0. || (self.target > 0. && self.limit - self.target <= self.grid.stride * 2.)
     }
 
-    pub fn controls(&self, mut head: Div, cx: &Cx) -> Div {
+    fn controls(&self, mut viewport: Div, cx: &Cx) -> Div {
         for forward in [false, true] {
             if (forward && self.x >= self.limit) || (!forward && self.x <= 0.) {
                 continue;
@@ -46,17 +50,36 @@ impl<'a> CardStrip<'a> {
             let name = if forward { "right" } else { "left" };
             let row_id = self.row;
             let motion = self.motion.clone();
-            let step = self.width - self.grid.stride;
             let stride = self.grid.stride;
-            head = head.child(
+            let step = (self.grid.columns - 1) as f32 * stride;
+            let fade = div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(52.))
+                .when(forward, |el| el.right_0())
+                .when(!forward, |el| el.left_0())
+                .child(gradient(
+                    if forward { 90. } else { 270. },
+                    0x12121200,
+                    0x121212b0,
+                ));
+            viewport = viewport.child(fade).child(
                 row()
                     .id((name, row_id))
                     .debug_selector(move || format!("shelf-{name}-{row_id}"))
-                    .size(px(30.))
-                    .flex_none()
+                    .absolute()
+                    .top(px((self.grid.d + 44.) * 0.5))
+                    .when(forward, |el| el.right(px(16.)))
+                    .when(!forward, |el| el.left(px(16.)))
+                    .size(px(32.))
+                    .opacity(0.)
+                    .group_hover("shelf", |s| s.opacity(1.))
+                    .shadow_md()
+                    .occlude()
                     .rounded_full()
                     .justify_center()
-                    .bg(rgb(LINE))
+                    .bg(rgb(MENU))
                     .hover(|e| e.bg(rgb(0x484848)))
                     .cursor_pointer()
                     .child(icon(name, 17., INK))
@@ -72,29 +95,31 @@ impl<'a> CardStrip<'a> {
                     })),
             );
         }
-        head
+        viewport
     }
 
     pub fn cards(&self, s: &Spot, indices: &[Id], top: f32, cx: &Cx) -> Div {
         let g = self.grid;
         let row_id = self.row;
+        let first = g.inset - 12. - self.x;
         let mut viewport = div()
+            .group("shelf")
             .absolute()
-            .left(px(12.))
+            .left_0()
             .top(px(top))
             .w(px(self.width))
             .h(px(g.height - 36.))
             .overflow_hidden()
             .debug_selector(move || format!("strip-{row_id}"));
-        for pos in scroll::visible(-self.x, self.width, g.stride, indices.len()) {
+        for pos in scroll::visible(first, self.width, g.stride, indices.len()) {
             viewport = viewport.child(
                 s.shelf_card(g, row_id, pos, indices[pos], cx)
                     .absolute()
                     .top_0()
-                    .left(px(pos as f32 * g.stride - self.x)),
+                    .left(px(first + pos as f32 * g.stride)),
             );
         }
-        viewport
+        self.controls(viewport, cx)
     }
 
     // Register before the window's history swipe. Ordinary vertical wheels

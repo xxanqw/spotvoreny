@@ -9,26 +9,41 @@ pub(super) struct Layout {
 impl Layout {
     pub fn new(width: f32, columns: &Columns) -> Self {
         let duration = columns.0.contains(&Duration);
+        let shared = matches!(columns.0.as_slice(), [Album, Added, Duration, AddedBy]);
         // Standard playlists drop Date added before Album, then keep the
         // remaining room for the cover and song. With a custom layout, keep
         // the most recently enabled column visible for as long as possible.
         let (priority, title) = match columns.0.as_slice() {
             [Album, Added, Duration] => (&[Added, Album, Duration][..], 232.),
             [Album, Duration] => (columns.0.as_slice(), 232.),
-            custom => (custom, (width * 0.185).clamp(116., 160.)),
+            [Album, Added, Duration, AddedBy] => (&[Added, Album, AddedBy][..], 232.),
+            [Album, Duration, AddedBy] => (&[Album, AddedBy][..], 232.),
+            custom => (custom, (width * 0.18).clamp(116., 160.)),
         };
-        let mut room = width - 2. * PAD - 40. - 2. * 46. - if duration { 59. } else { 0. } - title;
+        let mut room = width
+            - 2. * (content_inset(width) + 10.)
+            - 40.
+            - 2. * 46.
+            - if duration { 59. } else { 0. }
+            - title;
         let mut cells = Vec::new();
         for &c in priority.iter().rev() {
             let minimum = match c {
+                Album if shared => 120.,
                 Album => 80.,
+                // A compact avatar stack stays useful between two sidebars.
+                AddedBy if shared && room >= 268. => 120.,
+                AddedBy if room >= 222. => 112.,
+                AddedBy if width >= 390. => 46.,
+                AddedBy => 24.,
+                Added if shared => 110.,
                 Added | Released => 100.,
                 Bpm => 46.,
                 Key => (tr::musical_key().chars().count() as f32 * 7. + 22.).clamp(52., 120.),
                 Waveform => 90.,
                 Duration => continue,
             };
-            if room >= minimum + 14. && !cells.iter().any(|&(v, _)| v == c) {
+            if (room >= minimum + 14. || c == AddedBy) && !cells.iter().any(|&(v, _)| v == c) {
                 room -= minimum + 14.;
                 cells.push((c, minimum));
             }
@@ -42,12 +57,14 @@ impl Layout {
         for (c, w) in &mut cells {
             let ideal = match c {
                 Album => (width * 0.24).min(330.),
+                AddedBy if *w > 46. => 144.,
+                Added if shared => 134.,
                 Added | Released => 154.,
                 Waveform => 185.,
                 _ => *w,
             };
             // Allocate spare space to titles before expanding optional cells.
-            let spare = (room - (width * 0.08).min(60.)).max(0.);
+            let spare = (room - (width * 0.05).min(48.)).max(0.);
             *w += (ideal - *w).min(spare / flexible).max(0.).floor();
         }
         Self { cells, duration }
@@ -158,11 +175,13 @@ impl Spot {
             Released | Added => {
                 let date = if c == Released {
                     library.release(t)
+                } else if let Some(entry) = self.playlist_entry(index) {
+                    &entry.date
                 } else {
                     &t.date
                 };
                 if !date.is_empty() {
-                    return cell.child(label(tr::short_date(date), 13., SUB));
+                    return cell.child(label(tr::short_date(date), 14., SUB));
                 }
             }
             _ => {}
@@ -212,7 +231,12 @@ mod tests {
 
     #[test]
     fn all_columns_fit_a_desktop_table_and_the_latest_survives_narrowing() {
-        let all = Columns(Column::ALL.to_vec());
+        let all = Columns(
+            Column::ALL
+                .into_iter()
+                .filter(|c| *c != Column::AddedBy)
+                .collect(),
+        );
         let layout = Layout::new(1030., &all);
         assert!(layout.duration);
         assert_eq!(layout.cells.len(), 6);
@@ -228,5 +252,24 @@ mod tests {
                     .any(|(c, _)| *c == col)
             );
         }
+    }
+
+    #[test]
+    fn shared_playlists_keep_avatars_after_dropping_dates_and_names() {
+        use Column::{Added, AddedBy, Album, Duration};
+        let columns = Columns(vec![Album, Added, Duration, AddedBy]);
+        let cells = |width| Layout::new(width, &columns).cells;
+        assert_eq!(
+            cells(1008.).iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [Album, AddedBy, Added]
+        );
+        assert_eq!(
+            cells(840.).iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [Album, AddedBy]
+        );
+        assert_eq!(cells(420.), [(AddedBy, 46.)]);
+        let all = Layout::new(1300., &Columns(Column::ALL.to_vec()));
+        assert_eq!(all.cells.len(), 7);
+        assert!(all.duration);
     }
 }

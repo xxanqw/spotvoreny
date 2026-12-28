@@ -52,6 +52,7 @@ fn outputs(value: &Value) -> Vec<Output> {
 
 #[derive(Default)]
 pub struct Devices {
+    pub panel_open: bool,
     pub list: Vec<Output>,
     pub loading: bool,
     pub error: Option<&'static str>,

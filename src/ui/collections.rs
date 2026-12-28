@@ -219,7 +219,7 @@ impl Spot {
             .w(px(mw))
             .p(px(6.))
             .rounded(px(6.))
-            .bg(rgb(0x282828))
+            .bg(rgb(MENU))
             .shadow_lg()
             .on_hover(cx.listener(|s, over: &bool, _, _| {
                 if *over {
@@ -428,7 +428,7 @@ impl Spot {
                             .min_w_0()
                             .gap(px(3.))
                             .child(label(title.to_owned(), 14., INK))
-                            .child(label(library_description(&self.player, page), 12., SUB)),
+                            .child(label(library_description(self, page), 12., SUB)),
                     )
                     .child(
                         row()

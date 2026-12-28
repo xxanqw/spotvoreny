@@ -289,6 +289,7 @@ fn track_row(t: librespot_metadata::Track) -> Option<Track> {
     Some(Track {
         uri: t.id.to_uri().ok()?,
         title: t.name,
+        explicit: Some(t.is_explicit),
         artist: t
             .artists
             .iter()
@@ -321,8 +322,7 @@ fn track_row(t: librespot_metadata::Track) -> Option<Track> {
             .unwrap_or_default(),
         album_uri: t.album.id.to_uri().unwrap_or_default(),
         album: t.album.name,
-        seconds: (t.duration / 1000).max(1) as u32,
-        ..Default::default()
+        ..Track::with_duration_ms(t.duration.max(0) as u64)
     })
 }
 
@@ -365,19 +365,25 @@ fn unpack_tracks(response: BatchedExtensionResponse) -> HashMap<String, Track> {
 
 // The response may be reordered or partial. Deduplicate only the network
 // requests, keeping every occurrence in the original playlist.
-async fn load_tracks<F, Fut>(uris: Vec<SpotifyUri>, fetch: F) -> Vec<Track>
+async fn load_tracks<F, Fut, T>(
+    uris: Vec<SpotifyUri>,
+    mut map: impl FnMut(usize, Track) -> T,
+    fetch: F,
+) -> Vec<T>
 where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = HashMap<String, Track>>,
 {
     let order: Vec<_> = uris
         .into_iter()
-        .filter_map(|uri| uri.to_uri().ok())
-        .filter(|uri| crate::account::track_id(uri).is_some())
+        .enumerate()
+        .filter_map(|(i, uri)| Some((i, uri.to_uri().ok()?)))
+        .filter(|(_, uri)| crate::account::track_id(uri).is_some())
         .collect();
     let mut seen = HashSet::new();
     let unique: Vec<_> = order
         .iter()
+        .map(|(_, uri)| uri)
         .filter(|uri| seen.insert(*uri))
         .cloned()
         .collect();
@@ -389,12 +395,20 @@ where
     }
     order
         .iter()
-        .filter_map(|uri| by_uri.get(uri).cloned())
+        .filter_map(|(i, uri)| Some(map(*i, by_uri.get(uri)?.clone())))
         .collect()
 }
 
 pub(crate) async fn tracks(session: &Session, uris: Vec<SpotifyUri>) -> Vec<Track> {
-    load_tracks(uris, |keys| async move {
+    map_tracks(session, uris, |_, track| track).await
+}
+
+pub(crate) async fn map_tracks<T>(
+    session: &Session,
+    uris: Vec<SpotifyUri>,
+    map: impl FnMut(usize, Track) -> T,
+) -> Vec<T> {
+    load_tracks(uris, map, |keys| async move {
         let response = session
             .spclient()
             .get_extended_metadata(track_request(&keys))
@@ -1449,12 +1463,11 @@ impl Spotify {
                     b.tracks.push(Track {
                         uri,
                         title: string(&row["name"]),
+                        explicit: row["explicit"].as_bool(),
                         artist: t.name.clone(),
                         album: string(&row["release_date"]),
                         image: art(&row["images"]),
-                        seconds: (row["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1)
-                            as u32,
-                        ..Default::default()
+                        ..Track::with_duration_ms(row["duration_ms"].as_u64().unwrap_or_default())
                     });
                 }
             }
@@ -1559,31 +1572,63 @@ mod tests {
         uris.push(uris[0].clone());
         let expected = uris.iter().map(|u| u.to_uri().unwrap()).collect::<Vec<_>>();
         let calls = std::cell::Cell::new(0);
-        let rows = load_tracks(uris, |keys| {
-            calls.set(calls.get() + 1);
-            let request = track_request(&keys);
-            assert_eq!(request.entity_request.len(), 30);
-            async move {
-                keys.into_iter()
-                    .rev()
-                    .map(|uri| {
-                        (
-                            uri.clone(),
-                            Track {
-                                uri,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect()
-            }
-        })
+        let rows = load_tracks(
+            uris,
+            |_, row| row,
+            |keys| {
+                calls.set(calls.get() + 1);
+                let request = track_request(&keys);
+                assert_eq!(request.entity_request.len(), 30);
+                async move {
+                    keys.into_iter()
+                        .rev()
+                        .map(|uri| {
+                            (
+                                uri.clone(),
+                                Track {
+                                    uri,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect()
+                }
+            },
+        )
         .await;
         assert_eq!(calls.get(), 1);
         assert_eq!(
             rows.into_iter().map(|r| r.uri).collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn playlist_metadata_keeps_source_positions_through_relinking_and_missing_songs() {
+        let track = |id| SpotifyUri::from_uri(&format!("spotify:track:{id:022}")).unwrap();
+        let episode = SpotifyUri::from_uri("spotify:episode:0000000000000000000001").unwrap();
+        let uris = vec![track(1), episode, track(2), track(1), track(3)];
+        let positions = load_tracks(
+            uris,
+            |index, _| index,
+            |keys| async move {
+                assert_eq!(keys.len(), 3);
+                [keys[0].clone(), keys[2].clone()]
+                    .into_iter()
+                    .map(|key| {
+                        (
+                            key,
+                            Track {
+                                uri: "relinked".into(),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect()
+            },
+        )
+        .await;
+        assert_eq!(positions, [0, 3, 4]);
     }
 
     #[test]

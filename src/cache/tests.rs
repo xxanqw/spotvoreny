@@ -121,7 +121,7 @@ fn load(
     }
     let mut complete = false;
     for msg in rx.try_iter() {
-        let Reply::Tracks(_, offset, rows, done) = msg else {
+        let Reply::Tracks(_, offset, rows, _, done) = msg else {
             panic!()
         };
         if offset == 0 {
@@ -288,7 +288,7 @@ fn manual_reload_keeps_the_old_list_until_all_pages_arrive() {
     let mut tail = page(100, 50, 0);
     tail["items"][40] = song(500);
     db.page(&c, 50, &tail, T + 1, &tx).unwrap();
-    let Reply::Tracks(_, 0, items, true) = rx.try_recv().unwrap() else {
+    let Reply::Tracks(_, 0, items, _, true) = rx.try_recv().unwrap() else {
         panic!()
     };
     assert_eq!(items.len(), 100);
@@ -449,4 +449,55 @@ fn playlist_details_are_scoped_by_account_and_extension() {
     );
     assert!(first.mix(Part::Attributes, &uri).is_none());
     assert!(open(&temp, "two").store.mix(Part::Waveform, &uri).is_none());
+}
+
+#[test]
+fn playlist_author_cache_preserves_duplicates_and_skips_unavailable_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir, "me");
+    let (tx, rx) = flume::unbounded();
+    let list = Collection::List(ID.into());
+    let mut first = song(1);
+    first["added_by"] = json!({"id":"first"});
+    first["added_at"] = json!("2025-01-03T22:00:00Z");
+    let mut last =
+        json!({"item":first["track"],"added_by":{"id":"last"},"added_at":"2025-01-05T16:00:00Z"});
+    last["added_by"]["display_name"] = json!("Last");
+    let page =
+        json!({"items":[first,{"track":null,"added_by":{"id":"missing"}}],"total":3,"next":"next"});
+    assert_eq!(db.begin(&list, T, &tx, false), Plan::Fetch);
+    assert_eq!(db.page(&list, 0, &page, T, &tx).unwrap(), Some(2));
+    let Reply::Tracks(_, 0, items, credits, false) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(credits.len(), 1);
+    assert_eq!(credits[0].people[0].user.id, "first");
+    db.page(&list, 2, &json!({"items":[last],"total":3}), T, &tx)
+        .unwrap();
+    let Reply::Tracks(_, 2, items, credits, true) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(credits.len(), 1);
+    assert_eq!(credits[0].people[0].user.name, "Last");
+    let mut warm = open(&dir, "me");
+    assert_eq!(warm.begin(&list, T + 1, &tx, false), Plan::Ready);
+    let Reply::Tracks(_, 0, items, credits, true) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(items[0].uri, items[1].uri);
+    assert_eq!(credits[0].date, "2025-01-03");
+    assert_eq!(credits[1].date, "2025-01-05");
+    assert_eq!(credits[0].people[0].user.id, "first");
+    assert_eq!(credits[1].people[0].user.id, "last");
+    // Upgrading from a matching pre-attribution snapshot still fetches authors.
+    let mut saved: Saved = warm.store.read(&list.key()).unwrap();
+    saved.credits.clear();
+    saved.revision = Some("same".into());
+    warm.versions.insert(ID.into(), "same".into());
+    warm.versions_at = T;
+    warm.store.write(&list.key(), &saved).unwrap();
+    assert_eq!(warm.begin(&list, T + 2, &tx, false), Plan::Fetch);
+    assert!(matches!(rx.try_recv(),Ok(Reply::Tracks(_,0,tracks,_,true)) if tracks.len()==2));
 }

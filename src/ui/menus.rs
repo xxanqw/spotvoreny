@@ -6,131 +6,105 @@ fn surface(id: &'static str) -> Stateful<Div> {
         .debug_selector(|| "menu".into())
         .absolute()
         .occlude()
-        .rounded(px(10.))
-        .p(px(6.))
-        .bg(rgb(0x282828))
+        .rounded(px(8.))
+        .p(px(8.))
+        .bg(rgb(MENU))
         .shadow_lg()
 }
 
-fn entry(
-    id: &'static str,
-    glyph: &'static str,
-    title: &'static str,
-    cmd: Cmd,
-    cx: &Cx,
-) -> Stateful<Div> {
+fn account_entry(id: &'static str, title: &'static str, cmd: Cmd, cx: &Cx) -> Stateful<Div> {
     action(id, cmd, cx)
         .debug_selector(move || id.into())
-        .h(px(42.))
+        .h(px(32.))
         .px(px(12.))
         .gap(px(12.))
         .flex_none()
-        .child(icon(glyph, 17., SUB))
         .child(label(title, 14., INK).flex_1())
 }
 
 impl Spot {
     pub(super) fn profile_menu(&self, cx: &Cx) -> Stateful<Div> {
-        let user = self.live.as_ref().filter(|l| !l.profile.is_empty());
-        let mut menu = surface("account-menu")
-            .top(px(BAR - 4.))
-            .right(px(16.))
-            .w(px(250.));
-        if let Some(l) = user {
-            menu = menu
-                .child(
-                    action("view-profile", Cmd::Go(Page::Profile), cx)
-                        .debug_selector(|| "option-0".into())
-                        .gap(px(12.))
-                        .h(px(68.))
-                        .px(px(10.))
-                        .child(avatar(&l.profile, &l.avatar, 42.))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(bold(l.profile.clone(), 15., INK))
-                                .child(label(tr::view_profile(), 12., SUB)),
-                        )
-                        .child(icon("right", 15., SUB)),
-                )
-                .child(settings::divider().my(px(4.)))
-                .child(entry(
+        let signed_in = self.live.as_ref().is_some_and(|l| !l.profile.is_empty());
+        surface("account-menu")
+            .top(px(BAR))
+            .right(px(10.))
+            .w(px(272.))
+            .when(signed_in, |s| {
+                s.child(account_entry(
+                    "option-0",
+                    tr::profile(),
+                    Cmd::Go(Page::Profile),
+                    cx,
+                ))
+                .child(account_entry(
                     "profile-recents",
-                    "history",
                     tr::recently_played(),
                     Cmd::Go(Page::Recent),
                     cx,
-                ));
-        }
-        menu = menu.child(
-            entry(
-                if user.is_some() {
-                    "profile-settings"
-                } else {
-                    "option-0"
-                },
-                "settings",
-                tr::settings(),
-                Cmd::Go(Page::Settings),
-                cx,
-            )
-            .child(label("Ctrl + ,", 12., SUB)),
-        );
-        if user.is_some() {
-            if self.player.catalog.profile_url.is_some() {
-                menu = menu.child(entry(
-                    "profile-web",
-                    "external",
-                    tr::open_spotify(),
-                    Cmd::OpenProfile,
+                ))
+                .when(self.player.catalog.profile_url.is_some(), |s| {
+                    s.child(
+                        account_entry("profile-web", tr::open_spotify(), Cmd::OpenProfile, cx)
+                            .child(icon("external", 16., SUB)),
+                    )
+                })
+            })
+            .child(
+                account_entry(
+                    if signed_in {
+                        "profile-settings"
+                    } else {
+                        "option-0"
+                    },
+                    tr::settings(),
+                    Cmd::Go(Page::Settings),
                     cx,
-                ));
-            }
-            menu = menu.child(settings::divider().my(px(4.))).child(entry(
-                "profile-logout",
-                "logout",
-                tr::sign_out(),
-                Cmd::Logout,
-                cx,
-            ));
-        }
-        menu
+                )
+                .child(label("Ctrl + ,", 12., SUB)),
+            )
+            .when(signed_in, |s| {
+                s.child(settings::divider().my(px(4.))).child(account_entry(
+                    "profile-logout",
+                    tr::sign_out(),
+                    Cmd::Logout,
+                    cx,
+                ))
+            })
     }
 
-    pub(super) fn device_menu(&self, height: f32, cx: &Cx) -> Stateful<Div> {
+    pub(super) fn device_panel(&self, width: f32, cx: &Cx) -> Div {
         let devices = &self.live.as_ref().unwrap().devices;
-        let mut menu = surface("connect-menu")
-            .bottom(px(self.footer_height() + 4.))
-            .right(px(12.))
-            .w(px(324.))
+        let header = row()
+            .pl(px(16.))
+            .pr(px(8.))
+            .h(px(64.))
+            .flex_none()
+            .child(bold("Connect", 16., INK).flex_1())
+            .when(!devices.loading && devices.pending.is_none(), |s| {
+                s.child(
+                    button(
+                        "refresh-devices",
+                        "reload",
+                        17.,
+                        SUB,
+                        Cmd::Open(Popup::Device),
+                        cx,
+                    )
+                    .debug_selector(|| "refresh-devices".into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::refresh())).into()),
+                )
+            })
             .child(
-                row()
-                    .px(px(10.))
-                    .h(px(50.))
-                    .flex_none()
-                    .child(bold("Spotify Connect", 17., INK).flex_1())
-                    .when(!devices.loading && devices.pending.is_none(), |s| {
-                        s.child(
-                            button(
-                                "refresh-devices",
-                                "reload",
-                                17.,
-                                SUB,
-                                Cmd::Open(Popup::Device),
-                                cx,
-                            )
-                            .debug_selector(|| "refresh-devices".into())
-                            .tooltip(|_, cx| cx.new(|_| Tip(tr::refresh())).into()),
-                        )
-                    })
-                    .child(button("close-connect", "close", 16., SUB, Cmd::Close, cx)),
-            )
-            .child(settings::divider().mb(px(5.)));
+                button("close-connect", "close", 16., SUB, Cmd::CloseDevices, cx)
+                    .debug_selector(|| "close-connect".into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::close_panel())).into()),
+            );
         let mut list = col()
             .id("outputs")
-            .max_h(px((height - self.footer_height() - 154.).min(380.)))
+            .min_h_0()
+            .flex_1()
+            .px(px(8.))
+            .pb(px(8.))
             .overflow_y_scroll();
         if devices.loading {
             for _ in 0..2 {
@@ -149,7 +123,14 @@ impl Spot {
             } else if devices.list.is_empty() {
                 list = list.child(settings::note(tr::no_devices()).p(px(12.)));
             }
-            for (i, d) in devices.list.iter().enumerate() {
+            // Keep the original index for Transfer even if the active device
+            // was returned in the middle of the list.
+            let indexed = devices.list.iter().enumerate();
+            for (i, d) in indexed
+                .clone()
+                .filter(|(_, d)| d.active)
+                .chain(indexed.filter(|(_, d)| !d.active))
+            {
                 let pending = devices.pending.as_ref() == Some(&d.id);
                 let color = if d.active {
                     GREEN
@@ -180,17 +161,18 @@ impl Spot {
                 };
                 let content = row()
                     .w_full()
-                    .h(px(58.))
-                    .px(px(12.))
-                    .gap(px(14.))
-                    .child(icon(d.icon(), 21., color))
+                    .h(px(if d.active { 76. } else { 56. }))
+                    .px(px(if d.active { 20. } else { 12. }))
+                    .gap(px(12.))
+                    .when(d.active, |s| s.bg(rgb(MENU)).rounded(px(8.)))
+                    .child(icon(d.icon(), 24., color))
                     .child(
                         col()
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.))
-                            .child(bold(d.name.clone(), 14., color))
-                            .child(label(subtitle, 12., SUB)),
+                            .child(label(d.name.clone(), 16., color))
+                            .child(label(subtitle, 13., SUB)),
                     )
                     .when(d.active, |s| s.child(icon("check", 16., GREEN)));
                 list = list.child(if d.restricted || devices.pending.is_some() {
@@ -202,17 +184,115 @@ impl Spot {
                         .child(content)
                         .into_any_element()
                 });
+                if d.active {
+                    list = list.child(div().flex_none().h(px(12.)));
+                }
             }
         }
-        menu = menu.child(list);
-        menu
+        panel(width)
+            .debug_selector(|| "connect-panel".into())
+            .child(header)
+            .child(list)
     }
 }
 
 impl Spot {
+    pub(super) fn sort_menu(&self, width: f32, height: f32, cx: &Cx) -> Stateful<Div> {
+        let prefs = &self.player.prefs.settings;
+        let sorts: Vec<_> = Sort::ALL
+            .into_iter()
+            .filter(|&sort| {
+                if sort == Sort::AddedBy {
+                    return self.has_contributors() && !prefs.hide_contributors;
+                }
+                if sort == Sort::Date && self.spotify_playlist() {
+                    return false;
+                }
+                sort.part().is_none()
+                    || (self.customizable()
+                        && prefs.columns.0.iter().any(|c| c.sort() == Some(sort)))
+            })
+            .collect();
+        let h = 16. + 32. * (sorts.len() + 4) as f32;
+        let top = (f32::from(self.anchor.y) + 22.)
+            .min(height - h - 8.)
+            .max(8.);
+        let right = (width - f32::from(self.anchor.x) - 86.).clamp(8., (width - 264.).max(8.));
+        let header = |text| {
+            row()
+                .h(px(32.))
+                .flex_none()
+                .pl(px(8.))
+                .child(bold(text, 11., SUB))
+        };
+        let mut menu = surface("sort-menu")
+            .min_w(px(172.))
+            .max_w(px(256.))
+            .right(px(right))
+            .top(px(top))
+            .max_h(px(height - 16.))
+            .overflow_y_scroll()
+            .child(header(tr::sort()));
+        for sort in sorts {
+            let on = sort == self.sort;
+            let color = if on { GREEN } else { INK };
+            menu = menu.child(
+                action(("sort-by", sort as usize), Cmd::Sort(sort), cx)
+                    .debug_selector(move || format!("sort-by-{sort:?}"))
+                    .h(px(32.))
+                    .flex_none()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .child(label(sort.name(), 14., color))
+                    .child(space())
+                    .when(on && sort != Sort::Custom, |s| {
+                        s.child(label(
+                            if sort.descending(self.desc) {
+                                "↓"
+                            } else {
+                                "↑"
+                            },
+                            14.,
+                            GREEN,
+                        ))
+                    })
+                    .when(on, |s| s.child(icon("check", 16., GREEN))),
+            );
+        }
+        menu = menu.child(header(tr::view_as()));
+        for (id, name, glyph, dense) in [
+            ("view-compact", tr::compact(), "compact", true),
+            ("view-list", tr::list_view(), "list", false),
+        ] {
+            let on = prefs.dense == dense;
+            let color = if on { GREEN } else { INK };
+            menu = menu.child(
+                action(id, if on { Cmd::Close } else { Cmd::Dense }, cx)
+                    .debug_selector(move || id.into())
+                    .h(px(32.))
+                    .flex_none()
+                    .px(px(12.))
+                    .gap(px(12.))
+                    .child(icon(glyph, 16., color))
+                    .child(label(name, 14., color))
+                    .child(space())
+                    .when(on, |s| s.child(icon("check", 16., GREEN))),
+            );
+        }
+        menu
+    }
+
     pub(super) fn column_menu(&self, width: f32, height: f32, cx: &Cx) -> Stateful<Div> {
         let w = 186.;
-        let h = 32. * mix::Column::ALL.len() as f32 + 40.;
+        let columns = mix::Column::ALL
+            .into_iter()
+            .filter(|c| match c {
+                mix::Column::Added => !self.spotify_playlist(),
+                mix::Column::AddedBy => self.has_contributors(),
+                _ => true,
+            })
+            .collect::<Vec<_>>();
+        let h = 32. * columns.len() as f32 + 40.;
         let x = (f32::from(self.anchor.x) - 16.).clamp(6., (width - w - 6.).max(6.));
         let y = f32::from(self.anchor.y);
         let top = if y + h + 18. <= height {
@@ -234,11 +314,12 @@ impl Spot {
                     .pt(px(6.))
                     .pl(px(9.)),
             );
-        for c in mix::Column::ALL {
-            if c == mix::Column::Added && self.spotify_playlist() {
-                continue;
-            }
-            let checked = self.player.prefs.settings.columns.0.contains(&c);
+        for c in columns {
+            let checked = if c == mix::Column::AddedBy {
+                !self.player.prefs.settings.hide_contributors
+            } else {
+                self.player.prefs.settings.columns.0.contains(&c)
+            };
             card = card.child(
                 action(c.name(), Cmd::ToggleColumn(c), cx)
                     .debug_selector(move || format!("toggle-{c:?}"))

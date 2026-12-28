@@ -15,16 +15,46 @@ pub struct Track {
     pub artist_id: String,
     pub artists: Vec<(String, String)>,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<bool>,
     pub artist: String,
     pub album: String,
     pub album_uri: String,
     pub art: usize,
     pub seconds: u32,
+    pub subsec_ms: u16,
     pub date: String,
     pub release_date: String,
 }
+
+impl Track {
+    // Keep playback and individual rows in seconds, but add the fractional
+    // parts before formatting a whole album or playlist.
+    pub fn with_duration_ms(ms: u64) -> Self {
+        let ms = ms.clamp(1_000, u64::from(u32::MAX) * 1_000);
+        Self {
+            seconds: (ms / 1_000) as u32,
+            subsec_ms: (ms % 1_000) as u16,
+            ..Default::default()
+        }
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        u64::from(self.seconds) * 1_000 + u64::from(self.subsec_ms)
+    }
+
+    pub fn display_duration(&self) -> String {
+        duration(
+            self.seconds
+                .saturating_add(u32::from(self.subsec_ms >= 500)),
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Playlist {
+    #[serde(skip)]
+    pub credits: crate::playlist::credits::Credits,
     #[serde(default)]
     pub uri: String,
     #[serde(default)]
@@ -35,11 +65,21 @@ pub struct Playlist {
     pub owner_id: String,
     #[serde(default)]
     pub collaborative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saves: Option<u64>,
     #[serde(default)]
     pub description: String,
     pub title: String,
     pub art: usize,
     pub tracks: Vec<Id>,
+}
+impl Playlist {
+    pub fn remove(&mut self, id: Id) {
+        self.credits.remove(&self.tracks, id);
+        self.tracks.retain(|&track| track != id);
+    }
 }
 #[derive(Deserialize)]
 pub struct Library {
@@ -78,6 +118,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub hidden_tracks: std::collections::HashMap<String, std::collections::HashSet<String>>,
     pub columns: crate::mix::Columns,
+    pub hide_contributors: bool,
     pub language: tr::Language,
     pub visualizer: crate::visualizer::Style,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -94,6 +135,8 @@ pub struct Settings {
     pub player_width: Option<u16>,
     pub library_sort: LibrarySort,
     pub library_view: LibraryView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded_library_view: Option<LibraryView>,
 }
 fn state_file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
@@ -153,18 +196,33 @@ pub enum Sort {
     Title,
     Artist,
     Album,
+    AddedBy,
     Duration,
     Bpm,
     Key,
     Released,
     Date,
 }
+// A missing value belongs at the bottom in either direction.
+// Stable comparisons also preserve playlist order inside tied groups.
+pub fn order<T: Copy, K: Ord>(ids: &mut [T], down: bool, key: impl Fn(T) -> Option<K>) {
+    if down {
+        ids.sort_by_cached_key(|&id| std::cmp::Reverse(key(id)))
+    } else {
+        ids.sort_by_cached_key(|&id| {
+            let k = key(id);
+            (k.is_none(), k)
+        })
+    }
+}
+
 impl Sort {
-    pub const ALL: [Sort; 9] = [
+    pub const ALL: [Sort; 10] = [
         Self::Custom,
         Self::Title,
         Self::Artist,
         Self::Album,
+        Self::AddedBy,
         Self::Date,
         Self::Duration,
         Self::Bpm,
@@ -192,6 +250,7 @@ impl Sort {
             Self::Released => tr::release_date(),
             Self::Duration => tr::duration(),
             Self::Date => tr::date_added(),
+            Self::AddedBy => tr::added_by(),
         }
     }
 }
@@ -353,6 +412,20 @@ impl Player {
             self.order.clear()
         }
     }
+    pub fn credits(&self, page: Page) -> Option<(&[Id], &crate::playlist::credits::Credits)> {
+        let (source, credits) = match page {
+            Page::List(i) => {
+                let list = self.prefs.playlists.get(i)?;
+                (&list.tracks, &list.credits)
+            }
+            Page::Media(n) => {
+                let entry = self.catalog.entries.get(n)?;
+                (&entry.data.ids, &entry.details.playlist.as_ref()?.credits)
+            }
+            _ => return None,
+        };
+        (!credits.is_empty()).then_some((source, credits))
+    }
     pub fn ids(&self, page: Page, query: &str, sort: Sort, desc: bool) -> Vec<Id> {
         let ids = match page {
             Page::List(i) => self.prefs.playlists[i].tracks.clone(),
@@ -374,18 +447,6 @@ impl Player {
                     .iter()
                     .any(|s| s.to_lowercase().contains(&term))
             })
-        }
-        // A missing value belongs at the bottom in either direction.
-        // Stable comparisons also preserve playlist order inside tied groups.
-        fn order<K: Ord>(ids: &mut [Id], down: bool, key: impl Fn(Id) -> Option<K>) {
-            if down {
-                ids.sort_by_cached_key(|&id| std::cmp::Reverse(key(id)))
-            } else {
-                ids.sort_by_cached_key(|&id| {
-                    let k = key(id);
-                    (k.is_none(), k)
-                })
-            }
         }
         let mix = &self.catalog.mix;
         let down = sort.descending(desc);
@@ -415,7 +476,8 @@ impl Player {
                 let number = key.strip_suffix(['A', 'B'])?.parse::<u8>().ok()?;
                 Some((number, key.ends_with('B')))
             }),
-            Sort::Custom => {}
+            // Per-occurrence keys are ordered alongside their playlist positions.
+            Sort::AddedBy | Sort::Custom => {}
         }
         ids
     }
@@ -536,6 +598,18 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn row_duration_rounds_without_changing_playback_or_old_cache_entries() {
+        let cached: Track = serde_json::from_str(r#"{"seconds":59}"#).unwrap();
+        assert_eq!(cached.duration_ms(), 59_000);
+        assert_eq!(cached.display_duration(), "0:59");
+        assert_eq!(Track::with_duration_ms(59_499).display_duration(), "0:59");
+        let song = Track::with_duration_ms(59_500);
+        assert_eq!(song.display_duration(), "1:00");
+        assert_eq!(song.seconds, 59);
+        assert_eq!(song.duration_ms(), 59_500);
+    }
+
     #[test]
     fn resume_and_queue() {
         let mut p = Player::demo();

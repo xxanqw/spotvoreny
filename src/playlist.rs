@@ -1,5 +1,6 @@
 //! Spotify supplies artwork and recommendation controls per playlist. Keep the
 //! original signals: display names are localized and are not stable identifiers.
+pub mod credits;
 use crate::{account::valid, catalog::Batch, metadata::plain_text};
 use anyhow::{Result, ensure};
 use librespot_core::{Session, SpotifyUri};
@@ -10,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Info {
+    #[serde(skip)]
+    pub credits: credits::Credits,
     pub spotify: bool,
     pub personalized: bool,
     pub total: usize,
@@ -126,6 +129,9 @@ pub async fn load(
     let mut batch = Batch::default();
     if offset == 0 {
         let (mut info, banner) = presentation(&raw);
+        if !info.spotify {
+            batch.contributors = credits::authors(&raw);
+        }
         info.active = signal
             .filter(|s| *s != "session-control-reset")
             .map(str::to_owned);
@@ -139,7 +145,13 @@ pub async fn load(
     let ids: Vec<_> = list.tracks().skip(offset).take(limit).cloned().collect();
     let end = offset + ids.len();
     batch.next = (end < list.tracks().len()).then_some(end);
-    batch.tracks = crate::discovery::tracks(session, ids).await;
+    batch.tracks = crate::discovery::map_tracks(session, ids, |i, track| {
+        if raw.owner_username() != "spotify" || raw.attributes.format() == "blend" {
+            batch.credits.push(credits::item(&raw, offset + i));
+        }
+        track
+    })
+    .await;
     ensure!(end == offset || !batch.tracks.is_empty());
     Ok(batch)
 }

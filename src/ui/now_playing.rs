@@ -118,6 +118,8 @@ impl Spot {
     pub(super) fn sync_canvas(&mut self, window: &Window, cx: &mut Cx) {
         let open = self.web.stage == Setup::Player
             && !self.queue
+            && !self.devices_open()
+            && (self.large || !self.now_collapsed)
             && !self.player.prefs.settings.disable_now_playing
             && !self.live.as_ref().is_some_and(|l| l.full_lyrics);
         if self.web.stage == Setup::Player
@@ -198,8 +200,10 @@ impl Spot {
         });
         let compact = (width * 1.37).min(h * 0.84);
         let full = width * 16. / 9.;
-        let fitted = full.min(h - 48.);
-        let height = compact + (fitted + 48. - compact) * reveal;
+        // Preserve the video bounds while expanding if the caption still fits.
+        let caption = (h - full).clamp(40., 48.);
+        let fitted = full.min(h - caption);
+        let height = compact + (fitted + caption - compact) * reveal;
         let m = &self.motion[Pane::Now as usize];
         let title = clickable(
             "side-album",
@@ -255,8 +259,14 @@ impl Spot {
                     button(
                         "save-current",
                         if liked { "saved" } else { "save" },
-                        19.,
-                        if liked { GREEN } else { INK },
+                        if width < 350. { 18. } else { 24. },
+                        if liked {
+                            GREEN
+                        } else if has_video {
+                            INK
+                        } else {
+                            SUB
+                        },
                         save_command(id, liked),
                         cx,
                     )
@@ -416,16 +426,43 @@ impl Spot {
                     .child(skeleton::line(0.7, 12.)),
             );
         }
+        let context = match p.source {
+            Page::Liked => Some(tr::liked_songs()),
+            Page::List(i) => p.prefs.playlists.get(i).map(|list| list.title.as_str()),
+            Page::Media(i) => p.catalog.entries.get(i).map(|e| e.item.name.as_str()),
+            _ => None,
+        }
+        .filter(|title| !title.is_empty() && p.dj_uri(p.source).is_none());
+        let hover = window.use_keyed_state("now-hover", cx, |_, _| false);
+        let reveal_controls = *hover.read(cx);
+        let caption = bold(context.unwrap_or(tr::now_playing()).to_owned(), 16., INK);
         let buttons = row()
             .absolute()
             .top(px(16.))
             .left(px(8.))
             .right(px(16.))
+            .h(px(32.))
+            .when(reveal_controls, |s| {
+                s.child(
+                    button("collapse-now", "hide-panel", 18., SUB, Cmd::CollapseNow, cx)
+                        .debug_selector(|| "collapse-now".into())
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr::close_panel())).into()),
+                )
+            })
             .child(
-                bold(tr::now_playing(), 15., INK)
-                    .pl(px(8.))
+                row()
+                    .pl(px(if reveal_controls { 4. } else { 8. }))
                     .flex_1()
-                    .min_w_0(),
+                    .min_w_0()
+                    .child(if context.is_some() {
+                        clickable("now-source", Cmd::Go(p.source), cx)
+                            .debug_selector(|| "now-source".into())
+                            .max_w_full()
+                            .child(caption.hover_underline(None))
+                            .into_any_element()
+                    } else {
+                        caption.into_any_element()
+                    }),
             )
             .when(valid, |el| {
                 el.child(
@@ -438,6 +475,7 @@ impl Spot {
                         cx,
                     )
                     .debug_selector(|| "now-options".into())
+                    .opacity(if reveal_controls { 1. } else { 0. })
                     .rounded_full()
                     .tooltip(|_, cx| cx.new(|_| Tip(tr::actions())).into()),
                 )
@@ -445,6 +483,7 @@ impl Spot {
             .child(
                 button("expand-now", "open-panel", 17., INK, Cmd::Large, cx)
                     .debug_selector(|| "expand-now".into())
+                    .opacity(if reveal_controls { 1. } else { 0. })
                     .rounded_full()
                     .tooltip(|_, cx| cx.new(|_| Tip(tr::expand())).into()),
             );
@@ -463,6 +502,13 @@ impl Spot {
                         }
                     });
                 }
+            })
+            .id("now-panel")
+            .on_hover(move |on, _, cx| {
+                hover.update(cx, |v, cx| {
+                    *v = *on;
+                    cx.notify();
+                })
             })
             .child(content)
             .when(has_video, |el| {

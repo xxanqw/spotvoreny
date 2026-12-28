@@ -148,11 +148,53 @@ pub fn track_count(n: usize) -> String {
             (_, 2..=4) => "треки",
             _ => "треків",
         },
-        Language::En | Language::EnGB if n == 1 => "track",
-        Language::En | Language::EnGB => "tracks",
+        Language::En | Language::EnGB if n == 1 => "song",
+        Language::En | Language::EnGB => "songs",
         _ => return format!("{} · {}", tracks(), grouped(n as u64)),
     };
     format!("{n} {noun}")
+}
+
+pub fn profile_followers(n: u64) -> String {
+    if matches!(current(), Language::En | Language::EnGB) && n == 1 {
+        "1 Follower".into()
+    } else {
+        follower_count(grouped(n))
+    }
+}
+
+pub fn playlist_saves(n: u64) -> String {
+    let noun = match current() {
+        Language::En | Language::EnGB if n == 1 => "save",
+        Language::Uk if !(11..=14).contains(&(n % 100)) && (1..=4).contains(&(n % 10)) => {
+            "збереження"
+        }
+        _ => saves(),
+    };
+    format!("{} {noun}", grouped(n))
+}
+
+pub fn artist_audience(n: u64) -> String {
+    // Keep the full count in the artist details. Only abbreviate the banner
+    // for locales with known compact units and decimal separators.
+    let short = match current() {
+        Language::En | Language::EnGB => Some(('.', "M")),
+        Language::Uk => Some((',', " млн")),
+        _ => None,
+    };
+    let number = if let Some((separator, suffix)) = short
+        && n >= 1_000_000
+    {
+        let tenths = n.saturating_add(50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}{suffix}", tenths / 10)
+        } else {
+            format!("{}{separator}{}{suffix}", tenths / 10, tenths % 10)
+        }
+    } else {
+        grouped(n)
+    };
+    artist_monthly(number)
 }
 
 fn calendar_date(value: &str, short: bool) -> String {
@@ -255,6 +297,19 @@ mod tests {
     }
 
     #[test]
+    fn artist_banner_and_playlist_saves_use_local_units() {
+        set(Language::En);
+        assert_eq!(artist_audience(28_563_110), "28.6M monthly listeners");
+        assert_eq!(artist_audience(1_999_900), "2M monthly listeners");
+        assert_eq!(artist_audience(999_999), "999,999 monthly listeners");
+        assert_eq!(playlist_saves(1), "1 save");
+        set(Language::Uk);
+        assert_eq!(artist_audience(5_621_000), "Слухачі за місяць · 5,6 млн");
+        assert_eq!(playlist_saves(22), "22 збереження");
+        assert_eq!(playlist_saves(112), "112 збережень");
+    }
+
+    #[test]
     fn language_round_trip_and_cache_partition() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.language, Language::Uk);
@@ -290,8 +345,8 @@ mod tests {
             en,
             (
                 "Home",
-                "1 track".into(),
-                "21 tracks".into(),
+                "1 song".into(),
+                "21 songs".into(),
                 "November 6, 2025".into()
             )
         );

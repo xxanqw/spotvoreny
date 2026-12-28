@@ -4,6 +4,8 @@ const FOLDED: f32 = 72.;
 const LIBRARY_MIN: f32 = 224.;
 const RIGHT_MIN: f32 = 238.;
 const CONTENT_MIN: f32 = 420.;
+const DEFAULT_SIDE: f32 = 375.;
+const AUTO_MIN: f32 = 280.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Edge {
@@ -22,14 +24,16 @@ pub(crate) struct PanelDrag {
 impl Spot {
     pub(super) fn panel_widths(&self, width: f32) -> (f32, f32, f32) {
         let prefs = &self.player.prefs.settings;
-        let right = self.queue || self.now_track.is_some() && !self.large;
+        let right = self.devices_open() || self.queue || self.now_track.is_some() && !self.large;
         let room = width - if right { 32. } else { 24. };
+        // Share the pressure of a narrow window between both side panes.
+        // Automatic folding must never overwrite a size set by dragging.
+        let auto = ((room - CONTENT_MIN) / 2.)
+            .floor()
+            .clamp(AUTO_MIN, DEFAULT_SIDE);
+        let preferred = if right { auto } else { DEFAULT_SIDE };
         let panel = if right {
-            let ideal = prefs
-                .player_width
-                .map(f32::from)
-                .unwrap_or_else(|| (width * 0.222).min(405.));
-            ideal.clamp(
+            prefs.player_width.map_or(auto, f32::from).clamp(
                 RIGHT_MIN,
                 (room - FOLDED - CONTENT_MIN).clamp(RIGHT_MIN, 560.),
             )
@@ -37,13 +41,18 @@ impl Spot {
             0.
         };
         let left_limit = room - panel - CONTENT_MIN;
-        let side = if prefs.folded || left_limit < LIBRARY_MIN {
+        let min = if prefs.library_width.is_some() {
+            LIBRARY_MIN
+        } else {
+            AUTO_MIN
+        };
+        let side = if prefs.folded || left_limit < min {
             FOLDED
         } else {
             prefs
                 .library_width
                 .map(f32::from)
-                .unwrap_or_else(|| (width * 0.225).min(384.))
+                .unwrap_or(preferred)
                 .clamp(LIBRARY_MIN, left_limit.min(600.))
         };
         (side, room - side - panel, panel)

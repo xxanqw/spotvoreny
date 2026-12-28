@@ -30,6 +30,7 @@ pub enum Request {
     Smart(u64, String),
     Tune(usize, Item, String),
     Mix(crate::mix::Request),
+    Contributors(Vec<String>),
     Connect(crate::connect::Job),
     Discover(Target, usize, Option<Item>),
     SaveItem(usize, Item, bool),
@@ -123,6 +124,7 @@ pub enum Reply {
     Smart(u64, Vec<Track>),
     Tuned(usize, String, Option<Batch>),
     Mix(crate::mix::Rows, bool),
+    Contributors(Vec<crate::playlist::credits::User>),
     Connect(crate::connect::Event),
     Preview(Target, Batch),
     Discover(Target, usize, Result<Batch, LoadError>),
@@ -135,7 +137,13 @@ pub enum Reply {
     Failure(String, Option<Collection>),
     LoginFailed(&'static str),
     Lists(usize, Vec<Playlist>),
-    Tracks(Collection, usize, Vec<Track>, bool),
+    Tracks(
+        Collection,
+        usize,
+        Vec<Track>,
+        Vec<crate::playlist::credits::Attribution>,
+        bool,
+    ),
     Recent {
         before: Option<i64>,
         tracks: Vec<Track>,
@@ -209,6 +217,7 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
     Some(Track {
         uri,
         title: string(&obj["name"]),
+        explicit: obj["explicit"].as_bool(),
         artist: items(&obj["artists"])
             .filter_map(|a| a["name"].as_str())
             .collect::<Vec<_>>()
@@ -239,19 +248,22 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
             .chars()
             .take(10)
             .collect(),
-        seconds: (obj["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1) as u32,
         release_date: string(&obj["album"]["release_date"]),
         art: 0,
+        ..Track::with_duration_ms(obj["duration_ms"].as_u64().unwrap_or_default())
     })
 }
 pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
     let id = v["id"].as_str().filter(|s| valid(s))?;
     Some(Playlist {
+        credits: Default::default(),
         title: string(&v["name"]),
         uri: format!("spotify:playlist:{id}"),
         owner: string(&v["owner"]["display_name"]),
         owner_id: string(&v["owner"]["id"]),
         collaborative: v["collaborative"].as_bool().unwrap_or_default(),
+        public: v["public"].as_bool(),
+        saves: v["followers"]["total"].as_u64(),
         description: crate::metadata::plain_text(v["description"].as_str().unwrap_or_default()),
         image: art(&v["images"]),
         art: 0,
@@ -677,6 +689,7 @@ impl Api {
             Request::Smart(key, _) => Some(Reply::Smart(*key, vec![])),
             Request::Tune(n, item, _) => Some(Reply::Tuned(*n, item.uri.clone(), None)),
             Request::Mix(_) => Some(Reply::Mix(vec![], false)),
+            Request::Contributors(_) => Some(Reply::Contributors(vec![])),
             Request::Discover(target, offset, _) => {
                 Some(Reply::Discover(*target, *offset, Err(LoadError::Access)))
             }
@@ -892,6 +905,11 @@ impl Api {
                 }
                 Reply::Tuned(n, item.uri, Some(data))
             }
+            Contributors(ids) => Reply::Contributors(
+                self.catalog
+                    .contributors(self.credentials.as_ref().context("missing session")?, ids)
+                    .await?,
+            ),
             Mix(mut job) => {
                 let store = self.cache().store.clone();
                 let mut rows = Vec::new();
@@ -1529,11 +1547,24 @@ mod tests {
         assert_eq!(profile_name(&json!({})), None);
     }
     #[test]
+    fn playlist_visibility_and_saves_require_metadata() {
+        let mut v = json!({"id":"6rqhFgbbKwnb9MLmUQDhG6","name":"Mood"});
+        let pl = playlist(&v).unwrap();
+        assert_eq!((pl.public, pl.saves), (None, None));
+        v["public"] = json!(true);
+        v["followers"] = json!({"total":2});
+        let pl = playlist(&v).unwrap();
+        assert_eq!((pl.public, pl.saves), (Some(true), Some(2)));
+    }
+
+    #[test]
     fn handles_both_playlist_formats() {
-        let t = json!({"name":"Song","uri":"spotify:track:6rqhFgbbKwnb9MLmUQDhG6","duration_ms":3333,"artists":[{"name":"Someone"}]});
+        let t = json!({"name":"Song","uri":"spotify:track:6rqhFgbbKwnb9MLmUQDhG6","duration_ms":3333,"artists":[{"name":"Someone"}],"explicit":true});
         for key in ["track", "item"] {
             let parsed = track(&json!({(key):t})).unwrap();
             assert_eq!(parsed.seconds, 3);
+            assert_eq!(parsed.duration_ms(), 3333);
+            assert_eq!(parsed.explicit, Some(true));
             assert_eq!(parsed.artist, "Someone")
         }
         assert!(track(&Value::Null).is_none());

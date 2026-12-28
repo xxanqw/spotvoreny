@@ -21,6 +21,7 @@ use crate::wire::mix::{AudioAttributes, ThreeBandWaveforms};
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub enum Column {
     Album,
+    AddedBy,
     Added,
     Bpm,
     Key,
@@ -29,8 +30,9 @@ pub enum Column {
     Duration,
 }
 impl Column {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Album,
+        Self::AddedBy,
         Self::Added,
         Self::Bpm,
         Self::Key,
@@ -42,6 +44,7 @@ impl Column {
         Some(match self {
             Self::Album => Sort::Album,
             Self::Added => Sort::Date,
+            Self::AddedBy => Sort::AddedBy,
             Self::Bpm => Sort::Bpm,
             Self::Key => Sort::Key,
             Self::Released => Sort::Released,

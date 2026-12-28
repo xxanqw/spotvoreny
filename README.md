@@ -4,6 +4,8 @@ An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Choose
 
 Browse your library, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles playback. An optional librespot connection adds Spotify metadata, lyrics, radio, and DJ.
 
+In a Spotify Blend, hover over a participant’s avatar to see whether Spotify linked them to the song or to the artist. In regular playlists, **Added by** appears only when at least two people have added tracks. Select the column heading to sort, or use the column menu to hide it.
+
 ## Install on Arch Linux
 
 ```sh

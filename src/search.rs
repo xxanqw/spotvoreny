@@ -149,11 +149,11 @@ impl Batch {
                 self.tracks.push(Track {
                     uri,
                     title: name,
+                    explicit: v["explicit"].as_bool(),
                     artist: v["show"]["name"].as_str().unwrap_or(tr::episode()).into(),
                     album: string(&v["release_date"]),
                     image: art(&v["images"]),
-                    seconds: (v["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1) as u32,
-                    ..Default::default()
+                    ..Track::with_duration_ms(v["duration_ms"].as_u64().unwrap_or_default())
                 });
                 return;
             }

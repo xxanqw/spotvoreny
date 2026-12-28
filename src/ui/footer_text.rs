@@ -41,9 +41,9 @@ impl Render for FooterText {
         }
         let elapsed = self.since.elapsed().as_secs_f32();
         let width = f32::from(window.viewport_size().width).max(760.);
-        let wide = width >= 1090.;
-        let side = (width - if wide { 48. } else { 28. } - 32. - (width * 0.38).min(660.)) / 2.;
-        let limit = ((width * 0.24 - 42.).min(side - 41.) - 12. - if wide { 56. } else { 46. })
+        let side = (width - 32. - player_controls_width(width)) * 0.5;
+        let cover = if width >= 900. { 56. } else { 48. };
+        let limit = ((width * 0.24 - 42.).min(side - 48.) - 16. - cover)
             .floor()
             .max(40.);
         let episode = t.uri.starts_with("spotify:episode:");
@@ -96,7 +96,7 @@ impl Render for FooterText {
         };
         let title = line(
             "now-album",
-            15.,
+            14.,
             INK,
             vec![(
                 &t.title,
@@ -121,7 +121,7 @@ impl Render for FooterText {
                 artists.push((name.as_str(), Some(Cmd::Visit(id, Destination::Artist(i)))));
             }
         }
-        let byline = line("now-artists", 13., SUB, artists);
+        let byline = line("now-artists", 12., SUB, artists);
         if widest > limit {
             window.request_animation_frame();
         }

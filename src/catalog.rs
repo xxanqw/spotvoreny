@@ -118,6 +118,10 @@ pub struct Batch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist: Option<Box<crate::playlist::Info>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<crate::playlist::credits::Attribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributors: Vec<crate::playlist::credits::User>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mix: crate::mix::Rows,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home: Vec<HomeSection>,
@@ -603,6 +607,7 @@ impl Catalog {
             data.next = data.next.filter(|&n| n > offset);
             return;
         }
+        let start = data.ids.len();
         data.ids.extend(tracks);
         if let Target::Detail(n) = target {
             let entry = &mut self.entries[n];
@@ -653,6 +658,12 @@ impl Catalog {
                         detail.artist_tab = tab;
                     }
                 }
+            }
+            if let Some(info) = entry.details.playlist.as_mut()
+                && batch.credits.len() == entry.data.ids.len() - start
+            {
+                info.credits.append(start, batch.credits);
+                info.credits.include_authors(&batch.contributors);
             }
         }
     }

@@ -12,31 +12,24 @@ pub(crate) enum SettingsTab {
     Keyboard,
 }
 
-const CARD: u32 = 0x1c1c1c;
 pub(super) fn card() -> Div {
-    col()
-        .flex_none()
-        .w_full()
-        .rounded(px(12.))
-        .bg(rgb(CARD))
-        .px(px(16.))
-        .py(px(4.))
+    col().flex_none().w_full()
 }
 
 fn section(title: &'static str, content: Div) -> Div {
     col()
         .w_full()
         .flex_none()
-        .gap(px(10.))
-        .child(bold(title, 18., INK))
+        .gap(px(6.))
+        .child(bold(title, 16., INK))
         .child(content)
 }
 
 fn setting_name(text: &'static str) -> Div {
     div()
-        .text_size(px(15.))
+        .text_size(px(14.))
         .line_height(px(20.))
-        .text_color(rgb(INK))
+        .text_color(rgb(SUB))
         .child(text)
 }
 
@@ -68,7 +61,7 @@ pub(super) fn action_button(
         .hover(|s| s.border_color(rgb(INK)).bg(rgb(0x2a2a2a)))
         .flex_none()
         .justify_center()
-        .child(bold(text, 13., INK))
+        .child(bold(text, 14., INK))
 }
 
 fn toggle(
@@ -87,8 +80,8 @@ fn toggle(
         })
         .w_full()
         .flex_none()
-        .gap(px(14.))
-        .py(px(14.))
+        .gap(px(24.))
+        .py(px(if description.is_empty() { 6. } else { 10. }))
         .child(
             col()
                 .flex_1()
@@ -102,14 +95,14 @@ fn toggle(
                 .flex_none()
                 .w(px(42.))
                 .h(px(24.))
-                .p(px(3.))
+                .p(px(2.))
                 .rounded_full()
-                .bg(rgb(if on { GREEN } else { 0x686868 }))
+                .bg(rgb(if on { GREEN } else { 0x535353 }))
                 .group_hover("switch-row", move |s| {
                     s.bg(rgb(if on { 0x36e77c } else { 0x878787 }))
                 })
                 .when(on, |s| s.justify_end())
-                .child(div().size(px(18.)).rounded_full().bg(rgb(SIDE))),
+                .child(div().size(px(20.)).rounded_full().bg(rgb(INK))),
         )
 }
 
@@ -139,7 +132,11 @@ fn connection(
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
-                .child(setting_name(title).font_weight(FontWeight::BOLD))
+                .child(
+                    setting_name(title)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(INK)),
+                )
                 .child(
                     row()
                         .gap(px(6.))
@@ -158,7 +155,7 @@ fn connection(
 
 impl Spot {
     pub(super) fn settings(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
-        let inset = ((width - 800.) * 0.5).max(if width < 600. { 16. } else { 28. });
+        let inset = ((width - 800.) * 0.5).max(if width < 480. { 20. } else { 32. });
         let inner = width - 2. * inset;
         let short = h < 480.;
         let items = [
@@ -215,14 +212,14 @@ impl Spot {
                     .flex_none()
                     .gap(px(8.))
                     .px(px(if small { 8. } else { 14. }))
-                    .h(px(if short { 32. } else { 36. }))
+                    .h(px(32.))
                     .rounded_full()
                     .bg(rgb(if selected { INK } else { LINE }))
                     .hover(move |s| s.bg(rgb(if selected { 0xeeeeee } else { 0x393939 })))
                     .when(icons || compact, |s| s.child(icon(glyph, 16., color)))
                     .when(!compact, |s| {
                         s.child(
-                            bold(title, if small { 12. } else { 13. }, color)
+                            label(title, if small { 13. } else { 14. }, color)
                                 .max_w(px((inner - 200.).max(60.))),
                         )
                     })
@@ -237,7 +234,7 @@ impl Spot {
                 col()
                     .flex_none()
                     .px(px(inset))
-                    .pt(px(if short { 10. } else { 22. }))
+                    .pt(px(if short { 10. } else { 30. }))
                     .pb(px(if short { 10. } else { 16. }))
                     .gap(px(if short { 6. } else { 14. }))
                     .child(
@@ -254,7 +251,7 @@ impl Spot {
                                     } else {
                                         tr::settings().into()
                                     },
-                                    if short { 23. } else { 30. },
+                                    if short { 24. } else { 32. },
                                     INK,
                                 )
                                 .min_w_0(),
@@ -514,7 +511,7 @@ impl Spot {
                 .child(
                     row()
                         .w_full()
-                        .py(px(9.))
+                        .py(px(4.))
                         .flex_wrap()
                         .gap(px(8.))
                         .justify_between()
@@ -522,7 +519,6 @@ impl Spot {
                         .child(setting_name(tr::language()))
                         .child(self.language_picker(cx)),
                 )
-                .child(divider())
                 .child(toggle(
                     "dense-setting",
                     tr::compact_list(),
@@ -531,7 +527,6 @@ impl Spot {
                     Cmd::Dense,
                     cx,
                 ))
-                .child(divider())
                 .child(toggle(
                     "fold-setting",
                     tr::collapse_library(),
@@ -540,7 +535,6 @@ impl Spot {
                     Cmd::Fold,
                     cx,
                 ))
-                .child(divider())
                 .child(toggle(
                     "scroll-setting",
                     tr::smooth_scrolling(),
@@ -566,7 +560,7 @@ impl Spot {
                     cx,
                 ))
                 .when(self.live.is_some(), |s| {
-                    s.child(divider()).child(toggle(
+                    s.child(toggle(
                         "canvas-setting",
                         "Spotify Canvas",
                         tr::canvas_hint(),
@@ -591,7 +585,6 @@ impl Spot {
                     Cmd::FollowLyrics,
                     cx,
                 ))
-                .child(divider())
                 .child(toggle(
                     "source-setting",
                     tr::lrclib(),

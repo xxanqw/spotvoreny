@@ -136,7 +136,7 @@ impl Store {
                 .strip_prefix("spotify:playlist:")
                 .filter(|id| valid(id))?;
             return (item.kind == Kind::Playlist)
-                .then(|| (format!("mix-v2-{id}-{offset}"), LIBRARY_TTL));
+                .then(|| (format!("mix-v3-{id}-{offset}"), LIBRARY_TTL));
         }
         if let Target::BrowseSection(_, _, section, lang) = target {
             return Some((
@@ -285,6 +285,8 @@ struct Saved {
     full_sync: u64,
     total: Option<usize>,
     tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    credits: Vec<crate::playlist::credits::Attribution>,
     lists: Vec<Playlist>,
     versions: HashMap<String, String>,
     revision: Option<String>,
@@ -302,7 +304,7 @@ impl Saved {
                 next: self.recent_before,
             }
         } else {
-            Reply::Tracks(c, 0, self.tracks, true)
+            Reply::Tracks(c, 0, self.tracks, self.credits, true)
         }
     }
     // Liked Songs is newest first. Reuse the tail only when Spotify's count
@@ -447,7 +449,11 @@ impl Cache {
             } else {
                 fresh(old.checked, time, ttl)
             };
-            if hit {
+            // Older caches predate per-entry authors. Keep them as a preview
+            // while fetching the missing data even on an unchanged snapshot.
+            let missing_credits =
+                matches!(c, Collection::List(_)) && old.credits.len() != old.tracks.len();
+            if hit && !missing_credits {
                 if *c == Collection::Library {
                     self.versions_at = old.checked;
                     self.versions = old.versions.clone();
@@ -456,13 +462,20 @@ impl Cache {
                 return Plan::Ready;
             }
             if *c == Collection::Liked {
-                let _ = events.send(Reply::Tracks(c.clone(), 0, old.tracks.clone(), true));
+                let _ = events.send(Reply::Tracks(
+                    c.clone(),
+                    0,
+                    old.tracks.clone(),
+                    vec![],
+                    true,
+                ));
                 load.old_likes = Some(old);
                 load.refreshing = true;
-            } else if *c == Collection::Recent
+            } else if missing_credits
+                || *c == Collection::Recent
                 || matches!(c, Collection::List(_)) && revision.is_none()
             {
-                if matches!(c, Collection::List(_)) && old.revision.is_some() {
+                if !missing_credits && matches!(c, Collection::List(_)) && old.revision.is_some() {
                     plan = Plan::CheckRevision;
                 }
                 // Never append older plays to a snapshot about to be replaced.
@@ -530,7 +543,14 @@ impl Cache {
                 }
             }
         } else {
-            p.data.tracks.extend(rows.iter().filter_map(track));
+            for row in rows {
+                if let Some(t) = track(row) {
+                    if matches!(c, Collection::List(_)) {
+                        p.data.credits.push(crate::playlist::credits::web(row));
+                    }
+                    p.data.tracks.push(t);
+                }
+            }
             if let Some(old) = p.old_likes.take()
                 && more
                 && p.data.tracks.len() == rows.len()
@@ -544,6 +564,7 @@ impl Cache {
                     c.clone(),
                     offset,
                     p.data.tracks[start..].to_vec(),
+                    p.data.credits.get(start..).unwrap_or_default().to_vec(),
                     false,
                 ));
             }
@@ -570,7 +591,12 @@ impl Cache {
             let _ = events.send(data.reply(c.clone()));
         } else {
             let last = data.tracks.split_off(start);
-            let _ = events.send(Reply::Tracks(c.clone(), offset, last, true));
+            let credits = if data.credits.is_empty() {
+                vec![]
+            } else {
+                data.credits.split_off(start)
+            };
+            let _ = events.send(Reply::Tracks(c.clone(), offset, last, credits, true));
         }
         Ok(None)
     }

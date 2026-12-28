@@ -38,6 +38,7 @@ enum LookupKind {
     Tune(String, String),
     Page(tr::Language, String, usize),
     Mix(crate::mix::Request),
+    Contributors(Vec<String>),
 }
 pub struct Worker {
     child: Child,
@@ -191,6 +192,16 @@ impl CatalogClient {
     ) -> Result<crate::mix::Rows> {
         Ok(self.lookup(credentials, LookupKind::Mix(job)).await?.mix)
     }
+    pub async fn contributors(
+        &self,
+        credentials: &Credentials,
+        ids: Vec<String>,
+    ) -> Result<Vec<crate::playlist::credits::User>> {
+        Ok(self
+            .lookup(credentials, LookupKind::Contributors(ids))
+            .await?
+            .contributors)
+    }
     async fn lookup(&self, credentials: &Credentials, kind: LookupKind) -> Result<Batch> {
         let tx = {
             let mut slot = self.0.lock().await;
@@ -317,6 +328,11 @@ pub fn run() -> Result<()> {
                                 .await
                             }
                             LookupKind::Mix(job) => crate::mix::fetch(&session, job).await,
+                            LookupKind::Contributors(ids) => Ok(Batch {
+                                contributors: crate::playlist::credits::profiles(&session, ids)
+                                    .await,
+                                ..Default::default()
+                            }),
                         }
                     })
                     .await

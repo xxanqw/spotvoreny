@@ -330,8 +330,8 @@ fn dominant(photo: &gpui::RenderImage) -> Option<u32> {
     let size = photo.size(0);
     let (w, h) = (usize::from(size.width), usize::from(size.height));
     let bytes = photo.as_bytes(0)?;
-    // Quantize a bounded grid of BGRA samples. Give saturated areas more
-    // weight than neutral margins, white lettering and black backgrounds.
+    // Sample a bounded BGRA grid. A small colorful subject near the center
+    // should survive a large neutral backdrop or border.
     let mut bins = [[0u32; 5]; 512];
     for y in (0..h).step_by(h.div_ceil(48).max(1)) {
         for x in (0..w).step_by(w.div_ceil(48).max(1)) {
@@ -343,7 +343,8 @@ fn dominant(photo: &gpui::RenderImage) -> Option<u32> {
             let peak = r.max(g).max(b);
             let chroma = peak - r.min(g).min(b);
             let bin = &mut bins[((r >> 5) * 64 + (g >> 5) * 8 + (b >> 5)) as usize];
-            bin[0] += 1 + chroma * 2 + peak.min(255 - peak) / 4;
+            let center = x.abs_diff(w / 2) < w / 4 && y.abs_diff(h / 2) < h / 4;
+            bin[0] += (chroma + 20).pow(2) * if center { 2 } else { 1 };
             bin[1] += 1;
             bin[2] += r;
             bin[3] += g;
@@ -353,15 +354,35 @@ fn dominant(photo: &gpui::RenderImage) -> Option<u32> {
     let &[_, n, r, g, b] = bins.iter().max_by_key(|v| v[0]).filter(|v| v[1] > 0)?;
     let [r, g, b] = [r, g, b].map(|v| v as f32 / n as f32);
     let luma = 0.213 * r + 0.715 * g + 0.072 * b;
-    let scale = (110. / luma.max(1.))
-        .min(1.35)
-        .min(196. / r.max(g).max(b).max(1.));
-    let [r, g, b] = [r, g, b].map(|v| (v * scale).max(28.) as u32);
+    // Limit bright covers without lifting dark colors or tinting pure hues.
+    let peak = r.max(g).max(b);
+    let chroma = peak - r.min(g).min(b);
+    let scale = ((138. + chroma * 0.2) / luma.max(1.))
+        .min(1.)
+        .min(222. / peak.max(1.));
+    let [r, g, b] = [r, g, b].map(|v| (v * scale).round() as u32);
     Some((r << 24) | (g << 16) | (b << 8) | 255)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cover_color_keeps_dark_hues_and_finds_a_vivid_subject() {
+        let tone = |edge, center| {
+            let photo = image::RgbaImage::from_fn(96, 96, |x, y| {
+                image::Rgba(if (36..60).contains(&x) && (36..60).contains(&y) {
+                    center
+                } else {
+                    edge
+                })
+            });
+            super::dominant(&gpui::RenderImage::new([image::Frame::new(photo)])).unwrap()
+        };
+        assert_eq!(tone([104, 24, 0, 255], [104, 24, 0, 255]), 0x001868ff);
+        let [r, g, b, _] = tone([88, 112, 92, 255], [240, 207, 82, 255]).to_be_bytes();
+        assert!(r < 90 && g > 155 && b > g);
+    }
+
     #[test]
     fn browse_cover_is_rotated_clockwise_with_soft_edges_and_no_clipping() {
         let source = image::RgbaImage::from_fn(160, 144, |x, _| {

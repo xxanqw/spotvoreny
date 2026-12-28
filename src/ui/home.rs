@@ -2,6 +2,50 @@ use super::*;
 use catalog::PageData;
 use discover::{Grid, picture};
 use std::collections::HashSet;
+use std::time::Instant;
+
+pub(super) struct Tint {
+    from: u32,
+    to: u32,
+    start: Instant,
+}
+
+impl Tint {
+    // Retarget from the color on screen when crossing several shortcuts.
+    fn frame(slot: &mut Option<Self>, color: u32, now: Instant) -> (u32, bool) {
+        let state = slot.get_or_insert(Self {
+            from: color,
+            to: color,
+            start: now,
+        });
+        let t = (now.saturating_duration_since(state.start).as_secs_f32() / 0.4).min(1.);
+        let current = if t >= 1. || state.from == state.to {
+            state.to
+        } else {
+            u32::from(rgba(state.from).blend(Rgba {
+                a: t * (2. - t),
+                ..rgba(state.to)
+            }))
+        };
+        if color != state.to {
+            *state = Self {
+                from: current,
+                to: color,
+                start: now,
+            };
+        }
+        (current, current != color)
+    }
+}
+
+// The server supplies a localized heading including the display name. Keep
+// that wording, and only split it at a complete name on the end of the line.
+fn personal_title<'a>(heading: &'a str, profile: &'a str) -> Option<(&'a str, &'a str)> {
+    let profile = profile.trim();
+    let prefix = heading.trim().strip_suffix(profile)?;
+    (!profile.is_empty() && prefix.ends_with(char::is_whitespace) && !prefix.trim().is_empty())
+        .then(|| (prefix.trim_end(), profile))
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(crate) enum HomeFilter {
@@ -23,6 +67,14 @@ impl HomeFilter {
 }
 
 impl Spot {
+    pub(super) fn home_heading(&self, row: usize) -> Option<(&str, &str)> {
+        if self.page != Page::Home || row < 10 {
+            return None;
+        }
+        let title = &self.player.catalog.sections[row - 10].0;
+        personal_title(title, &self.live.as_ref()?.profile)
+    }
+
     fn shortcuts(&self, count: usize) -> Vec<Page> {
         let c = &self.player.catalog;
         let mut pages = Vec::with_capacity(count);
@@ -69,9 +121,11 @@ impl Spot {
 
     pub(super) fn home(&mut self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         use HomeFilter::*;
-        let cols = if width >= 700. { 4 } else { 2 };
+        let cols = if width >= 784. { 4 } else { 2 };
         let compact = cols == 2 && h < 400.;
-        let height = if compact { 40. } else { 50. };
+        let inset = if width < 440. { 24. } else { 40. };
+        let header = if compact { 54. } else { 68. };
+        let height = if compact { 36. } else { 48. };
         let step = height + 8.;
         let order = self.shortcuts(8);
         let quick = if self.player.catalog.home.busy && order.is_empty() && self.home_filter == All
@@ -80,9 +134,12 @@ impl Spot {
         } else {
             order.len()
         };
-        let top = 72. + quick.div_ceil(cols) as f32 * step;
+        let top = header
+            + quick.div_ceil(cols) as f32 * step
+            + if compact || quick == 0 { 8. } else { 22. };
         let setup = self.live.as_ref().is_some_and(|l| !l.metadata_ready);
-        let grid = Grid::new(width);
+        let grid = Grid::home(width, inset, false);
+        let expanded_grid = Grid::home(width, inset, true);
         let p = &self.player;
         let catalog = &p.catalog;
         let rows = self.home_rows();
@@ -94,9 +151,12 @@ impl Spot {
         let mut layout = Vec::new();
         let mut cursor = top + if setup { 92. } else { 0. };
         for (r, data) in rows {
+            if self.home_heading(r).is_some() {
+                cursor += 22.;
+            }
             let expanded = self.expanded_shelf == Some(r);
             let height = if expanded {
-                grid.shelf_height(self.home_cards(data).count(), data)
+                expanded_grid.shelf_height(self.home_cards(data).count(), data)
             } else {
                 grid.height
             };
@@ -107,14 +167,14 @@ impl Spot {
         if empty && !setup {
             cursor += 120.;
         }
-        let tile_width = (width - 64.) / 2.;
+        let tile_width = (width - inset * 2. - 16.) / 2.;
         let tile_step = (tile_width * 1.24).clamp(285., 570.) + 42.;
         let tile_top = cursor;
         let end = tile_top + tiles.len().div_ceil(2) as f32 * tile_step;
         self.motion[0].constrain(end + 20., h);
         let y = self.motion[0].y;
         let mut v = viewport(Pane::Main, h, cx).debug_selector(|| "home-feed".into());
-        if y < top + 195. {
+        if y < 264. {
             let selected = match self.play_motion.target.get() {
                 Some(Slot::Shortcut(i)) => order.get(i),
                 _ => order.first(),
@@ -132,17 +192,25 @@ impl Spot {
                     Page::Liked => Some(0x413782ff),
                     _ => None,
                 })
-                .unwrap_or(0x304966ff);
-            v = v.child(at(-y, top + 195.).child(gradient(180., tone, 0x121212ff)));
+                .unwrap_or(0x333333ff);
+            let (tone, moving) = Tint::frame(&mut self.play_motion.tint, tone, Instant::now());
+            if moving {
+                window.request_animation_frame();
+            }
+            v = v.child(
+                at(-y, 264.)
+                    .child(gradient(180., tone, 0x121212ff))
+                    .opacity(0.4),
+            );
         }
-        let w = (width - 40.) / cols as f32;
+        let w = (width - 2. * inset + 8.) / cols as f32;
         if y < top {
             for i in order.len()..quick {
                 v = v.child(
                     row()
                         .absolute()
-                        .left(px(24. + (i % cols) as f32 * w))
-                        .top(px(60. - y + (i / cols) as f32 * step))
+                        .left(px(inset + (i % cols) as f32 * w))
+                        .top(px(header - y + (i / cols) as f32 * step))
                         .h(px(height))
                         .w(px(w - 8.))
                         .rounded(px(6.))
@@ -168,18 +236,19 @@ impl Spot {
                     )
                     .debug_selector(|| format!("shortcut-{i}"))
                     .absolute()
-                    .left(px(24. + (i % cols) as f32 * w))
-                    .top(px(60. - y + (i / cols) as f32 * step))
-                    .bg(rgba(0xffffff18))
+                    .left(px(inset + (i % cols) as f32 * w))
+                    .top(px(header - y + (i / cols) as f32 * step))
+                    .rounded(px(4.))
+                    .bg(rgba(0xffffff17))
                     .hover(|e| e.bg(rgba(0xffffff32)))
                     .h(px(height))
                     .w(px(w - 8.))
                     .overflow_hidden()
-                    .gap(px(10.))
-                    .pr(px(10.))
+                    .gap(px(8.))
+                    .pr(px(8.))
                     .child(cover)
                     .child(
-                        bold(title, 13., INK)
+                        bold(title, 14., INK)
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal()
@@ -189,7 +258,7 @@ impl Spot {
                     .when(playable && amount > 0., |s| {
                         s.child(
                             card_play(slot, amount, page, None, p, cx)
-                                .bottom(px((height - 38.) * 0.5 - (1. - amount) * 6.)),
+                                .bottom(px((height - 32.) * 0.5 - (1. - amount) * 6.)),
                         )
                     }),
                 );
@@ -198,7 +267,7 @@ impl Spot {
 
         if setup && y < top + 92. {
             v = v.child(
-                at(top - y, 76.).px(px(24.)).child(
+                at(top - y, 76.).px(px(inset)).child(
                     row()
                         .size_full()
                         .gap(px(10.))
@@ -231,7 +300,7 @@ impl Spot {
             };
             v = v.child(
                 at(tile_top - y - 120., 96.)
-                    .px(px(24.))
+                    .px(px(inset))
                     .child(if catalog.home.busy {
                         skeleton::line(0.65, 20.).debug_selector(|| "loading-home".into())
                     } else if let Some(error) = catalog.home.error {
@@ -259,10 +328,15 @@ impl Spot {
         }
         for (r, offset, height) in layout {
             let pos = offset - y;
-            if pos >= h || pos + height <= 0. {
+            if pos >= h + 22. || pos + height <= 0. {
                 continue;
             }
-            v = v.child(self.shelf(&grid, pos, r, &catalog.sections[r - 10].1, h, cx));
+            let cards = if self.expanded_shelf == Some(r) {
+                &expanded_grid
+            } else {
+                &grid
+            };
+            v = v.child(self.shelf(cards, pos, r, &catalog.sections[r - 10].1, h, cx));
         }
         let rows = scroll::visible(tile_top - y, h, tile_step, tiles.len().div_ceil(2));
         for row in rows {
@@ -271,7 +345,7 @@ impl Spot {
                 let Some(&(heading, n)) = tiles.get(i) else {
                     break;
                 };
-                let left = 24. + col as f32 * (tile_width + 16.);
+                let left = inset + col as f32 * (tile_width + 16.);
                 let top = tile_top - y + row as f32 * tile_step;
                 v = v
                     .child(
@@ -289,7 +363,7 @@ impl Spot {
                     );
             }
         }
-        let mut filters = row().gap(px(7.)).px(px(24.));
+        let mut filters = row().gap(px(8.)).px(px(inset));
         for (id, name, tab) in [
             ("home-all", tr::all(), All),
             ("home-music", tr::music(), Music),
@@ -299,13 +373,14 @@ impl Spot {
             filters = filters.child(
                 pill(id, name, self.home_filter == tab, Cmd::HomeFilter(tab), cx)
                     .debug_selector(move || id.into())
+                    .when(self.home_filter != tab, |s| s.bg(rgba(0xffffff1a)))
                     .when(width < 475., |s| s.px(px(9.))),
             );
         }
 
-        let header = at(0., 60.)
+        let header = at(0., header)
             .block_mouse_except_scroll()
-            .pt(px(14.))
+            .pt(px(if compact { 11. } else { 20. }))
             .when(y > 0., |s| {
                 s.bg(rgba(0x12121200 | (255. * (y / 24.).min(1.)) as u32))
             })
@@ -394,6 +469,79 @@ impl Spot {
 mod tests {
     use super::{Page, PageData, Player, Spot};
     use gpui::{Modifiers, TestAppContext, px, size};
+
+    #[test]
+    fn shortcut_tint_reverses_without_flashing_and_stops() {
+        let mut state = None;
+        let now = std::time::Instant::now();
+        let mut frame = |color, ms| {
+            super::Tint::frame(
+                &mut state,
+                color,
+                now + std::time::Duration::from_millis(ms),
+            )
+        };
+        let (red, blue) = (0xff0000ff, 0x0000ffff);
+        assert_eq!(frame(red, 0), (red, false));
+        assert_eq!(frame(blue, 10), (red, true));
+        let mid = frame(blue, 210);
+        assert_ne!(mid.0, red);
+        assert_ne!(mid.0, blue);
+        assert_eq!(mid.0 & 255, 255);
+        assert_eq!(frame(red, 210), mid);
+        assert_eq!(frame(red, 611), (red, false));
+    }
+
+    #[test]
+    fn personal_heading_keeps_the_localized_prefix_and_multiword_name() {
+        assert_eq!(
+            super::personal_title("Спеціально для Ліна К.", "Ліна К."),
+            Some(("Спеціально для", "Ліна К."))
+        );
+        assert_eq!(
+            super::personal_title("Made For Alex", "Alex"),
+            Some(("Made For", "Alex"))
+        );
+        assert_eq!(super::personal_title("Daily Mix", "ix"), None);
+        assert_eq!(super::personal_title("New releases", ""), None);
+        assert_eq!(super::personal_title("An artist", "An artist"), None);
+    }
+
+    #[gpui::test]
+    fn home_keeps_fixed_covers_and_previews_the_next_card(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut s = Spot::new(w, cx, Player::demo());
+            s.page = Page::Home;
+            s.player.prefs.settings.instant_scroll = true;
+            s
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        let feed = cx.debug_bounds("home-feed").unwrap();
+        let first = cx.debug_bounds("card-10-0").unwrap();
+        let fourth = cx.debug_bounds("card-10-3").unwrap();
+        assert_eq!(first.size.width, px(178.));
+        assert_eq!(first.left() + px(12.), feed.left() + px(40.));
+        assert!(fourth.left() < feed.right() && fourth.right() > feed.right());
+        let first_shortcut = cx.debug_bounds("shortcut-0").unwrap();
+        let third = cx.debug_bounds("shortcut-2").unwrap();
+        assert_eq!(third.top() - first_shortcut.top(), px(56.));
+        let heading = cx.debug_bounds("shelf-title-10").unwrap();
+        cx.simulate_click(heading.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(spot.read_with(cx, |s, _| s.expanded_shelf), Some(10));
+        cx.simulate_click(heading.center(), Modifiers::default());
+        cx.simulate_resize(size(px(1780.), px(900.)));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("card-10-0").unwrap().size.width,
+            first.size.width
+        );
+        assert_eq!(
+            cx.debug_bounds("shortcut-2").unwrap().top(),
+            first_shortcut.top()
+        );
+    }
 
     #[gpui::test]
     fn home_keeps_real_recommendations_in_pairs(cx: &mut TestAppContext) {

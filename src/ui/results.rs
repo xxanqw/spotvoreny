@@ -15,7 +15,8 @@ impl Spot {
         window: &mut Window,
         cx: &mut Cx,
     ) -> Div {
-        let grid = Grid::new(width);
+        let grid = Grid::search(width);
+        let pad = content_inset(width);
         if self.find.term.is_empty() {
             return panel(width).child(self.search_landing(&grid, h, cx));
         }
@@ -69,11 +70,21 @@ impl Spot {
         let mut line = row().gap(px(FILTER_GAP)).flex_none();
         let mut ends = Vec::new();
         let mut used = 0.;
-        for tab in std::iter::once(Tab::All).chain(Tab::CATEGORIES) {
+        let chip_padding = if width < 500. { 8. } else { 12. };
+        for tab in [
+            Tab::All,
+            Tab::Tracks,
+            Tab::Artists,
+            Tab::Playlists,
+            Tab::Albums,
+            Tab::Shows,
+            Tab::Episodes,
+            Tab::Books,
+        ] {
             if tab != Tab::All && self.find.ids(tab).is_empty() {
                 continue;
             }
-            let size = text_width(tab.label(), 13., window).ceil() + 26.;
+            let size = text_width(tab.label(), 14., window).ceil() + chip_padding * 2.;
             line = line.child(
                 pill(
                     ("search-tab", tab as usize),
@@ -84,7 +95,7 @@ impl Spot {
                 )
                 .debug_selector(move || format!("search-{tab:?}"))
                 .w(px(size))
-                .px(px(10.))
+                .px(px(chip_padding - 2.))
                 .justify_center()
                 .flex_none(),
             );
@@ -93,11 +104,11 @@ impl Spot {
             used += FILTER_GAP;
         }
         let h = (h - 64.).max(0.);
-        let filters = row().h(px(64.)).flex_none().px(px(16.)).child(chip_strip(
+        let filters = row().h(px(64.)).flex_none().px(px(pad)).child(chip_strip(
             line,
             &ends,
             &mut self.controls_motion,
-            width - 32.,
+            width - 2. * pad,
             true,
             cx,
         ));
@@ -112,12 +123,12 @@ impl Spot {
             } else {
                 56.
             };
-            let step = grid.d + 90.;
+            let step = grid.d + 100.;
             let rows = ids.len().div_ceil(grid.columns);
             let end = if tab.songs() {
-                51. + ids.len() as f32 * stride
+                TRACK_HEADER + ids.len() as f32 * stride
             } else {
-                rows as f32 * step
+                24. + rows as f32 * step
             };
             let m = &mut self.motion[0];
             m.constrain(end + if self.find.more() { 76. } else { 18. }, h);
@@ -126,7 +137,7 @@ impl Spot {
                 && let Some(i) = self.selected
             {
                 m.show();
-                m.jump(51. + (i as f32 + 0.5) * stride - h * 0.55);
+                m.jump(TRACK_HEADER + (i as f32 + 0.5) * stride - h * 0.55);
             }
             let y = m.y;
             let ahead = if tab.songs() { stride * 3. } else { step };
@@ -134,8 +145,8 @@ impl Spot {
             if tab.songs() {
                 v = v.child(self.table(width, h, -y, stride, window, cx));
             } else {
-                for r in scroll::visible(-y, h, step, rows) {
-                    v = v.child(self.search_cards(&grid, tab, r, r as f32 * step - y, cx));
+                for r in scroll::visible(24. - y, h, step, rows) {
+                    v = v.child(self.search_cards(&grid, tab, r, 24. + r as f32 * step - y, cx));
                 }
             }
             if self.find.more() && end - y < h {
@@ -171,24 +182,24 @@ impl Spot {
     }
 
     pub(super) fn recent_dropdown(&self, width: f32, height: f32, cx: &Cx) -> Div {
-        let w = (width * 0.358).min(490.);
+        let w = search_width(width);
         // The home button sits to the left of the centered search group.
-        let left = (width - w) * 0.5 + 27.;
+        let left = (width - w + NAV_BUTTON + NAV_GAP) * 0.5;
         let typing = !self.search.read(cx).content.trim().is_empty();
         let mut menu = col()
             .id("search-history")
             .debug_selector(|| "search-history".into())
             .absolute()
-            .top(px(BAR))
+            .top(px(BAR - 4.))
             .left(px(left))
             .w(px(w))
-            .max_h(px((height - BAR - 8.).min(428.)))
+            .max_h(px((height - BAR - 4.).min(398.)))
             .overflow_y_scroll()
             .p(px(8.))
             .occlude()
             .rounded(px(8.))
             .shadow_lg()
-            .bg(rgb(0x2d2d2d));
+            .bg(rgb(0x292929));
         if typing {
             let hint = |key: &'static str| {
                 label(key, 12., SUB)
@@ -200,12 +211,13 @@ impl Spot {
             menu = menu
                 .child(
                     row()
-                        .h(px(26.))
-                        .px(px(6.))
-                        .gap(px(6.))
+                        .h(px(20.))
+                        .px(px(4.))
+                        .gap(px(8.))
                         .flex_none()
                         .child(hint("↑"))
                         .child(hint("↓"))
+                        .child(label(tr::navigation(), 12., SUB).min_w_0())
                         .child(space())
                         .child(hint("Enter"))
                         .child(label(tr::search(), 12., SUB)),
@@ -213,7 +225,7 @@ impl Spot {
                 .child(
                     action("submit-search", Cmd::SearchSubmit, cx)
                         .debug_selector(|| "submit-search".into())
-                        .h(px(54.))
+                        .h(px(56.))
                         .flex_none()
                         .px(px(8.))
                         .gap(px(12.))
@@ -354,8 +366,8 @@ impl Spot {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(label(title, 15., INK).w_full())
-                    .child(label(caption, 13., SUB).w_full()),
+                    .child(label(title, 16., INK).w_full())
+                    .child(label(caption, 14., SUB).w_full()),
             )
     }
 
@@ -474,7 +486,14 @@ impl Spot {
         let stride = g.d + 86.;
         let rows = count.div_ceil(g.columns);
         let end = 56. + rows as f32 * stride;
-        let top = if count == 0 { 0. } else { end + 68. };
+        let inline_clear = h < 56. + stride + 46.;
+        let top = if count == 0 {
+            0.
+        } else if inline_clear {
+            end + 20.
+        } else {
+            end + 68.
+        };
         let recent = !self.player.recent.is_empty();
         let m = &mut self.motion[0];
         m.constrain(top + if recent { g.height + 16. } else { 0. }, h);
@@ -483,8 +502,22 @@ impl Spot {
         if count > 0 {
             v = v.child(
                 at(18. - y, 34.)
-                    .px(px(24.))
-                    .child(bold(tr::recent_searches(), 23., INK)),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(g.inset - 12.))
+                    .child(
+                        bold(
+                            tr::recent_searches(),
+                            if inline_clear { 18. } else { 23. },
+                            INK,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .when(inline_clear, |s| {
+                        s.child(clear_searches(cx).max_w(relative(0.5)))
+                    }),
             );
             for r in scroll::visible(56. - y, h, stride, rows) {
                 let start = r * g.columns;
@@ -492,20 +525,22 @@ impl Spot {
                     at(56. + r as f32 * stride - y, stride)
                         .flex()
                         .items_start()
-                        .px(px(12.))
+                        .px(px(g.inset - 12.))
                         .children(
                             (start..(start + g.columns).min(count))
                                 .map(|i| self.recent_card(i, g, cx)),
                         ),
                 );
             }
-            v = v.child(
-                at(end - y, 46.)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(clear_searches(cx)),
-            );
+            if !inline_clear {
+                v = v.child(
+                    at(end - y, 46.)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(clear_searches(cx)),
+                );
+            }
         }
         if recent {
             v = v.child(self.shelf(g, top + 12. - y, 3, &self.player.catalog.recent, h, cx));
@@ -525,7 +560,7 @@ impl Spot {
     }
 
     fn search_cards(&self, g: &Grid, tab: Tab, r: usize, y: f32, cx: &Cx) -> Div {
-        let mut cards = at(y, g.d + 88.).flex().px(px(12.)).items_start();
+        let mut cards = at(y, g.d + 100.).flex().px(px(g.inset - 12.)).items_start();
         for (i, &id) in self
             .find
             .ids(tab)
@@ -550,25 +585,45 @@ impl Spot {
     ) -> Div {
         let has_tracks = !self.rows.is_empty();
         let compact = width < 800.;
+        let pad = content_inset(width);
         let split = has_tracks && !compact;
         let card_height = if compact { COMPACT_CARD } else { TOP };
         let row_height = if compact { COMPACT_ROW } else { ROW };
         let left = if split {
             ((width - 64.) * 0.41).floor()
         } else {
-            width - 32.
+            width - pad * 2.
         };
-        let tracks_y = if split { 0. } else { card_height + 24. };
-        let top = if !has_tracks || split {
-            card_height
-        } else {
-            tracks_y + 44. + row_height * self.rows.len().min(4) as f32
-        };
+        // A compact artist result gets a small playlist strip ahead of songs.
+        // Use the returned playlists and their order, even while paging.
+        let playlists =
+            (compact && best.0 == Tab::Artists && self.find.ids(Tab::Playlists).len() >= 3)
+                .then(|| Grid::search_playlists(width));
         let mut sections = Vec::new();
+        let tracks_y = if let Some(grid) = &playlists {
+            let start = card_height + 36.;
+            sections.push((Tab::Playlists, start, grid.height));
+            start + grid.height
+        } else if split {
+            0.
+        } else {
+            card_height + 24.
+        };
+        let top = if split {
+            card_height
+        } else if !has_tracks {
+            tracks_y - 24.
+        } else {
+            let heading = if playlists.is_some() { 0. } else { 44. };
+            tracks_y + heading + row_height * self.rows.len().min(4) as f32
+        };
         let mut end = top + 24.;
         for tab in Tab::CATEGORIES {
             let ids = self.find.ids(tab);
-            if tab == Tab::Tracks || ids.is_empty() {
+            if tab == Tab::Tracks
+                || ids.is_empty()
+                || (tab == Tab::Playlists && playlists.is_some())
+            {
                 continue;
             }
             let extent = if tab == Tab::Episodes {
@@ -584,7 +639,7 @@ impl Spot {
         if y < card_height {
             v = v.child(
                 at(-y, card_height)
-                    .left(px(if compact { 16. } else { 24. }))
+                    .left(px(if compact { pad } else { 24. }))
                     .w(px(left))
                     .when(!compact, |s| s.child(bold(tr::top_result(), 23., INK)))
                     .child(
@@ -597,12 +652,12 @@ impl Spot {
             );
         }
         if has_tracks && y < top && tracks_y - y < h {
-            let x = if split { left + 48. } else { 16. };
+            let x = if split { left + 48. } else { pad };
             v = v.child(
                 at(tracks_y - y, top - tracks_y)
                     .left(px(x))
-                    .w(px(width - x - if compact { 16. } else { 24. }))
-                    .child(self.song_preview(Tab::Tracks, compact, cx)),
+                    .w(px(width - x - if compact { pad } else { 24. }))
+                    .child(self.song_preview(Tab::Tracks, compact, playlists.is_none(), cx)),
             );
         }
         for (tab, start, extent) in sections {
@@ -614,10 +669,15 @@ impl Spot {
                 v.child(
                     at(start, extent)
                         .px(px(24.))
-                        .child(self.song_preview(tab, compact, cx)),
+                        .child(self.song_preview(tab, compact, true, cx)),
                 )
             } else {
                 let ids = self.find.ids(tab);
+                let g = if tab == Tab::Playlists {
+                    playlists.as_ref().unwrap_or(g)
+                } else {
+                    g
+                };
                 let strip = strip::CardStrip::new(
                     &self.find.strips[tab as usize],
                     g,
@@ -627,13 +687,13 @@ impl Spot {
                 if start + 36. + g.d / 2. < h && strip.near_end() {
                     self.prefetch_search(tab, cx);
                 }
-                let mut head = strip.controls(section_heading(tab, cx).gap(px(5.)), cx);
+                let mut head = section_heading(tab, cx).gap(px(5.));
                 if self.find.pending.as_ref().is_some_and(|q| q.tab == tab) {
                     head = head.child(skeleton::block(12.).size(px(24.)));
                 }
                 v.child(
                     at(start, g.height)
-                        .child(at(0., 36.).px(px(24.)).child(head))
+                        .child(at(0., 36.).px(px(pad)).child(head))
                         .child(strip.cards(self, ids, 36., cx))
                         .when(ids.len() > g.columns, |el| el.child(strip.gestures(cx))),
                 )
@@ -709,7 +769,7 @@ impl Spot {
             .size_full()
             .when(!compact, |s| s.flex_col().items_start())
             .when(compact, |s| s.gap(px(16.)))
-            .bg(rgb(if compact { 0x303030 } else { 0x181818 }))
+            .bg(rgb(if compact { 0x292929 } else { 0x181818 }))
             .hover(move |s| s.bg(rgb(if compact { 0x393939 } else { 0x262626 })))
             .p(px(16.))
             .rounded(px(8.))
@@ -762,15 +822,19 @@ impl Spot {
         }
     }
 
-    fn song_preview(&self, tab: Tab, compact: bool, cx: &Cx) -> Div {
+    fn song_preview(&self, tab: Tab, compact: bool, heading: bool, cx: &Cx) -> Div {
         let cover_size = if compact { 48. } else { 40. };
-        let mut list = col().w_full().child(section_heading(tab, cx).mb(px(8.)));
+        let mut list = col()
+            .w_full()
+            .when(heading, |s| s.child(section_heading(tab, cx).mb(px(8.))));
         for (i, &id) in self.find.ids(tab).iter().take(4).enumerate() {
             let t = &self.player.tracks[id];
             let cmd = self.search_play(tab, id);
             let playing = matches!(cmd, Cmd::Toggle) && self.player.playing;
             let item = row()
                 .id(("preview-song", tab as usize * 4 + i))
+                .debug_selector(move || format!("preview-{tab:?}-{i}"))
+                .relative()
                 .group("preview-song")
                 .rounded(px(6.))
                 .hover(|s| s.bg(rgba(0xffffff1a)))
@@ -778,7 +842,7 @@ impl Spot {
                 .h(px(if compact { COMPACT_ROW } else { ROW }))
                 .flex_none()
                 .px(px(if compact { 12. } else { 6. }))
-                .gap(px(10.))
+                .gap(px(if compact { 12. } else { 10. }))
                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                     if e.click_count() == 2 {
                         s.dispatch(cmd, w, cx)
@@ -807,23 +871,42 @@ impl Spot {
                         .min_w_0()
                         .child(label(
                             t.title.clone(),
-                            15.,
+                            if compact { 16. } else { 15. },
                             if id == self.player.current {
                                 GREEN
                             } else {
                                 INK
                             },
                         ))
-                        .child(artist_links(t, Some((id, cx)))),
+                        .child(
+                            row()
+                                .min_w_0()
+                                .when(t.explicit == Some(true), |s| {
+                                    s.child(explicit_badge().mr(px(4.)))
+                                })
+                                .when(compact && tab == Tab::Tracks, |s| {
+                                    s.child(label(tr::track_by(""), 14., SUB).flex_none())
+                                })
+                                .child(artist_line(
+                                    t,
+                                    Some((id, cx)),
+                                    if compact { 14. } else { 13. },
+                                    SUB,
+                                    None,
+                                )),
+                        ),
                 )
                 .when(tab == Tab::Tracks, |s| {
-                    s.child(heart(id, self.likes.contains(&id), cx))
+                    s.child(heart(id, self.likes.contains(&id), cx).when(compact, |s| {
+                        s.group_hover("preview-song", |s| s.mr(px(44.)))
+                    }))
                 })
                 .when(!compact, |s| {
-                    s.child(label(duration(t.seconds), 13., SUB).flex_none())
+                    s.child(label(t.display_duration(), 13., SUB).flex_none())
                 })
                 .child(
                     button("more", "more", 17., SUB, Cmd::Open(Popup::Track(id)), cx)
+                        .when(compact, |s| s.absolute().right(px(4.)).top(px(16.)))
                         .opacity(0.)
                         .group_hover("preview-song", |s| s.opacity(1.)),
                 );

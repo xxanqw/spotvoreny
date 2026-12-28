@@ -84,14 +84,14 @@ impl Spot {
         row().flex_none().child(
             clickable("language-picker", Cmd::Open(Popup::Languages), cx)
                 .debug_selector(|| "language-picker".into())
-                .gap(px(12.))
-                .h(px(36.))
+                .gap(px(18.))
+                .h(px(32.))
                 .max_w(px(244.))
-                .px(px(14.))
-                .rounded_full()
-                .bg(rgb(0x303030))
-                .hover(|s| s.bg(rgb(0x404040)))
-                .child(bold(info.name, 14., INK).min_w_0())
+                .px(px(16.))
+                .rounded(px(4.))
+                .bg(rgb(MENU))
+                .hover(|s| s.bg(rgb(0x292929)))
+                .child(label(info.name, 14., SUB).min_w_0())
                 .child(icon("down", 14., SUB)),
         )
     }

@@ -3,16 +3,26 @@ use crate::connect::{Action, Event, Job, Output};
 use crate::i18n as tr;
 use std::time::Instant;
 
-impl Live {
-    pub(super) fn open_devices(&mut self) {
-        if self.devices.loading || self.devices.pending.is_some() {
-            return;
-        }
-        self.devices.error = None;
-        self.devices.loading = true;
-        self.request(Request::Connect(Job::List));
+impl Spot {
+    pub(crate) fn devices_open(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| l.devices.panel_open)
     }
 
+    pub(super) fn open_devices(&mut self) {
+        let Some(l) = &mut self.live else { return };
+        self.large = false;
+        self.queue = false;
+        l.devices.panel_open = true;
+        if l.devices.loading || l.devices.pending.is_some() {
+            return;
+        }
+        l.devices.error = None;
+        l.devices.loading = true;
+        l.request(Request::Connect(Job::List));
+    }
+}
+
+impl Live {
     pub(super) fn transfer(&mut self, index: usize) {
         let Some(device) = self.devices.list.get(index) else {
             return;
@@ -178,11 +188,10 @@ impl Live {
                     Some(Track {
                         uri: format!("spotify:episode:{uri}"),
                         title: string(&item["name"]),
+                        explicit: item["explicit"].as_bool(),
                         artist: string(&item["show"]["name"]),
                         image: account::art(&item["images"]),
-                        seconds: (item["duration_ms"].as_u64().unwrap_or_default() / 1000).max(1)
-                            as u32,
-                        ..Default::default()
+                        ..Track::with_duration_ms(item["duration_ms"].as_u64().unwrap_or_default())
                     })
                 });
                 if let Some(track) = track {
