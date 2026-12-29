@@ -19,7 +19,7 @@ fn tile(card: &Tile, index: usize, w: f32, h: f32, cx: &Cx) -> Stateful<Div> {
     .when(!card.image.is_empty(), |s| {
         let resource = art_resource(&card.image);
         let image = ImageSource::from(move |window: &mut Window, cx: &mut App| {
-            window.use_asset::<assets::BrowseArt>(&resource, cx)
+            assets::art::<assets::BrowseArt>(window, &resource, cx)
         });
         s.child(
             img(image)

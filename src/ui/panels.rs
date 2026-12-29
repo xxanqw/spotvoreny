@@ -24,7 +24,10 @@ pub(crate) struct PanelDrag {
 impl Spot {
     pub(super) fn panel_widths(&self, width: f32) -> (f32, f32, f32) {
         let prefs = &self.player.prefs.settings;
-        let right = self.devices_open() || self.queue || self.now_track.is_some() && !self.large;
+        let right = self.devices_open()
+            || self.queue
+            || self.column_preview().is_some()
+            || self.now_track.is_some() && !self.large;
         let room = width - if right { 32. } else { 24. };
         // Share the pressure of a narrow window between both side panes.
         // Automatic folding must never overwrite a size set by dragging.
@@ -41,7 +44,7 @@ impl Spot {
             0.
         };
         let left_limit = room - panel - CONTENT_MIN;
-        let min = if prefs.library_width.is_some() {
+        let min = if prefs.library_width.is_some() || self.previous_column().is_some() {
             LIBRARY_MIN
         } else {
             AUTO_MIN

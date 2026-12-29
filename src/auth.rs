@@ -21,7 +21,7 @@ use tokio::{
 pub const DEFAULT_URI: &str = "http://127.0.0.1:8888/callback";
 // Deliberately distinct from the old keyring entries for the built-in client ID.
 pub const KEYRING: &str = "https://accounts.spotify.com/spotvoreny/web-api/v1";
-const SCOPES: &str = "user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played user-follow-read user-follow-modify";
+const SCOPES: &str = "user-read-playback-state user-read-playback-position user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-library-modify playlist-modify-public playlist-modify-private user-read-recently-played user-follow-read user-follow-modify";
 type OAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -340,6 +340,7 @@ mod tests {
         );
         for scope in [
             "user-read-playback-state",
+            "user-read-playback-position",
             "user-modify-playback-state",
             "user-follow-read",
             "user-follow-modify",

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 pub type Id = usize;
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 #[serde(default)]
 pub struct Track {
     pub uri: String,
@@ -25,6 +25,8 @@ pub struct Track {
     pub subsec_ms: u16,
     pub date: String,
     pub release_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode: Option<Box<crate::podcast::Episode>>,
 }
 
 impl Track {
@@ -130,6 +132,7 @@ pub struct Settings {
     pub manual_lyrics: bool,
     pub remaining_time: bool,
     pub dense: bool,
+    pub column_navigation: bool,
     pub folded: bool,
     pub library_width: Option<u16>,
     pub player_width: Option<u16>,
@@ -180,6 +183,7 @@ impl Preferences {
 pub enum Page {
     Browse(Option<crate::browse::Id>),
     Media(usize),
+    Episode(Id),
     About(usize),
     List(usize),
     Recent,
@@ -202,6 +206,7 @@ pub enum Sort {
     Key,
     Released,
     Date,
+    Plays,
 }
 // A missing value belongs at the bottom in either direction.
 // Stable comparisons also preserve playlist order inside tied groups.
@@ -217,7 +222,7 @@ pub fn order<T: Copy, K: Ord>(ids: &mut [T], down: bool, key: impl Fn(T) -> Opti
 }
 
 impl Sort {
-    pub const ALL: [Sort; 10] = [
+    pub const ALL: [Sort; 11] = [
         Self::Custom,
         Self::Title,
         Self::Artist,
@@ -228,6 +233,7 @@ impl Sort {
         Self::Bpm,
         Self::Key,
         Self::Released,
+        Self::Plays,
     ];
     pub fn part(self) -> Option<crate::mix::Part> {
         match self {
@@ -237,7 +243,7 @@ impl Sort {
         }
     }
     pub fn descending(self, reverse: bool) -> bool {
-        reverse ^ matches!(self, Self::Date | Self::Released)
+        reverse ^ matches!(self, Self::Date | Self::Released | Self::Plays)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -251,6 +257,7 @@ impl Sort {
             Self::Duration => tr::duration(),
             Self::Date => tr::date_added(),
             Self::AddedBy => tr::added_by(),
+            Self::Plays => tr::plays(),
         }
     }
 }
@@ -311,6 +318,11 @@ impl Player {
     }
     pub fn playlist_saved(&self, n: usize) -> Option<bool> {
         let e = self.catalog.entries.get(n)?;
+        if e.item.kind == crate::Kind::Show {
+            let shows = &self.catalog.shows;
+            return (self.catalog.episodes != Some(n) && shows.loaded && !shows.busy)
+                .then(|| shows.ids.contains(&n));
+        }
         if e.item.kind == crate::Kind::Album {
             // libraryV3 contains albums. Without a streaming grant this
             // membership comes from the Web API's separate album list.
@@ -432,6 +444,7 @@ impl Player {
             Page::Liked => self.prefs.liked.clone(),
             Page::Recent => self.recent.clone(),
             Page::Home | Page::Browse(_) => vec![],
+            Page::Episode(id) => vec![id],
             Page::Media(n) | Page::About(n) => self.catalog.entries[n].data.ids.clone(),
             Page::Settings | Page::Profile => vec![],
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),
@@ -461,6 +474,9 @@ impl Player {
                 Some(self.tracks[i].album.to_lowercase())
             }),
             Sort::Duration => order(&mut ids, down, |i| Some(self.tracks[i].seconds)),
+            Sort::Plays => order(&mut ids, down, |i| {
+                self.catalog.plays.get(&self.tracks[i].uri).copied()
+            }),
             Sort::Date | Sort::Released => order(&mut ids, down, |i| {
                 let track = &self.tracks[i];
                 let date = if sort == Sort::Released {

@@ -128,6 +128,15 @@ pub(super) fn has_mix_cover(item: &Item) -> bool {
 }
 
 pub(super) fn picture(item: &Item, d: f32, remote: bool) -> Div {
+    if item.uri == catalog::EPISODES_URI {
+        return row()
+            .size(px(d))
+            .flex_none()
+            .justify_center()
+            .rounded(px(5.))
+            .bg(rgb(0x07503e))
+            .child(icon("saved", d * 0.44, 0x7ae2bb));
+    }
     art_shape(
         &item.image,
         item.art,
@@ -637,15 +646,25 @@ impl Spot {
                     m.subtitle_text()
                 },
                 Cmd::Go(Page::Media(i)),
-                m.kind.context() || m.kind == Kind::Dj || (r >= 8 && m.kind == Kind::Artist),
+                m.kind.context()
+                    || matches!(m.kind, Kind::Dj | Kind::Show)
+                    || (r >= 8 && m.kind == Kind::Artist),
             )
         };
 
         let amount = self.play_motion.amount(slot);
+        let item = if recent {
+            Preview::Track(p.recent[i])
+        } else {
+            Preview::Page(page)
+        };
+        let cmd = self.card_command(item, cmd);
         action(("shelf-item", r * 1000 + pos), cmd, cx)
+            .when(self.column_preview() == Some(item), |s| s.bg(rgb(LINE)))
             .when(recent, |el| track_menu(el, p.recent[i], cx))
             .when(!recent, |el| page_menu(el, p, page, cx))
             .debug_selector(|| format!("card-{r}-{pos}"))
+            .group("shelf-card")
             .when(playable, |el| self.play_motion.watch(el, slot))
             .w(px(g.stride))
             .flex_col()
@@ -658,6 +677,21 @@ impl Spot {
                     .size(px(g.d))
                     .mb(px(5.))
                     .child(cover)
+                    .when(
+                        !recent
+                            && p.catalog.entries[i].item.kind == Kind::Show
+                            && Link::Page(page).available(p),
+                        |el| {
+                            el.child(
+                                episodes::show_options(i, cx)
+                                    .absolute()
+                                    .right(px(6.))
+                                    .top(px(6.))
+                                    .opacity(0.)
+                                    .group_hover("shelf-card", |s| s.opacity(1.)),
+                            )
+                        },
+                    )
                     .when(playable && amount > 0., |el| {
                         el.child(card_play(slot, amount, page, index, p, cx))
                     }),
@@ -788,6 +822,12 @@ impl Spot {
                 + if has_about { about_height + 76. } else { 22. },
             h,
         );
+        if std::mem::take(&mut self.reveal_selection)
+            && let Some(index) = self.selected
+        {
+            self.motion[0].show();
+            self.motion[0].jump(header + column_header + (index as f32 + 0.5) * stride - h * 0.55);
+        }
         let y = self.motion[0].y;
         let mut v = viewport(Pane::Main, h, cx);
         let tinted = artist || album || item.kind == Kind::Radio;
@@ -995,9 +1035,6 @@ impl Spot {
                             .child(bold(follow, 13., INK).min_w_0()),
                         )
                     });
-                v = v.child(at(hero + toolbar - y, 44.).px(px(pad)).pt(px(6.)).child(
-                    bold(tr::popular(), 24., INK).debug_selector(|| "popular-heading".into()),
-                ));
             }
             if let Some(saved) = p.playlist_saved(n) {
                 controls = controls.child(playlist_button(n, saved, detail.saving, cx));
@@ -1066,7 +1103,7 @@ impl Spot {
             }
             v = v.child(at(hero - y, toolbar).child(controls));
         }
-        if count > 0 && header - y < h && tracks_end > y {
+        if (artist || count > 0) && hero + toolbar - y < h && tracks_end > y {
             v = v.child(self.table(width, h, header - y, stride, window, cx));
         }
         if expandable && tracks_end - y < h && end > y {

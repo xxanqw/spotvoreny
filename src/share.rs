@@ -24,7 +24,7 @@ pub(crate) fn parts(uri: &str) -> Option<(&str, &str)> {
 impl Link {
     fn uri(self, p: &Player) -> Option<&str> {
         Some(match self {
-            Self::Track(id) => &p.tracks.get(id)?.uri,
+            Self::Track(id) | Self::Page(Page::Episode(id)) => &p.tracks.get(id)?.uri,
             Self::Page(Page::List(i)) => &p.prefs.playlists.get(i)?.uri,
             Self::Page(Page::Media(n) | Page::About(n)) => &p.catalog.entries.get(n)?.item.uri,
             _ => return None,

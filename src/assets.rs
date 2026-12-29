@@ -1,5 +1,8 @@
 mod cache;
+mod memory;
+use futures_util::FutureExt;
 use gpui::{AssetSource, SharedString};
+pub(crate) use memory::{art, begin_frame, retire, thumbnail};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -107,6 +110,7 @@ impl gpui::Asset for OriginalArt {
         source: Self::Source,
         cx: &mut gpui::App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let observe = memory::observe(&source, cx);
         // GPUI tests use the in-memory asset source and never contact the CDN.
         let local = cfg!(test).then(|| gpui::ImageAssetLoader::load(source.clone(), cx));
         async move {
@@ -146,6 +150,7 @@ impl gpui::Asset for OriginalArt {
             }
             Ok(photo)
         }
+        .inspect(observe)
     }
 }
 
@@ -179,8 +184,9 @@ impl<const W: u32, const H: u32> gpui::Asset for CroppedArt<W, H> {
         source: Self::Source,
         cx: &mut gpui::App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let observe = memory::observe(&source, cx);
         let photo = cx.fetch_asset::<OriginalArt>(&source).0;
-        async move { Ok(crop::<W, H>(photo.await?)) }
+        async move { Ok(crop::<W, H>(photo.await?)) }.inspect(observe)
     }
 }
 fn crop<const W: u32, const H: u32>(
@@ -233,8 +239,9 @@ impl gpui::Asset for Thumbnail {
         (source, edge): Self::Source,
         cx: &mut gpui::App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let observe = memory::observe(&source, cx);
         let photo = square(source, cx);
-        async move { Ok(resample(photo.await?, edge)) }
+        async move { Ok(resample(photo.await?, edge)) }.inspect(observe)
     }
 }
 
@@ -274,8 +281,9 @@ impl gpui::Asset for BrowseArt {
         source: Self::Source,
         cx: &mut gpui::App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let observe = memory::observe(&source, cx);
         let photo = square(source, cx);
-        async move { Ok(browse_art(photo.await?)) }
+        async move { Ok(browse_art(photo.await?)) }.inspect(observe)
     }
 }
 

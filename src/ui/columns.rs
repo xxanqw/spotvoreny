@@ -5,10 +5,27 @@ use Column::*;
 pub(super) struct Layout {
     pub cells: Vec<(Column, f32)>,
     pub duration: bool,
+    pub plays_width: f32,
+    pub stacked: bool,
 }
 impl Layout {
     pub fn new(width: f32, columns: &Columns) -> Self {
         let duration = columns.0.contains(&Duration);
+        let plays = columns.0.contains(&Plays);
+        let stacked = plays && duration && width < 565.;
+        let plays_width = if !plays {
+            0.
+        } else if width < 565. {
+            112.
+        } else {
+            136.
+        };
+        // On narrow tables the count and duration occupy two lines of one cell.
+        let time_and_plays = if stacked {
+            plays_width + 14.
+        } else {
+            (if duration { 59. } else { 0. }) + if plays { plays_width + 14. } else { 0. }
+        };
         let shared = matches!(columns.0.as_slice(), [Album, Added, Duration, AddedBy]);
         // Standard playlists drop Date added before Album, then keep the
         // remaining room for the cover and song. With a custom layout, keep
@@ -20,12 +37,8 @@ impl Layout {
             [Album, Duration, AddedBy] => (&[Album, AddedBy][..], 232.),
             custom => (custom, (width * 0.18).clamp(116., 160.)),
         };
-        let mut room = width
-            - 2. * (content_inset(width) + 10.)
-            - 40.
-            - 2. * 46.
-            - if duration { 59. } else { 0. }
-            - title;
+        let mut room =
+            width - 2. * (content_inset(width) + 10.) - 40. - 2. * 46. - time_and_plays - title;
         let mut cells = Vec::new();
         for &c in priority.iter().rev() {
             let minimum = match c {
@@ -41,7 +54,7 @@ impl Layout {
                 Bpm => 46.,
                 Key => (tr::musical_key().chars().count() as f32 * 7. + 22.).clamp(52., 120.),
                 Waveform => 90.,
-                Duration => continue,
+                Duration | Plays => continue,
             };
             if (room >= minimum + 14. || c == AddedBy) && !cells.iter().any(|&(v, _)| v == c) {
                 room -= minimum + 14.;
@@ -67,7 +80,12 @@ impl Layout {
             let spare = (room - (width * 0.05).min(48.)).max(0.);
             *w += (ideal - *w).min(spare / flexible).max(0.).floor();
         }
-        Self { cells, duration }
+        Self {
+            cells,
+            duration,
+            plays_width,
+            stacked,
+        }
     }
 }
 
@@ -214,7 +232,135 @@ fn paint_wave(bounds: Bounds<Pixels>, samples: &[[u8; 3]], window: &mut Window) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Bpm, Column, Columns, Key, Layout, Released, Waveform};
+    use super::{Bpm, Column, Columns, Key, Layout, Page, Player, Released, Sort, Spot, Waveform};
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext,
+        point, px, size,
+    };
+
+    fn click(cx: &mut VisualTestContext, id: &'static str) {
+        let target = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_mouse_move(target.center(), None, Modifiers::default());
+        cx.simulate_click(target.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn playlist_plays_is_optional_and_independent_of_duration(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| Spot::new(w, cx, Player::demo()));
+        cx.simulate_resize(size(px(760.), px(900.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("column-Plays").is_none());
+        click(cx, "column-options");
+        click(cx, "toggle-Plays");
+        cx.simulate_keystrokes("escape");
+        let plays = cx.debug_bounds("column-Plays").unwrap();
+        assert!(cx.debug_bounds("column-Duration").unwrap().bottom() <= plays.top());
+        click(cx, "column-Duration");
+        assert_eq!(spot.read_with(cx, |s, _| s.sort), Sort::Duration);
+        click(cx, "column-options");
+        click(cx, "toggle-Duration");
+        cx.simulate_keystrokes("escape");
+        click(cx, "column-Plays");
+        assert_eq!(spot.read_with(cx, |s, _| s.sort), Sort::Plays);
+        click(cx, "column-options");
+        click(cx, "toggle-Plays");
+        spot.read_with(cx, |s, _| {
+            assert!(!s.player.prefs.settings.columns.0.contains(&Column::Plays));
+            assert_eq!(s.sort, Sort::Custom);
+        });
+    }
+
+    #[gpui::test]
+    fn plays_heading_and_values_keep_their_hit_targets_across_tables(cx: &mut TestAppContext) {
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.settings.columns.toggle(Column::Plays);
+            for (id, plays) in [(1, 999), (2, 5_289_123_456), (3, 999), (4, u64::MAX)] {
+                let uri = format!("spotify:track:{id:022}");
+                p.tracks[id].uri = uri.clone();
+                p.catalog.plays.insert(uri, plays);
+            }
+            p.prefs.playlists[0].tracks = (0..5).collect();
+            for section in [0, 2, 3] {
+                let n = p.catalog.sections[section].1.ids[0];
+                p.catalog.entries[n].data.ids = (0..5).collect();
+            }
+            Spot::new(w, cx, p)
+        });
+        let [playlist, album, artist] = spot.read_with(cx, |s, _| {
+            [0, 2, 3].map(|i| Page::Media(s.player.catalog.sections[i].1.ids[0]))
+        });
+        for (width, dense) in [(760., true), (1800., false)] {
+            cx.simulate_resize(size(px(width), px(1000.)));
+            for page in [Page::List(0), playlist, album, artist] {
+                spot.update(cx, |s, cx| {
+                    s.player.prefs.settings.dense = dense;
+                    s.player.current = 0;
+                    s.change(page, cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                for (step, expected) in [[4, 2, 1, 3, 0], [1, 3, 2, 4, 0], [0, 1, 2, 3, 4]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let cell = cx.debug_bounds("column-cell-Plays").unwrap();
+                    let target = cx.debug_bounds("column-Plays").unwrap();
+                    let value = cx.debug_bounds("track-plays-0").unwrap();
+                    let text = cx.debug_bounds("track-plays-text-0").unwrap();
+                    if page == artist {
+                        assert!(cx.debug_bounds("popular-heading").unwrap().right() <= cell.left());
+                    }
+                    assert!(target.left() >= cell.left() && target.right() <= cell.right());
+                    assert!(target.top() >= cell.top() && target.bottom() <= cell.bottom());
+                    assert!(text.left() >= value.left() && text.right() <= value.right());
+                    assert!(
+                        (target.right() - text.right()).abs() <= px(1.),
+                        "{page:?} {width} {target:?} {text:?}"
+                    );
+                    let x = if step == 0 {
+                        target.left() + px(1.)
+                    } else {
+                        target.right() - px(1.)
+                    };
+                    let pos = point(x, target.center().y);
+                    cx.simulate_mouse_move(pos, None, Modifiers::default());
+                    assert_eq!(cx.debug_bounds("column-Plays").unwrap(), target);
+                    let label = cx.debug_bounds("highlighted-sort").unwrap();
+                    assert!(label.left() >= target.left() && label.right() <= target.right());
+                    cx.simulate_click(pos, Modifiers::default());
+                    spot.read_with(cx, |s, _| {
+                        assert_eq!(s.rows, expected, "{page:?} {width} step {step}");
+                        assert!(s.selected.is_none());
+                    });
+                }
+                // Clicks on the number behave like the rest of the track row.
+                let text = cx.debug_bounds("track-plays-text-2").unwrap();
+                let row = cx.debug_bounds("track-2").unwrap();
+                assert!(text.top() >= row.top() && text.bottom() <= row.bottom());
+                let position = point(text.right() - px(1.), text.center().y);
+                cx.simulate_click(position, Modifiers::default());
+                assert_eq!(spot.read_with(cx, |s, _| s.selected), Some(2));
+                cx.simulate_event(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 2,
+                    ..Default::default()
+                });
+                cx.simulate_event(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 2,
+                    ..Default::default()
+                });
+                assert_eq!(spot.read_with(cx, |s, _| s.player.current), 2);
+            }
+        }
+    }
+
     #[test]
     fn standard_playlist_keeps_the_title_readable_between_two_sidebars() {
         let visible = |width| {
@@ -234,7 +380,7 @@ mod tests {
         let all = Columns(
             Column::ALL
                 .into_iter()
-                .filter(|c| *c != Column::AddedBy)
+                .filter(|c| !matches!(c, Column::AddedBy | Column::Plays))
                 .collect(),
         );
         let layout = Layout::new(1030., &all);
@@ -271,5 +417,6 @@ mod tests {
         let all = Layout::new(1300., &Columns(Column::ALL.to_vec()));
         assert_eq!(all.cells.len(), 7);
         assert!(all.duration);
+        assert!(all.plays_width > 0. && !all.stacked);
     }
 }

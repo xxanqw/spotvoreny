@@ -153,12 +153,9 @@ fn connection(
         .child(action)
 }
 
-impl Spot {
-    pub(super) fn settings(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
-        let inset = ((width - 800.) * 0.5).max(if width < 480. { 20. } else { 32. });
-        let inner = width - 2. * inset;
-        let short = h < 480.;
-        let items = [
+impl SettingsTab {
+    pub(super) fn items() -> [(Self, &'static str, &'static str, &'static str); 5] {
+        [
             (
                 SettingsTab::General,
                 "settings-general",
@@ -189,7 +186,16 @@ impl Spot {
                 "keyboard",
                 tr::keyboard(),
             ),
-        ];
+        ]
+    }
+}
+
+impl Spot {
+    pub(super) fn settings(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
+        let inset = ((width - 800.) * 0.5).max(if width < 480. { 20. } else { 32. });
+        let inner = width - 2. * inset;
+        let short = h < 480.;
+        let items = SettingsTab::items();
         let wide = items
             .iter()
             .map(|(.., title)| text_width(title, 13., window) * 1.12)
@@ -541,6 +547,14 @@ impl Spot {
                     "",
                     !p.instant_scroll,
                     Cmd::ScrollMode,
+                    cx,
+                ))
+                .child(toggle(
+                    "column-navigation-setting",
+                    tr::column_navigation(),
+                    tr::column_navigation_hint(),
+                    p.column_navigation,
+                    Cmd::ToggleColumnNavigation,
                     cx,
                 )),
         )

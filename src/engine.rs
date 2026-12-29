@@ -193,7 +193,7 @@ pub async fn run(
     events: flume::Sender<Event>,
     frames: crate::visualizer::Publisher,
 ) {
-    let mut visualize = false;
+    let (visualize, _) = tokio::sync::watch::channel(None);
     let (gain, _) = tokio::sync::watch::channel(1.0);
     let mut monitor: Option<tokio::task::JoinHandle<()>> = None;
     let dir = directory();
@@ -232,13 +232,18 @@ pub async fn run(
                 Err(_) => note(tr::soloist_failed()),
             }
         }
-        if visualize && playing && (child.is_some() || !managed) {
+        if visualize.borrow().is_some()
+            && *gain.borrow() > 0.
+            && playing
+            && (child.is_some() || !managed)
+        {
             if monitor.is_none() {
                 let pid = child.as_ref().and_then(Child::id);
                 monitor = Some(tokio::spawn(crate::visualizer::monitor(
                     pid,
                     frames.clone(),
                     gain.subscribe(),
+                    visualize.subscribe(),
                 )));
             }
         } else if let Some(task) = monitor.take() {
@@ -250,7 +255,7 @@ pub async fn run(
             msg=rx.recv_async()=>match msg{
                 Ok(Control::Stop(ack))=>{if let Some(mut c)=child.take(){let _=c.kill().await;}let _=ack.send(());break},
                 Ok(Control::Playing(value))=>playing=value,
-                Ok(Control::Visualize(on))=>visualize=on,
+                Ok(Control::Visualize(rate))=>{visualize.send_replace(rate);},
                 Ok(Control::SourceVolume(percent))=>{
                     gain.send_replace(crate::visualizer::meter_gain(percent));
                 }

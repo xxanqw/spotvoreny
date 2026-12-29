@@ -5,6 +5,7 @@ use crate::release::{Format, Group, Release};
 use serde::{Deserialize, Serialize};
 
 pub const LIKED_URI: &str = "spotify:collection:tracks";
+pub const EPISODES_URI: &str = "spotify:collection:your-episodes";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Playlist,
@@ -182,6 +183,7 @@ pub enum Target {
     Profile,
     Library,
     SavedAlbums,
+    SavedShows,
     FollowedArtists,
     Detail(usize),
     ArtistFacts(usize, tr::Language),
@@ -265,6 +267,7 @@ pub enum LibraryFilter {
     Albums,
     Singles,
     Artists,
+    Podcasts,
 }
 impl LibraryFilter {
     pub fn label(self) -> &'static str {
@@ -274,6 +277,7 @@ impl LibraryFilter {
             Self::Albums => tr::albums(),
             Self::Singles => tr::singles(),
             Self::Artists => tr::artists(),
+            Self::Podcasts => tr::podcasts(),
         }
     }
 
@@ -287,6 +291,7 @@ impl LibraryFilter {
         let entry = &catalog.entries[i];
         match entry.item.kind {
             Kind::Artist => self == Self::Artists,
+            Kind::Show => self == Self::Podcasts,
             Kind::Album => {
                 let single = entry
                     .details
@@ -314,6 +319,8 @@ pub struct Catalog {
     pub profile_info: Option<PublicProfile>,
     pub saved: PageData,
     pub albums: PageData,
+    pub shows: PageData,
+    pub episodes: Option<usize>,
     pub artists: PageData,
     pub pinned: std::collections::HashSet<String>,
     pub library_added: std::collections::HashMap<String, i64>,
@@ -362,6 +369,7 @@ impl Catalog {
             Target::Section(i, ..) => &mut self.sections[i].1,
             Target::Library => &mut self.saved,
             Target::SavedAlbums => &mut self.albums,
+            Target::SavedShows => &mut self.shows,
             Target::FollowedArtists => &mut self.artists,
             Target::Profile => &mut self.profile,
             Target::Detail(n) => &mut self.entries[n].data,
@@ -407,6 +415,28 @@ impl Catalog {
         });
         i
     }
+    // Keep saved episodes on their own browsable page, separate from Liked
+    // Songs. The page handle survives reloading either collection.
+    pub fn episode_collection(&mut self) -> usize {
+        if let Some(n) = self.episodes {
+            return n;
+        }
+        let n = self.add(Item {
+            kind: Kind::Show,
+            uri: EPISODES_URI.into(),
+            name: tr::saved_episodes().into(),
+            subtitle: String::new(),
+            image: String::new(),
+            art: 0,
+        });
+        self.episodes = Some(n);
+        n
+    }
+
+    pub fn saved_episodes(&self) -> &[Id] {
+        self.episodes.map_or(&[], |n| &self.entries[n].data.ids)
+    }
+
     pub fn clear_home(&mut self) {
         self.home = PageData::default();
         self.sections.clear();
@@ -527,11 +557,14 @@ impl Catalog {
         });
         if target == Target::Library {
             self.pinned = batch.pinned.into_iter().collect();
-            self.library_added = batch.library_added;
+            // The independently fetched shows can finish before libraryV3.
+            self.library_added
+                .retain(|uri, _| uri.starts_with("spotify:show:"));
+            self.library_added.extend(batch.library_added);
             // The streaming grant can arrive after the Web API fallback.
             self.albums = PageData::default();
             self.artists = PageData::default();
-        } else if target == Target::SavedAlbums {
+        } else if matches!(target, Target::SavedAlbums | Target::SavedShows) {
             self.library_added.extend(batch.library_added);
         }
         if target == Target::Profile && offset == 0 {
@@ -587,6 +620,7 @@ impl Catalog {
                 | Target::BrowseSection(..)
                 | Target::Library
                 | Target::SavedAlbums
+                | Target::SavedShows
                 | Target::FollowedArtists
                 | Target::Profile
                 | Target::Releases(..)
@@ -671,13 +705,18 @@ impl Catalog {
     pub fn set_saved(&mut self, n: usize, on: bool) {
         self.artists.ids.retain(|i| *i != n);
         self.albums.ids.retain(|i| *i != n);
+        self.shows.ids.retain(|i| *i != n);
         self.saved.ids.retain(|i| *i != n);
         if on {
             self.library_added.insert(
                 self.entries[n].item.uri.clone(),
                 librespot_core::date::Date::now_utc().as_timestamp_ms(),
             );
-            if self.entries[n].item.kind == Kind::Album && self.albums.loaded && !self.saved.loaded
+            if self.entries[n].item.kind == Kind::Show {
+                self.shows.ids.insert(0, n)
+            } else if self.entries[n].item.kind == Kind::Album
+                && self.albums.loaded
+                && !self.saved.loaded
             {
                 self.albums.ids.insert(0, n)
             } else {
@@ -704,11 +743,12 @@ impl Catalog {
                 seen.insert(LIKED_URI);
             }
             for &n in self
-                .saved
-                .ids
+                .episodes
                 .iter()
+                .chain(&self.saved.ids)
                 .chain(&self.albums.ids)
                 .chain(&self.artists.ids)
+                .chain(&self.shows.ids)
             {
                 let item = &self.entries[n].item;
                 let uri = item.uri.as_str();

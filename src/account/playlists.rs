@@ -60,7 +60,7 @@ impl Api {
     pub(super) async fn source_items(&self, source: AddItems) -> Result<Vec<String>> {
         let path = match source {
             AddItems::Track(uri) => {
-                ensure!(track_id(&uri).is_some());
+                ensure!(playlist_item_uri(&uri));
                 return Ok(vec![uri]);
             }
             AddItems::Liked => "/me/tracks".to_owned(),
@@ -85,6 +85,7 @@ impl Api {
             let offset = uris.len().to_string();
             let mut params = vec![("limit", "50"), ("offset", &offset)];
             if path.starts_with("/playlists/") {
+                params.push(("additional_types", "track,episode"));
                 params.push(("fields", "items(item(uri),track(uri)),next,total,offset"));
             }
             let page = self.get(&path, &params).await?;
@@ -100,7 +101,7 @@ impl Api {
         }
         let mut uris = self.source_items(source).await?;
         let original = uris.len();
-        uris.retain(|uri| matches!(crate::share::parts(uri), Some(("track" | "episode", _))));
+        uris.retain(|uri| playlist_item_uri(uri));
         let skipped = original - uris.len();
         if uris.is_empty() && skipped > 0 {
             return Ok(Reply::AddFailed(tr::no_available_tracks()));

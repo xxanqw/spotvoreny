@@ -45,6 +45,68 @@ fn song(i: usize) -> Value {
 }
 
 #[test]
+fn podcast_library_cache_keeps_shows_and_episodes_separate_per_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir, "one").store;
+    let mut catalog = crate::catalog::Catalog::default();
+    let n = catalog.episode_collection();
+    let saved = &catalog.entries[n].item;
+    let show = Item {
+        uri: format!("spotify:show:{ID}"),
+        name: "Publisher's show".into(),
+        ..saved.clone()
+    };
+    let episode = Track {
+        uri: format!("spotify:episode:{ID}"),
+        title: "Test episode".into(),
+        episode: Some(Box::new(crate::podcast::Episode {
+            resume_ms: Some(23_300),
+            ..Default::default()
+        })),
+        ..Track::with_duration_ms(95_000)
+    };
+    let key = |target, item| Store::catalog_key(target, 0, item).unwrap().0;
+    assert_eq!(key(Target::Detail(n), Some(saved)), SAVED_EPISODES);
+    assert_eq!(key(Target::SavedShows, None), SAVED_SHOWS);
+    assert_ne!(key(Target::Detail(n), Some(&show)), SAVED_EPISODES);
+    for k in [SAVED_SHOWS, SAVED_EPISODES, SAVED_LIBRARY] {
+        store.save_home(k, &Batch::default());
+    }
+    for _ in 0..2 {
+        store.saved_episode(episode.clone(), true);
+        store.saved_item(&show, true);
+    }
+    let read = |key| {
+        open(&dir, "one")
+            .store
+            .page(key, LIBRARY_TTL, |_| {})
+            .unwrap()
+    };
+    let shows = read(SAVED_SHOWS);
+    assert_eq!(shows.items.len(), 1);
+    assert_eq!(shows.items[0].uri, show.uri);
+    assert!(shows.library_added.contains_key(&show.uri));
+    let episodes = read(SAVED_EPISODES);
+    assert_eq!(episodes.tracks.len(), 1);
+    assert_eq!(
+        episodes.tracks[0].episode.as_ref().unwrap().resume_ms,
+        Some(23_300)
+    );
+    assert!(read(SAVED_LIBRARY).items.is_empty());
+    assert!(
+        open(&dir, "two")
+            .store
+            .page(SAVED_EPISODES, LIBRARY_TTL, |_| {})
+            .is_none()
+    );
+    store.saved_episode(episode, false);
+    store.saved_item(&show, false);
+    assert!(read(SAVED_EPISODES).tracks.is_empty());
+    assert!(read(SAVED_SHOWS).items.is_empty());
+    assert!(read(SAVED_SHOWS).library_added.is_empty());
+}
+
+#[test]
 fn recent_cache_only_loads_the_first_page_and_restores_its_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = flume::unbounded();

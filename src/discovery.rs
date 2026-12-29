@@ -98,6 +98,40 @@ fn page_next(page: &Value, offset: usize, count: usize) -> Option<usize> {
             || page["totalCount"].as_u64().is_some_and(|t| t > end as u64)))
     .then_some(end)
 }
+#[derive(Clone, Copy)]
+enum PodcastLibrary {
+    Shows,
+    Episodes,
+}
+
+fn saved_podcast_page(
+    page: &Value,
+    offset: usize,
+    collection: PodcastLibrary,
+    batch: &mut Batch,
+) -> Result<Option<usize>> {
+    let rows = page["items"].as_array().context("podcast library")?;
+    for row in rows {
+        match collection {
+            PodcastLibrary::Shows => {
+                let show = &row["show"];
+                if let Some(card) = item(
+                    show,
+                    Kind::Show,
+                    string(&show["publisher"]),
+                    art(&show["images"]),
+                ) {
+                    library_added(row, &card.uri, batch);
+                    batch.items.push(card);
+                }
+            }
+            PodcastLibrary::Episodes => {
+                batch.tracks.extend(crate::podcast::episode(row, None));
+            }
+        }
+    }
+    Ok(page_next(page, offset, rows.len()))
+}
 fn playlist_card(obj: &Value, uri: &str) -> Option<Item> {
     let image = items(&obj["images"]["items"])
         .map(|v| art(&v["sources"]))
@@ -1182,6 +1216,23 @@ impl Spotify {
         }
         Ok(b)
     }
+    async fn saved_podcasts(&self, collection: PodcastLibrary) -> Result<Batch> {
+        let endpoint = match collection {
+            PodcastLibrary::Shows => "shows",
+            PodcastLibrary::Episodes => "episodes",
+        };
+        let mut batch = Batch::default();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .get(&format!("me/{endpoint}?limit=50&offset={offset}"))
+                .await?;
+            let Some(next) = saved_podcast_page(&page, offset, collection, &mut batch)? else {
+                return Ok(batch);
+            };
+            offset = next;
+        }
+    }
     async fn followed_artists(&self) -> Result<Batch> {
         let mut b = Batch::default();
         let mut cursors = HashSet::new();
@@ -1355,9 +1406,13 @@ impl Spotify {
                 return Ok(b);
             }
             Target::SavedAlbums => return self.saved_albums().await,
+            Target::SavedShows => return self.saved_podcasts(PodcastLibrary::Shows).await,
             Target::FollowedArtists => return self.followed_artists().await,
             Target::Detail(n) | Target::Releases(n, _) => {
                 let m = media.context("missing media")?;
+                if m.uri == crate::catalog::EPISODES_URI {
+                    return self.saved_podcasts(PodcastLibrary::Episodes).await;
+                }
                 let id = m
                     .uri
                     .rsplit(':')
@@ -1454,22 +1509,20 @@ impl Spotify {
             next: page_next(&page, offset, rows.len()),
             ..Default::default()
         };
+        if offset == 0
+            && let Some(show) = media.filter(|item| item.kind == Kind::Show)
+            && let Some(("show", id)) = crate::share::parts(&show.uri)
+            && let Ok(info) = self.get(&format!("shows/{id}")).await
+        {
+            b.bio = plain_text(info["description"].as_str().unwrap_or_default());
+            b.photo = art(&info["images"]);
+            b.stats = string(&info["publisher"]);
+        }
         for row in rows {
             if let Some(t) = media
                 && t.kind == Kind::Show
             {
-                let uri = string(&row["uri"]);
-                if uri.strip_prefix("spotify:episode:").is_some_and(valid) {
-                    b.tracks.push(Track {
-                        uri,
-                        title: string(&row["name"]),
-                        explicit: row["explicit"].as_bool(),
-                        artist: t.name.clone(),
-                        album: string(&row["release_date"]),
-                        image: art(&row["images"]),
-                        ..Track::with_duration_ms(row["duration_ms"].as_u64().unwrap_or_default())
-                    });
-                }
+                b.tracks.extend(crate::podcast::episode(row, Some(t)));
             }
         }
         Ok(b)
@@ -1479,6 +1532,43 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_podcast_paging_counts_missing_entries_without_inventing_content() {
+        let show = json!({
+            "uri": "spotify:show:1234567890123456789012",
+            "name": "Show", "publisher": "Publisher"
+        });
+        let mut batch = Batch::default();
+        let shows = json!({"next":"more", "items":[
+            {"show":show, "added_at":"2025-03-01T10:00:00Z"},
+            {"show":null},
+            {"show":{"uri":"spotify:track:1234567890123456789012","name":"wrong"}}
+        ]});
+        assert_eq!(
+            saved_podcast_page(&shows, 50, PodcastLibrary::Shows, &mut batch).unwrap(),
+            Some(53)
+        );
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].subtitle, "Publisher");
+        assert!(batch.library_added.contains_key(&batch.items[0].uri));
+        assert!(batch.tracks.is_empty());
+        let episodes = json!({"next":null,"items":[
+            {"episode":null},
+            {"episode":{"uri":"spotify:episode:1234567890123456789012", "name":"Name",
+                "show":show,"duration_ms":3640123,"resume_point":{"resume_position_ms":3500}}}
+        ]});
+        assert_eq!(
+            saved_podcast_page(&episodes, 0, PodcastLibrary::Episodes, &mut batch).unwrap(),
+            None
+        );
+        assert_eq!(batch.tracks.len(), 1);
+        let t = &batch.tracks[0];
+        assert_eq!(t.artist, "Show");
+        assert_eq!(t.duration_ms(), 3_640_123);
+        assert_eq!(t.episode.as_ref().unwrap().resume_ms, Some(3500));
+        assert!(saved_podcast_page(&Value::Null, 0, PodcastLibrary::Shows, &mut batch).is_err());
+    }
 
     #[test]
     fn artist_facts_require_matching_ids_and_keep_only_supported_facts() {

@@ -1,6 +1,6 @@
 [package]
 name = "spotvoreny"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/xxanqw/spotvoreny"
@@ -8,6 +8,11 @@ publish = false
 
 [dependencies]
 gpui = "=0.2.2"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 swash = "0.2.6"
 image = { version = "0.25", default-features = false }
 anyhow = "1"
@@ -25,6 +30,7 @@ librespot-protocol = { version = "=0.8.0", default-features = false }
 protobuf = "3.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros","sync","time","net","io-util","process"] }
 flume = "0.11"
+zbus = "5"
 tar = "0.4"
 flate2 = "1"
 tempfile = "3"

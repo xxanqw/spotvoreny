@@ -26,6 +26,7 @@ use tokio::{
 enum Query {
     Artist(String, String, tr::Language),
     Canvas(String),
+    Episode(String),
     Lyrics(String, Option<String>),
     Dj(String, crate::dj::Action),
     Audio(String, String, Vec<crate::playback::Setting>),
@@ -91,6 +92,9 @@ impl Worker {
     }
     pub async fn canvas(&mut self, uri: &str) -> Result<Option<String>> {
         self.exchange(&Query::Canvas(uri.into())).await
+    }
+    pub async fn episode(&mut self, uri: &str) -> Result<Box<crate::podcast::Details>> {
+        self.exchange(&Query::Episode(uri.into())).await
     }
     pub async fn dj(
         &mut self,
@@ -288,6 +292,10 @@ pub fn run() -> Result<()> {
         }
         let mut output = std::io::stdout().lock();
         match serde_json::from_str::<Query>(&line?)? {
+            Query::Episode(uri) => {
+                let info = rt.block_on(crate::podcast::fetch(&session, &uri));
+                serde_json::to_writer(&mut output, &info)?
+            }
             Query::Canvas(uri) => {
                 let clip = rt.block_on(canvas(&session, &uri)).unwrap_or_default();
                 serde_json::to_writer(&mut output, &clip)?

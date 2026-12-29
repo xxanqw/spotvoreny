@@ -11,6 +11,7 @@ pub enum Pane {
     Queue,
     Menu,
     Now,
+    Previous,
 }
 
 // The row and its input handlers share a position, independent of the page's vertical scroll.

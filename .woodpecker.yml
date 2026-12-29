@@ -6,7 +6,7 @@ steps:
   - name: build
     image: archlinux:base-devel
     commands:
-      - pacman -Syu --noconfirm --needed rust git cmake fontconfig libxcb libxkbcommon-x11 wayland vulkan-icd-loader librsvg
+      - pacman -Syu --noconfirm --needed rust git cmake fontconfig libxcb libxkbcommon-x11 wayland vulkan-icd-loader librsvg gst-plugins-base-libs
       - bash packaging/release.sh build
 
   - name: github-release

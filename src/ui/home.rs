@@ -56,7 +56,7 @@ pub(crate) enum HomeFilter {
     Books,
 }
 impl HomeFilter {
-    fn accepts(self, kind: Kind) -> bool {
+    pub(super) fn accepts(self, kind: Kind) -> bool {
         match self {
             Self::All => true,
             Self::Music => !matches!(kind, Kind::Show | Kind::Audiobook),
@@ -75,7 +75,7 @@ impl Spot {
         personal_title(title, &self.live.as_ref()?.profile)
     }
 
-    fn shortcuts(&self, count: usize) -> Vec<Page> {
+    pub(super) fn shortcuts(&self, count: usize) -> Vec<Page> {
         let c = &self.player.catalog;
         let mut pages = Vec::with_capacity(count);
         let mut seen = HashSet::new();
@@ -225,11 +225,12 @@ impl Spot {
                 let title = title.to_owned();
                 let slot = Slot::Shortcut(i);
                 let amount = self.play_motion.amount(slot);
-                let playable = !matches!(page,Page::Media(n) if matches!(catalog.entries[n].item.kind,Kind::Show | Kind::Audiobook));
+                let playable = !matches!(page,Page::Media(n) if catalog.entries[n].item.kind == Kind::Audiobook);
+                let cmd = self.card_command(Preview::Page(page), Cmd::Go(page));
                 v = v.child(
                     page_menu(
                         self.play_motion
-                            .watch(clickable(("quick", i), Cmd::Go(page), cx), slot),
+                            .watch(clickable(("quick", i), cmd, cx), slot),
                         p,
                         page,
                         cx,
@@ -240,6 +241,9 @@ impl Spot {
                     .top(px(header - y + (i / cols) as f32 * step))
                     .rounded(px(4.))
                     .bg(rgba(0xffffff17))
+                    .when(self.column_preview() == Some(Preview::Page(page)), |s| {
+                        s.bg(rgba(0xffffff36))
+                    })
                     .hover(|e| e.bg(rgba(0xffffff32)))
                     .h(px(height))
                     .w(px(w - 8.))
@@ -408,7 +412,8 @@ impl Spot {
         } else {
             square_art(&item.image, w)
         };
-        let card = page_menu(clickable(("feature", n), Cmd::Go(page), cx), p, page, cx);
+        let cmd = self.card_command(Preview::Page(page), Cmd::Go(page));
+        let card = page_menu(clickable(("feature", n), cmd, cx), p, page, cx);
         card.when(playable, |el| self.play_motion.watch(el, slot))
             .debug_selector(move || format!("feature-{n}"))
             .w(px(w))
@@ -416,6 +421,9 @@ impl Spot {
             .rounded(radius)
             .overflow_hidden()
             .bg(rgb(0x242424))
+            .when(self.column_preview() == Some(Preview::Page(page)), |s| {
+                s.border_2().border_color(rgb(GREEN))
+            })
             .when(self.live.is_none() || !item.image.is_empty(), |s| {
                 s.child(
                     img(image)

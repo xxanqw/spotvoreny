@@ -5,6 +5,7 @@ mod canvas_video;
 mod catalog;
 mod connect;
 mod discovery;
+mod display;
 mod dj;
 mod i18n;
 use catalog::{Item, Kind, LibraryFilter, Target};
@@ -20,8 +21,10 @@ mod equalizer;
 mod input;
 mod mix;
 mod model;
+mod mpris;
 mod playback;
 mod playlist;
+mod podcast;
 mod release;
 mod scroll;
 mod search;
@@ -29,6 +32,7 @@ mod share;
 use share::Link;
 mod soloist;
 mod ui;
+mod video;
 mod visualizer;
 mod wire {
     include!(concat!(env!("OUT_DIR"), "/wire/mod.rs"));
@@ -46,6 +50,9 @@ enum Popup {
     Dj(Page),
     PlaylistPreview(usize),
     Photo(usize),
+    EpisodeFilter,
+    EpisodeOrder,
+    SleepTimer,
     Description(Page),
     ClearSearches,
     Profile,
@@ -98,6 +105,7 @@ impl AddSource {
 #[derive(Clone, Copy, Debug)]
 enum Destination {
     Artist(usize),
+    Show,
     Album,
     Radio,
 }
@@ -145,6 +153,13 @@ enum Command {
     ShowBioCard,
     About(usize),
     CyclePhoto(usize, bool),
+    SkipEpisode(bool),
+    EpisodeFilter(podcast::Filter),
+    OldestFirst(bool),
+    SleepTimer(Option<u16>),
+    OpenShow(usize),
+    Latest(usize, podcast::Latest),
+    Episode(Id, podcast::Action),
     OpenTrack(Id),
     SeekMs(u64),
     Go(Page),
@@ -160,6 +175,9 @@ enum Command {
     ForgetSearch(usize),
     PlaySingle(Id),
     History(bool),
+    ToggleColumnNavigation,
+    Preview(Option<ui::Preview>),
+    PreviousTrack(usize, Id),
     LibraryCategory(LibraryFilter),
     SortLibrary(LibrarySort),
     ViewLibrary(LibraryView),
@@ -301,6 +319,7 @@ struct Spot {
     intro: Option<ui::Intro>,
     web: WebForm,
     player: Player,
+    last_seek: mpris::LastSeek,
     page: Page,
     back: Vec<Page>,
     forward: Vec<Page>,
@@ -314,7 +333,11 @@ struct Spot {
     filter_open: bool,
     sort: Sort,
     desc: bool,
-    canvas_view: Option<Entity<ui::CanvasView>>,
+    episode_video: Option<ui::EpisodeVideo>,
+    episode_poster: Option<(Id, canvas_video::Picture)>,
+    podcast: podcast::View,
+    sleep_timer: Option<(Id, Option<std::time::Instant>)>,
+    canvas_view: Option<ui::CanvasView>,
     now_track: Option<Id>,
     now_collapsed: bool,
     pending_link: Option<(Id, Destination)>,
@@ -329,11 +352,12 @@ struct Spot {
     anchor: Point<Pixels>,
     swipe: scroll::Swipe,
     play_motion: ui::PlayMotion,
-    motion: [Motion; 5],
+    motion: [Motion; 6],
     home_y: f32,
     home_filter: ui::HomeFilter,
     expanded_shelf: Option<usize>,
     selected: Option<usize>,
+    navigation: ui::Navigation,
     reveal_selection: bool,
     queue_selection: Option<(usize, Id)>,
     slider: Option<SliderDrag>,
@@ -410,6 +434,7 @@ impl Spot {
             intro: None,
             web: WebForm::new(cx),
             player,
+            last_seek: Default::default(),
             page: Page::List(0),
             back: vec![Page::Home],
             forward: vec![],
@@ -423,6 +448,10 @@ impl Spot {
             filter_open: false,
             sort: Sort::Custom,
             desc: false,
+            episode_video: None,
+            episode_poster: None,
+            podcast: Default::default(),
+            sleep_timer: None,
             canvas_view: None,
             now_track: None,
             now_collapsed: false,
@@ -442,6 +471,7 @@ impl Spot {
             home_filter: Default::default(),
             expanded_shelf: None,
             selected: None,
+            navigation: Default::default(),
             reveal_selection: false,
             queue_selection: None,
             slider: None,
@@ -481,6 +511,9 @@ impl Spot {
                 if weak
                     .update(cx, |s, cx| {
                         let now = std::time::Instant::now();
+                        if s.check_sleep_timer(now) {
+                            cx.notify();
+                        }
                         if let Some(l) = s.live.as_mut() {
                             l.poll_device(now);
                             if l.requests.tick(now)
@@ -518,7 +551,10 @@ impl Spot {
                                     .unwrap_or(s.player.position)
                                     .min(s.player.track().seconds);
                                 let mut changed = false;
-                                if (l.full_lyrics || s.now_track.is_some() && !s.large)
+                                let transcript = s.page == Page::Episode(s.player.current)
+                                    && s.podcast.tab == podcast::Tab::Transcript;
+                                if (l.full_lyrics
+                                    || !s.large && (s.now_track.is_some() || transcript))
                                     && let Some(words) = l.words.as_ref().filter(|w| w.synced)
                                     && let Some(ms) = l.status.millis(true)
                                 {
@@ -565,6 +601,7 @@ impl Spot {
     fn invalidate(&mut self) {
         self.dirty = true;
         self.selected = None;
+        self.navigation.preview = None;
         self.reveal_selection = false;
         self.motion[0].reset()
     }
@@ -575,7 +612,7 @@ impl Spot {
         self.library_order = self.player.catalog.library(&self.player.prefs.playlists);
         self.update_library_results(cx);
         self.profile_order.clear();
-        if self.page == Page::Profile {
+        if self.page == Page::Profile || self.previous_page() == Some(Page::Profile) {
             let lists = &self.player.prefs.playlists;
             let web: std::collections::HashMap<_, _> = lists
                 .iter()
@@ -620,7 +657,15 @@ impl Spot {
             .iter()
             .map(|&id| self.player.tracks[id].duration_ms())
             .sum();
-        self.likes = self.player.prefs.liked.iter().copied().collect();
+        self.likes = self
+            .player
+            .prefs
+            .liked
+            .iter()
+            .chain(self.player.catalog.saved_episodes())
+            .copied()
+            .collect();
+        self.refresh_navigation();
         self.dirty = false
     }
     fn set_language(&mut self, language: tr::Language, cx: &mut Context<Self>) {
@@ -640,6 +685,9 @@ impl Spot {
         self.expanded_shelf = None;
         self.home_y = 0.;
         let catalog = &mut self.player.catalog;
+        if let Some(n) = catalog.episodes {
+            catalog.entries[n].item.name = tr::saved_episodes().into();
+        }
         if let Some(l) = &self.live {
             // Previous requests are ignored by Catalog::current, including
             // responses that arrive after the new language has been selected.
@@ -734,6 +782,14 @@ impl Spot {
         }
         let mut rows = self.player.ids(self.page, term, sort, self.desc);
         if let Page::Media(n) = self.page
+            && self.player.catalog.entries[n].item.kind == Kind::Show
+        {
+            rows.retain(|&id| self.podcast.filter.includes(&self.player.tracks[id]));
+            if self.podcast.oldest_first {
+                rows.reverse();
+            }
+        }
+        if let Page::Media(n) = self.page
             && let Some(hidden) = self.hidden_tracks(n)
         {
             rows.retain(|&id| !hidden.contains(&self.player.tracks[id].uri));
@@ -754,6 +810,7 @@ impl Spot {
     fn page_title(&self, page: Page) -> &str {
         match page {
             Page::List(i) => &self.player.prefs.playlists[i].title,
+            Page::Episode(id) => &self.player.tracks[id].title,
             Page::Recent => tr::recent(),
             Page::Liked => tr::liked_songs(),
             Page::Home => tr::home(),
@@ -773,6 +830,7 @@ impl Spot {
         }
     }
     fn change(&mut self, to: Page, cx: &mut Context<Self>) {
+        self.leave_page(to);
         if let Page::About(n) = to
             && self.live.as_ref().is_some_and(|l| l.metadata_ready)
         {
@@ -788,6 +846,8 @@ impl Spot {
             (Page::Media(a), Page::About(b)) | (Page::About(a), Page::Media(b)) if a == b)
         {
             self.page = to;
+            self.navigation.preview = None;
+            self.refresh_navigation();
             return;
         }
         if self.page == Page::Home {
@@ -828,6 +888,12 @@ impl Spot {
         };
         self.controls_motion.reset();
         self.page = to;
+        self.podcast = Default::default();
+        if let Page::Episode(id) = to
+            && let Some(l) = &mut self.live
+        {
+            l.request_episode(&self.player, id);
+        }
         self.invalidate();
         if let Page::Browse(id) = to {
             let page = self.player.catalog.browse.entry(id).or_default();
@@ -842,10 +908,11 @@ impl Spot {
         {
             self.load_catalog(Target::Profile);
         }
-        if let Page::Media(i) = to
-            && !self.player.catalog.entries[i].data.loaded
-        {
-            self.load_catalog(Target::Detail(i));
+        if let Page::Media(i) = to {
+            if !self.player.catalog.entries[i].data.loaded {
+                self.load_catalog(Target::Detail(i));
+            }
+            // A card preview can load artist details before the page opens.
             let entry = &self.player.catalog.entries[i];
             if entry.item.kind == Kind::Artist
                 && !entry.details.discography[release::Group::All as usize].loaded
@@ -853,12 +920,8 @@ impl Spot {
                 self.load_catalog(Target::Releases(i, release::Group::All));
             }
         }
-        if let (Some(l), Page::List(i)) = (&mut self.live, to) {
-            l.loading_list = Some(l.list_id(&self.player, i));
-            l.request(account::Request::Load(
-                account::Collection::List(l.list_id(&self.player, i)),
-                0,
-            ));
+        if let Page::List(i) = to {
+            self.load_playlist(i);
         }
         self.filter_open = false;
         self.filter.update(cx, |f, _| f.reset());
@@ -1067,6 +1130,8 @@ impl Spot {
                     l.side_lyrics = false
                 }
                 self.lyric_motion.reset_lines();
+            } else if self.column_preview().is_some() {
+                self.select_preview(None);
             } else if matches!(self.page, Page::Settings | Page::Profile | Page::Library) {
                 self.travel(false, cx)
             } else if self.filter_open {
@@ -1195,6 +1260,13 @@ impl Spot {
                 self.dispatch(Command::QueueJump(i), w, cx)
             }
             "enter"
+                if let Some(item) = self.column_preview()
+                    && (self.navigation.preview.is_some()
+                        || matches!(item.open(&self.player), Command::Go(Page::Episode(_)))) =>
+            {
+                self.dispatch(item.open(&self.player), w, cx)
+            }
+            "enter"
                 if let Some(i) = self.selected
                     && i < self.rows.len() =>
             {
@@ -1204,6 +1276,10 @@ impl Spot {
                 self.volume(
                     (self.player.volume + if key == "up" { 0.05 } else { -0.05 }).clamp(0., 1.),
                 );
+                cx.notify()
+            }
+            "up" | "down" if self.move_preview(key == "down") => {
+                cx.stop_propagation();
                 cx.notify()
             }
             "right" | "left" if e.keystroke.modifiers.control => self.dispatch(
@@ -1239,6 +1315,14 @@ impl Spot {
         if !data.busy && data.error.is_none() && data.next == Some(offset) {
             self.load_catalog(target);
             cx.notify();
+        }
+    }
+    fn load_playlist(&mut self, i: usize) {
+        let Some(l) = &mut self.live else { return };
+        let id = l.list_id(&self.player, i);
+        if l.loading_list.as_ref() != Some(&id) {
+            l.loading_list = Some(id.clone());
+            l.request(account::Request::Load(account::Collection::List(id), 0));
         }
     }
     fn load_catalog(&mut self, target: Target) {
@@ -1285,6 +1369,14 @@ impl Spot {
                 };
                 (Kind::Artist, uri, name)
             }
+            Destination::Show => {
+                let uri = if matches!(share::parts(&t.album_uri), Some(("show", _))) {
+                    t.album_uri.clone()
+                } else {
+                    String::new()
+                };
+                (Kind::Show, uri, t.artist.clone())
+            }
             Destination::Album => {
                 let uri = if demo {
                     format!("demo:album:{}", t.album)
@@ -1322,7 +1414,7 @@ impl Spot {
                 return;
             }
             if uri.is_empty() || name.is_empty() {
-                if resolve && account::track_id(&t.uri).is_some() {
+                if resolve && matches!(share::parts(&t.uri), Some(("episode" | "track", _))) {
                     self.pending_link = Some((id, dest));
                     l.request(account::Request::Resolve(t.uri.clone()));
                 } else {
@@ -1336,7 +1428,7 @@ impl Spot {
             uri,
             name,
             art: t.art,
-            subtitle: if kind == Kind::Artist {
+            subtitle: if matches!(kind, Kind::Artist | Kind::Show) {
                 String::new()
             } else {
                 t.artist.clone()
@@ -1451,6 +1543,15 @@ impl Spot {
             return;
         }
         let cmd = match cmd {
+            PlayFrom(Page::Media(n), None)
+                if self.live.is_some()
+                    && matches!(
+                        share::parts(&self.player.catalog.entries[n].item.uri),
+                        Some(("show", _))
+                    ) =>
+            {
+                Latest(n, podcast::Latest::Play)
+            }
             Go(page) if self.player.dj_uri(page).is_some() => PlayFrom(page, None),
             _ => cmd,
         };
@@ -1458,6 +1559,9 @@ impl Spot {
         self.focus.focus(w);
         if matches!(cmd, Artist | SideLyrics) {
             self.now_collapsed = false;
+        }
+        if matches!(cmd, Artist) && self.player.prefs.settings.column_navigation {
+            self.select_preview(None);
         }
         cx.notify();
         if self.live.is_some() && self.live_command(cmd, w, cx) {
@@ -1524,6 +1628,11 @@ impl Spot {
                 } else {
                     filter
                 };
+                if self.library_filter == LibraryFilter::Podcasts
+                    && self.player.catalog.shows.error.is_some()
+                {
+                    self.load_catalog(Target::SavedShows);
+                }
                 self.motion[Pane::Library as usize].reset();
                 if self.page == Page::Library {
                     self.motion[Pane::Main as usize].reset();
@@ -1767,6 +1876,44 @@ impl Spot {
                 }
                 self.popup = popup;
             }
+            SkipEpisode(forward) => {
+                let position = self
+                    .live
+                    .as_ref()
+                    .and_then(|l| l.status.millis(self.player.playing))
+                    .unwrap_or(u64::from(self.player.position) * 1000);
+                self.lyric_motion.resume();
+                self.seek_ms(if forward {
+                    position.saturating_add(15_000)
+                } else {
+                    position.saturating_sub(15_000)
+                });
+            }
+            OpenShow(n) => {
+                if let Some(url) = Link::Page(Page::Media(n)).url(&self.player) {
+                    cx.open_url(&url);
+                }
+            }
+            Latest(n, action) => self.latest_episode(n, action),
+            Episode(id, action) => self.episode_action(id, action, cx),
+            EpisodeFilter(filter) => {
+                self.podcast.filter = filter;
+                self.invalidate();
+            }
+            OldestFirst(oldest) => {
+                self.podcast.oldest_first = oldest;
+                self.invalidate();
+            }
+            SleepTimer(minutes) => {
+                self.sleep_timer = minutes.map(|m| {
+                    (
+                        self.player.current,
+                        (m > 0).then(|| {
+                            std::time::Instant::now() + Duration::from_secs(u64::from(m) * 60)
+                        }),
+                    )
+                });
+            }
             SeekMs(ms) => {
                 self.lyric_motion.resume();
                 self.seek_ms(ms)
@@ -1778,6 +1925,13 @@ impl Spot {
                 self.reveal_selection = true;
             }
             History(f) => self.travel(f, cx),
+            ToggleColumnNavigation => {
+                self.player.prefs.settings.column_navigation ^= true;
+                self.navigation = Default::default();
+                self.save();
+            }
+            Preview(item) => self.select_preview(item),
+            PreviousTrack(index, id) => self.previous_track(index, id, cx),
             Fold => {
                 self.player.prefs.settings.folded ^= true;
                 self.save()
@@ -2118,8 +2272,8 @@ impl Spot {
         }
     }
 }
-fn window_options(cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+fn window_options(cx: &App, initial: Size<Pixels>) -> WindowOptions {
+    let bounds = Bounds::centered(None, initial, cx);
     WindowOptions {
         app_id: Some("spotvoreny".into()),
         titlebar: Some(TitlebarOptions {
@@ -2127,7 +2281,7 @@ fn window_options(cx: &App) -> WindowOptions {
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(760.), px(490.))),
+        window_min_size: Some(display::MIN_SIZE),
         ..Default::default()
     }
 }
@@ -2144,7 +2298,7 @@ fn main() {
     }
     Application::new()
         .with_assets(assets::Assets::new())
-        .run(|cx: &mut App| {
+        .run(display::launch(|cx, initial| {
             cx.text_system()
                 .add_fonts(vec![
                     Cow::Borrowed(include_bytes!("../assets/Inter-400Regular.ttf")),
@@ -2173,9 +2327,10 @@ fn main() {
             if !demo {
                 player.prefs.settings = settings;
             }
-            cx.open_window(window_options(cx), |window, cx| {
+            cx.open_window(window_options(cx, initial), |window, cx| {
                 let mut audio = None;
                 let spot = cx.new(|cx| {
+                    display::follow(window, cx);
                     let mut s = Spot::new(window, cx, player);
                     if !demo {
                         audio = Some(s.connect_live(cx));
@@ -2184,17 +2339,14 @@ fn main() {
                     Spot::timer(cx);
                     s
                 });
+                mpris::start(&spot, cx);
                 cx.new(|_| ui::PlayerWindow::new(spot, audio))
             })
             .expect("open Spotvoreny window");
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
+            // GPUI's Linux backends stop when the last window drops. Calling
+            // quit synchronously from WM_DELETE_WINDOW re-borrows the X11 client.
             cx.activate(true)
-        })
+        }))
 }
 
 #[cfg(test)]

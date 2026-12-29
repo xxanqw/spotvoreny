@@ -730,7 +730,7 @@ impl Spot {
             let open = if tab == Tab::Tracks {
                 Cmd::Visit(id, Destination::Album)
             } else {
-                cmd
+                Cmd::Go(Page::Episode(id))
             };
             (
                 track_art(t, cover_size),
@@ -742,7 +742,7 @@ impl Spot {
         } else {
             let m = &p.catalog.entries[id].item;
             let cmd = Cmd::Go(Page::Media(id));
-            let play = (m.kind.context() || matches!(m.kind, Kind::Artist | Kind::Dj))
+            let play = (m.kind.context() || matches!(m.kind, Kind::Artist | Kind::Dj | Kind::Show))
                 .then_some(Cmd::PlayFrom(Page::Media(id), None));
             let caption = if m.kind == Kind::Audiobook {
                 tr::audiobook_spotify()
@@ -763,13 +763,19 @@ impl Spot {
         } else {
             self.play_motion.amount(slot)
         };
-        let card = clickable("best-match", cmd, cx)
+        let item = if tab.songs() {
+            Preview::Track(id)
+        } else {
+            Preview::Page(Page::Media(id))
+        };
+        let card = clickable("best-match", self.card_command(item, cmd), cx)
             .debug_selector(|| "best-match".into())
             .relative()
             .size_full()
             .when(!compact, |s| s.flex_col().items_start())
             .when(compact, |s| s.gap(px(16.)))
             .bg(rgb(if compact { 0x292929 } else { 0x181818 }))
+            .when(self.column_preview() == Some(item), |s| s.bg(rgb(0x343434)))
             .hover(move |s| s.bg(rgb(if compact { 0x393939 } else { 0x262626 })))
             .p(px(16.))
             .rounded(px(8.))
@@ -837,6 +843,9 @@ impl Spot {
                 .relative()
                 .group("preview-song")
                 .rounded(px(6.))
+                .when(self.column_preview() == Some(Preview::Track(id)), |s| {
+                    s.bg(rgb(LINE))
+                })
                 .hover(|s| s.bg(rgba(0xffffff1a)))
                 .w_full()
                 .h(px(if compact { COMPACT_ROW } else { ROW }))
@@ -844,8 +853,13 @@ impl Spot {
                 .px(px(if compact { 12. } else { 6. }))
                 .gap(px(if compact { 12. } else { 10. }))
                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                    if e.click_count() == 2 {
+                    if tab == Tab::Episodes {
+                        let open = s.card_command(Preview::Track(id), Cmd::Go(Page::Episode(id)));
+                        s.dispatch(open, w, cx)
+                    } else if e.click_count() == 2 {
                         s.dispatch(cmd, w, cx)
+                    } else if s.can_preview() {
+                        s.dispatch(Cmd::Preview(Some(Preview::Track(id))), w, cx)
                     }
                 }))
                 .child(
@@ -896,6 +910,13 @@ impl Spot {
                                 )),
                         ),
                 )
+                .when(tab == Tab::Episodes, |s| {
+                    s.child(
+                        episodes::save(id, self.likes.contains(&id), cx).when(compact, |s| {
+                            s.group_hover("preview-song", |s| s.mr(px(44.)))
+                        }),
+                    )
+                })
                 .when(tab == Tab::Tracks, |s| {
                     s.child(heart(id, self.likes.contains(&id), cx).when(compact, |s| {
                         s.group_hover("preview-song", |s| s.mr(px(44.)))

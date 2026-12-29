@@ -25,7 +25,7 @@ impl FrameClock {
 // The spectrum is a sibling of the cached app view. Only its canvas needs
 // rebuilding on an audio tick, including when a long playlist is open.
 pub(crate) struct PlayerWindow {
-    spot: Entity<Spot>,
+    pub(crate) spot: Entity<Spot>,
     audio: Option<visualizer::Audio>,
     frame: Option<Rc<Frame>>,
     clock: FrameClock,
@@ -72,20 +72,19 @@ impl PlayerWindow {
                     && let Some(audio) = &mut s.audio
                     && audio.has_changed().unwrap_or(false)
                 {
-                    let signal = *audio.borrow_and_update();
-                    if let Some(signal) = signal {
+                    let signal = audio.borrow_and_update();
+                    if let Some(signal) = signal.as_ref() {
                         let elapsed = now.duration_since(s.last_sample.replace(now).unwrap_or(now));
+                        let mode = s.spot.read(cx).player.prefs.settings.visualizer.mode;
                         let frame = s.frame.get_or_insert_with(Rc::default);
                         let frame = Rc::make_mut(frame);
-                        frame.pulse = signal.pulse;
-                        if s.spot.read(cx).player.prefs.settings.visualizer.mode != Mode::Glow {
-                            frame.analyse(&signal.samples, elapsed);
+                        if frame.update(mode, signal, elapsed) {
+                            cx.notify();
                         }
-                    } else {
-                        s.frame = None;
+                    } else if s.frame.take().is_some() {
                         s.last_sample = None;
+                        cx.notify();
                     }
-                    cx.notify();
                 }
                 s.schedule(window, cx);
             });
@@ -123,6 +122,9 @@ impl Render for PlayerWindow {
             .size_full()
             .bg(rgb(SIDE))
             .children(meter)
+            .when_some(self.spot.read(cx).ready_video(cx).cloned(), |s, video| {
+                s.child(div().absolute().inset_0().child(video))
+            })
             .child(AnyView::from(self.spot.clone()).cached(StyleRefinement::default().size_full()))
     }
 }
@@ -437,15 +439,7 @@ impl Spot {
         let mut style = self.player.prefs.settings.visualizer;
         let count = style.stops().len();
         match edit {
-            Edit::Mode(mode) => {
-                style.mode = mode;
-                if let Some(l) = &self.live {
-                    let _ = l
-                        .link
-                        .engine
-                        .send(soloist::Control::Visualize(mode != Mode::Off));
-                }
-            }
+            Edit::Mode(mode) => style.mode = mode,
             Edit::Fps(value) => style.fps = value,
             Edit::Bars(value) => style.bars = value,
             Edit::Strength(value) => style.strength = value,
@@ -475,6 +469,14 @@ impl Spot {
             }
             Edit::Remove(_) => return,
             Edit::Reverse => style.colors[..count].reverse(),
+        }
+        if style.capture_rate() != self.player.prefs.settings.visualizer.capture_rate()
+            && let Some(l) = &self.live
+        {
+            let _ = l
+                .link
+                .engine
+                .send(soloist::Control::Visualize(style.capture_rate()));
         }
         self.player.prefs.settings.visualizer = style;
         self.save();

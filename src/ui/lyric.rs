@@ -152,16 +152,19 @@ impl LyricMotion {
     pub(super) fn preview(
         &mut self,
         words: &account::Words,
+        track: &Track,
         current: Option<usize>,
-        cover: Option<u32>,
         width: f32,
         window: &mut Window,
-        cx: &Cx,
+        cx: &mut Cx,
     ) -> Div {
+        let episode = track.uri.starts_with("spotify:episode:");
         let bg = words
             .colors
             .map(|c| c.background)
-            .or_else(|| cover.map(|c| c >> 8))
+            .or_else(|| {
+                cover_tone(track_image(track, 300.), track.art, true, window, cx).map(|c| c >> 8)
+            })
             .unwrap_or(0x314453);
         let theme = Theme::new(bg, words.colors);
         let (card, font, height) = preview_card(width);
@@ -221,7 +224,15 @@ impl LyricMotion {
                 row()
                     .w_full()
                     .justify_between()
-                    .child(bold(tr::lyrics(), 15., theme.active))
+                    .child(bold(
+                        if episode {
+                            tr::transcript()
+                        } else {
+                            tr::lyrics()
+                        },
+                        15.,
+                        theme.active,
+                    ))
                     .child(
                         button(
                             "expand-preview",
@@ -233,7 +244,16 @@ impl LyricMotion {
                         )
                         .rounded_full()
                         .debug_selector(|| "expand-preview".into())
-                        .tooltip(|_, cx| cx.new(|_| Tip(tr::expand_lyrics())).into()),
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                Tip(if episode {
+                                    tr::transcript()
+                                } else {
+                                    tr::expand_lyrics()
+                                })
+                            })
+                            .into()
+                        }),
                     ),
             )
             .child(body)
@@ -245,6 +265,8 @@ pub(crate) struct LyricMotion {
     preview: Option<PreviewMotion>,
     background: Option<(u32, u32, Instant)>,
     scroll: ScrollHandle,
+    transcript: Option<ListState>,
+    followed: Option<usize>,
     pub(crate) paused: bool,
     transition: Option<(Option<usize>, Instant)>,
     slide: Option<(f32, f32, Instant)>,
@@ -253,12 +275,14 @@ pub(crate) struct LyricMotion {
 impl LyricMotion {
     pub fn reset_lines(&mut self) {
         self.preview = None;
+        self.transcript = None;
         self.scroll = ScrollHandle::new();
         self.transition = None;
         self.resume();
     }
 
     pub fn resume(&mut self) {
+        self.followed = None;
         self.paused = false;
         self.slide = None;
     }
@@ -317,6 +341,155 @@ impl LyricMotion {
 }
 
 impl Spot {
+    // Podcast transcripts can contain thousands of individually wrapped
+    // sentences. GPUI's variable-height list measures just the visible cues.
+    pub(super) fn transcript_lines(
+        &mut self,
+        view: Div,
+        theme: Theme,
+        width: f32,
+        height: f32,
+        cx: &Cx,
+    ) -> Div {
+        let l = self.live.as_mut().unwrap();
+        let words = l.words.as_ref().unwrap();
+        let count = words.lines.len();
+        let synced = words.synced;
+        let index = l.current_line(&self.player);
+        l.last_line = index;
+        let auto = synced && !self.player.prefs.settings.manual_lyrics;
+        let motion = &mut self.lyric_motion;
+        let list_state = motion.transcript.get_or_insert_with(|| {
+            let state = ListState::new(count, ListAlignment::Top, px(180.));
+            let weak = cx.weak_entity();
+            state.set_scroll_handler(move |_, _, cx| {
+                let _ = weak.update(cx, |spot, cx| {
+                    spot.lyric_motion.paused = true;
+                    cx.notify();
+                });
+            });
+            state
+        });
+        if list_state.item_count() != count {
+            list_state.reset(count);
+            motion.followed = None;
+        }
+        let font = if l.full_lyrics {
+            (width * 0.024).clamp(17., 24.)
+        } else {
+            15.
+        };
+        let inset = (width * 0.055).clamp(10., 64.);
+        let time_width = if self.player.track().seconds >= 3600 {
+            59.
+        } else {
+            43.
+        };
+        if auto && !motion.paused && motion.followed != index {
+            let current = index.unwrap_or_default();
+            // Retain a little context when the previous cue is short enough.
+            let previous = current.saturating_sub(1);
+            let room = (width - 2. * inset - time_width - 12.).max(40.);
+            let length = words.lines[previous].1.chars().count() as f32 * font * 0.65;
+            let short = (length / room).ceil() * font * 1.4 < (height - 110.) * 0.3;
+            list_state.scroll_to(ListOffset {
+                item_ix: if short { previous } else { current },
+                offset_in_item: px(0.),
+            });
+            motion.followed = index;
+        }
+        let weak = cx.weak_entity();
+        let cues = list(list_state.clone(), move |i, _, cx| {
+            weak.update(cx, |spot, cx| {
+                let Some((ms, text)) = spot
+                    .live
+                    .as_ref()
+                    .and_then(|l| l.words.as_ref())
+                    .and_then(|w| w.lines.get(i))
+                else {
+                    return div().into_any_element();
+                };
+                let active = index == Some(i);
+                let color = if synced {
+                    theme.line(i, index)
+                } else {
+                    theme.active
+                };
+                let cue = div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .py(px(8.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .when(active, |v| v.bg(rgba((theme.active << 8) | 0x18)))
+                    .when(synced, |v| {
+                        let time = ms / 1_000;
+                        let stamp = if time >= 3600 {
+                            format!("{}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)
+                        } else {
+                            duration(time as u32)
+                        };
+                        v.child(
+                            label(stamp, 13., color)
+                                .flex_none()
+                                .w(px(time_width))
+                                .mt(px(2.)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(font))
+                            .line_height(px(font * 1.4))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(color))
+                            .whitespace_normal()
+                            .child(text.clone()),
+                    );
+                let frame = div().w_full().px(px(inset));
+                if synced {
+                    frame
+                        .child(
+                            clickable(("cue", i), Cmd::SeekMs(*ms), cx)
+                                .debug_selector(move || format!("transcript-{i}"))
+                                .w_full()
+                                .hover(|s| s.bg(rgba((theme.active << 8) | 0x11)))
+                                .child(cue),
+                        )
+                        .into_any_element()
+                } else {
+                    frame.child(cue).into_any_element()
+                }
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+        });
+        view.child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .debug_selector(|| "transcript-lines".into())
+                .child(cues.size_full()),
+        )
+        .child(
+            row()
+                .h(px(48.))
+                .flex_none()
+                .px(px(16.))
+                .gap(px(8.))
+                .child(
+                    label(words.provider.clone(), 12., theme.active)
+                        .min_w_0()
+                        .flex_1(),
+                )
+                .when(auto && motion.paused, |r| r.child(resume_button(cx, theme))),
+        )
+    }
+
     pub(super) fn lyric_lines(
         &mut self,
         view: Div,

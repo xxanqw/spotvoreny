@@ -27,10 +27,11 @@ pub enum Column {
     Key,
     Waveform,
     Released,
+    Plays,
     Duration,
 }
 impl Column {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Album,
         Self::AddedBy,
         Self::Added,
@@ -38,6 +39,7 @@ impl Column {
         Self::Key,
         Self::Waveform,
         Self::Released,
+        Self::Plays,
         Self::Duration,
     ];
     pub fn sort(self) -> Option<Sort> {
@@ -48,6 +50,7 @@ impl Column {
             Self::Bpm => Sort::Bpm,
             Self::Key => Sort::Key,
             Self::Released => Sort::Released,
+            Self::Plays => Sort::Plays,
             Self::Duration => Sort::Duration,
             Self::Waveform => return None,
         })

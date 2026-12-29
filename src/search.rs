@@ -146,15 +146,7 @@ impl Batch {
                 return;
             }
             "episode" => {
-                self.tracks.push(Track {
-                    uri,
-                    title: name,
-                    explicit: v["explicit"].as_bool(),
-                    artist: v["show"]["name"].as_str().unwrap_or(tr::episode()).into(),
-                    album: string(&v["release_date"]),
-                    image: art(&v["images"]),
-                    ..Track::with_duration_ms(v["duration_ms"].as_u64().unwrap_or_default())
-                });
+                self.tracks.extend(crate::podcast::episode(v, None));
                 return;
             }
             "artist" => (Kind::Artist, tr::artist().into()),
@@ -516,9 +508,9 @@ impl Spot {
         let Some(entry) = self.find.recent.get(index).cloned() else {
             return;
         };
-        self.remember_search(entry.clone());
-        let cmd = match entry {
+        let cmd = match entry.clone() {
             Recent::Query(term) => {
+                self.remember_search(entry);
                 self.search.update(cx, |f, cx| f.set(&term, cx));
                 // Reopen on All, even if the previous search ended on a category.
                 self.find.tab = Tab::All;
@@ -540,6 +532,8 @@ impl Spot {
                     Command::Toggle
                 } else if play {
                     Command::PlayFrom(page, None)
+                } else if self.page == Page::Search {
+                    self.card_command(ui::Preview::Page(page), Command::Go(page))
                 } else {
                     Command::Go(page)
                 }
@@ -557,7 +551,7 @@ impl Spot {
                 } else {
                     return;
                 };
-                if play || self.player.tracks[id].uri.starts_with("spotify:episode:") {
+                let open = if play || self.player.tracks[id].uri.starts_with("spotify:episode:") {
                     if self.player.current == id && self.player.source == Page::Search {
                         Command::Toggle
                     } else {
@@ -565,9 +559,18 @@ impl Spot {
                     }
                 } else {
                     Command::Visit(id, Destination::Album)
+                };
+                if !play && self.page == Page::Search {
+                    self.card_command(ui::Preview::Track(id), open)
+                } else {
+                    open
                 }
             }
         };
+        // Keep the selected card under the pointer until it is opened.
+        if !matches!(cmd, Command::Preview(_)) {
+            self.remember_search(entry);
+        }
         self.dispatch(cmd, w, cx);
     }
 

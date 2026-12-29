@@ -81,6 +81,7 @@ impl Live {
         self.devices.poll = None;
         self.devices.confirming = false;
         self.status.clock = None;
+        self.status.playback_speed = None;
         self.status.context.clear();
         p.playing = false;
         p.upcoming.clear();
@@ -183,17 +184,7 @@ impl Live {
                 self.status.idle = false;
                 self.status.context = string(&state["context"]["uri"]);
                 let item = &state["item"];
-                let track = account::track(item).or_else(|| {
-                    let uri = item["uri"].as_str()?.strip_prefix("spotify:episode:")?;
-                    Some(Track {
-                        uri: format!("spotify:episode:{uri}"),
-                        title: string(&item["name"]),
-                        explicit: item["explicit"].as_bool(),
-                        artist: string(&item["show"]["name"]),
-                        image: account::art(&item["images"]),
-                        ..Track::with_duration_ms(item["duration_ms"].as_u64().unwrap_or_default())
-                    })
-                });
+                let track = account::track(item).or_else(|| crate::podcast::episode(item, None));
                 if let Some(track) = track {
                     let index = self.intern(p, track);
                     if index != p.current {

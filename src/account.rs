@@ -50,6 +50,12 @@ pub enum Request {
     Change(String, String, bool),
     Artist(String, String),
     Canvas(String, crate::canvas_video::Stream),
+    PlayVideo(
+        Box<crate::podcast::video::Manifest>,
+        tokio::sync::mpsc::Sender<crate::canvas_video::Picture>,
+        tokio::sync::watch::Receiver<crate::video::Timeline>,
+    ),
+    EpisodeDetails(u64, String),
     Lyrics(Track, bool),
     Play(Page, String, Value),
     PlayDj(Page, String, String),
@@ -78,7 +84,7 @@ pub struct LyricColors {
     pub text: Option<u32>,
     pub highlight: Option<u32>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Words {
     pub colors: Option<LyricColors>,
     pub lines: Vec<(u64, String)>,
@@ -167,6 +173,7 @@ pub enum Reply {
     AlreadyAdded(String, String),
     Artist(String, Card),
     ArtistHeader(usize, String, String, String),
+    EpisodeDetails(u64, Option<Box<crate::podcast::Details>>),
     Lyrics(String, Result<Option<Words>, &'static str>),
     Playing(Page),
     Audio(u64, Result<crate::playback::Settings, &'static str>),
@@ -186,6 +193,9 @@ pub fn valid(id: &str) -> bool {
 }
 pub fn track_id(uri: &str) -> Option<&str> {
     uri.strip_prefix("spotify:track:").filter(|id| valid(id))
+}
+fn playlist_item_uri(uri: &str) -> bool {
+    matches!(crate::share::parts(uri), Some(("track" | "episode", _)))
 }
 fn library_request(http: &Client, access: &str, uri: &str, on: bool) -> reqwest::RequestBuilder {
     http.request(
@@ -299,6 +309,8 @@ struct Account {
 enum Lane {
     Player,
     Audio,
+    Shows,
+    Episodes,
     Collection(Collection),
     Save(String),
 }
@@ -310,6 +322,14 @@ impl Request {
             Audio(..) => Lane::Audio,
             Load(c, _) | Refresh(c) => Lane::Collection(c.clone()),
             OlderRecent(_) => Lane::Collection(Collection::Recent),
+            Discover(Target::SavedShows, ..) => Lane::Shows,
+            SaveItem(_, item, _) if item.kind == crate::Kind::Show => Lane::Shows,
+            Discover(Target::Detail(_), _, Some(item))
+                if item.uri == crate::catalog::EPISODES_URI =>
+            {
+                Lane::Episodes
+            }
+            Like(track, _) if track.uri.starts_with("spotify:episode:") => Lane::Episodes,
             Like(..) => Lane::Collection(Collection::Liked),
             Edit(..) | Add(_, AddTo::New(_)) => Lane::Collection(Collection::Library),
             Add(_, AddTo::Existing(id)) => Lane::Collection(Collection::List(id.clone())),
@@ -591,11 +611,14 @@ impl Account {
             .await;
             let result = match spotify {
                 Ok(Some(words)) => Ok(Some(words)),
-                _ if external => crate::lyrics::lookup(&http, &track)
-                    .await
-                    .map_err(|_| tr::lrclib_failed()),
+                _ if external && track_id(&track.uri).is_some() => {
+                    crate::lyrics::lookup(&http, &track)
+                        .await
+                        .map_err(|_| tr::lrclib_failed())
+                }
                 Ok(None) => Ok(None),
                 Err(_) if session.is_none() => Err(tr::connect_librespot()),
+                Err(_) if track.uri.starts_with("spotify:episode:") => Err(tr::spotify_offline()),
                 Err(_) => Err(tr::lyrics_offline()),
             };
             let _ = events.send(Reply::Lyrics(track.uri, result));
@@ -693,6 +716,7 @@ impl Api {
             Request::Discover(target, offset, _) => {
                 Some(Reply::Discover(*target, *offset, Err(LoadError::Access)))
             }
+            Request::EpisodeDetails(serial, _) => Some(Reply::EpisodeDetails(*serial, None)),
             Request::Resolve(uri) => Some(Reply::Resolved(uri.clone(), None)),
             Request::SaveItem(n, item, _) => Some(Reply::SavedItem(*n, item.uri.clone(), None)),
             Request::Audio(key, ..) => Some(Reply::Audio(*key, Err(tr::request_failed()))),
@@ -984,6 +1008,7 @@ impl Api {
                     crate::Kind::Playlist | crate::Kind::Dj => "spotify:playlist:",
                     crate::Kind::Artist => "spotify:artist:",
                     crate::Kind::Album => "spotify:album:",
+                    crate::Kind::Show => "spotify:show:",
                     _ => anyhow::bail!("unsupported library item"),
                 };
                 ensure!(uri.strip_prefix(prefix).is_some_and(valid));
@@ -1049,15 +1074,32 @@ impl Api {
                 if collection != Collection::Recent {
                     params.push(("offset", &n))
                 }
+                if matches!(collection, Collection::List(_)) {
+                    params.push(("additional_types", "track,episode"));
+                }
                 let page = self.get(&path, &params).await?;
                 return Ok(self
                     .cache()
                     .page(&collection, offset, &page, cache::now(), &self.events)?
                     .map(|n| Load(collection, n)));
             }
+            EpisodeDetails(serial, uri) => {
+                let credentials = self.credentials.as_ref().context("missing session")?;
+                let mut slot = self.worker.lock().await;
+                let mut worker = take_worker(&mut slot, credentials).await?;
+                let info = worker.episode(&uri).await?;
+                *slot = Some(worker);
+                Reply::EpisodeDetails(serial, Some(info))
+            }
             Resolve(uri) => {
-                let id = track_id(&uri).context("invalid track")?;
-                let t = track(&self.get(&format!("/tracks/{id}"), &[]).await?);
+                let t = match crate::share::parts(&uri) {
+                    Some(("episode", id)) => crate::podcast::episode(
+                        &self.get(&format!("/episodes/{id}"), &[]).await?,
+                        None,
+                    ),
+                    Some(("track", id)) => track(&self.get(&format!("/tracks/{id}"), &[]).await?),
+                    _ => anyhow::bail!("invalid media URI"),
+                };
                 Reply::Resolved(uri, t)
             }
             Search(q) => {
@@ -1088,14 +1130,19 @@ impl Api {
             }
             Like(track, on) => {
                 let uri = track.uri.clone();
-                ensure!(track_id(&uri).is_some());
+                let episode = matches!(crate::share::parts(&uri), Some(("episode", _)));
+                ensure!(episode || track_id(&uri).is_some());
                 library_request(&self.http, &self.access, &uri, on)
                     .send()
                     .await?
                     .error_for_status()?;
-                self.cache().like(*track, on);
-                if self.cache().cancel(&Collection::Liked) {
-                    next = Some(Load(Collection::Liked, 0));
+                if episode {
+                    self.cache().store.saved_episode(*track, on);
+                } else {
+                    self.cache().like(*track, on);
+                    if self.cache().cancel(&Collection::Liked) {
+                        next = Some(Load(Collection::Liked, 0));
+                    }
                 }
                 Reply::Liked(uri, on)
             }
@@ -1138,7 +1185,7 @@ impl Api {
                 reply
             }
             Change(id, uri, add) => {
-                ensure!(valid(&id) && track_id(&uri).is_some());
+                ensure!(valid(&id) && playlist_item_uri(&uri));
                 // Check only the chosen destination, inside its serialized write lane.
                 // Never fetch the user's entire library when opening the picker.
                 if add {
@@ -1316,6 +1363,12 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                             });
                         }
                     }
+                    Request::PlayVideo(manifest, frames, timeline) => {
+                        a.tasks.spawn(async move {
+                            let _ = crate::video::episode(manifest, frames, timeline).await;
+                            None
+                        });
+                    }
                     Request::Lyrics(track, external) => a.lyrics(track, external),
                     Request::Session(cancel) => {
                         let result = tokio::select! {
@@ -1363,6 +1416,25 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn podcast_writes_follow_their_own_library_reads() {
+        let mut catalog = crate::catalog::Catalog::default();
+        let n = catalog.episode_collection();
+        let mut item = catalog.entries[n].item.clone();
+        let episodes = Request::Discover(Target::Detail(n), 0, Some(item.clone())).lane();
+        let shows = Request::Discover(Target::SavedShows, 0, None).lane();
+        item.uri = "spotify:show:1234567890123456789012".into();
+        let episode = Track {
+            uri: "spotify:episode:1234567890123456789012".into(),
+            ..Default::default()
+        };
+        assert!(episodes.is_some() && shows.is_some() && episodes != shows);
+        assert!(episodes == Request::Like(Box::new(episode), true).lane());
+        assert!(shows == Request::SaveItem(0, item, false).lane());
+        assert!(episodes != Request::Load(Collection::Liked, 0).lane());
+        assert!(shows != Request::Load(Collection::Library, 0).lane());
+    }
     #[tokio::test]
     async fn network_loss_keeps_both_grants_and_schedules_recovery() {
         // Drop the proxy connection before OAuth can reach the network.

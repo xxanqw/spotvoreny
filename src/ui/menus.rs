@@ -208,7 +208,7 @@ impl Spot {
                 if sort == Sort::Date && self.spotify_playlist() {
                     return false;
                 }
-                sort.part().is_none()
+                (sort.part().is_none() && sort != Sort::Plays)
                     || (self.customizable()
                         && prefs.columns.0.iter().any(|c| c.sort() == Some(sort)))
             })

@@ -156,6 +156,9 @@ impl Style {
     pub fn frame_rate(&self) -> u16 {
         self.fps.clamp(MIN_FPS, MAX_FPS)
     }
+    pub fn capture_rate(&self) -> Option<u16> {
+        (self.mode != Mode::Off).then(|| self.frame_rate())
+    }
     pub fn from_fraction(value: f32) -> u16 {
         MIN_FPS + (value.clamp(0., 1.) * f32::from(MAX_FPS - MIN_FPS)).round() as u16
     }
@@ -189,7 +192,36 @@ impl Default for Frame {
 }
 
 impl Frame {
-    pub fn analyse(&mut self, input: &Samples, elapsed: Duration) {
+    // Only calculate what the selected renderer consumes. Silence and a
+    // settled glow need no repaint, even when PipeWire keeps sending samples.
+    pub fn update(&mut self, mode: Mode, input: &Signal, elapsed: Duration) -> bool {
+        let pulse = if input.pulse > 0.01 { input.pulse } else { 0. };
+        let changed = self.pulse != pulse;
+        self.pulse = pulse;
+        match mode {
+            Mode::Off => false,
+            Mode::Glow => changed,
+            Mode::Wave => {
+                let old = self.wave;
+                self.waveform(&input.samples);
+                changed || old != self.wave
+            }
+            Mode::Spectrum | Mode::Mirror | Mode::Contour => {
+                let levels = self.levels;
+                let peaks = self.peaks;
+                self.spectrum(&input.samples, elapsed);
+                changed || levels != self.levels || (mode.uses_bars() && peaks != self.peaks)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn analyse(&mut self, input: &Samples, elapsed: Duration) {
+        self.waveform(input);
+        self.spectrum(input, elapsed);
+    }
+
+    fn waveform(&mut self, input: &Samples) {
         // Align the scope to a rising zero crossing to keep sustained notes steady.
         let start = (1..SAMPLES - POINTS * 3)
             .rev()
@@ -200,37 +232,55 @@ impl Frame {
         for (i, y) in self.wave.iter_mut().enumerate() {
             *y = (input[start + i * 3] * 2.).clamp(-1., 1.);
         }
+    }
 
+    fn spectrum(&mut self, input: &Samples, elapsed: Duration) {
         static HANN: std::sync::LazyLock<[f32; FFT]> = std::sync::LazyLock::new(|| {
             std::array::from_fn(|i| {
                 let phase = std::f32::consts::TAU * i as f32 / FFT as f32;
                 0.5 - 0.5 * phase.cos()
             })
         });
-        let mut window = std::array::from_fn(|i| input[SAMPLES - FFT + i] * HANN[i]);
-        let spectrum = microfft::real::rfft_512(&mut window);
-        let magnitudes: [f32; BINS] = std::array::from_fn(|i| spectrum[i].norm_sqr().sqrt());
+        let tail = &input[SAMPLES - FFT..];
+        let magnitudes: [f32; BINS] = if tail.iter().all(|&sample| sample == 0.) {
+            [0.; BINS]
+        } else {
+            let hann = &*HANN;
+            let mut window = std::array::from_fn(|i| tail[i] * hann[i]);
+            let spectrum = microfft::real::rfft_512(&mut window);
+            std::array::from_fn(|i| spectrum[i].norm_sqr().sqrt())
+        };
 
-        // Like Spotifast's WideAnalyser, integrate linear magnitudes over
-        // semitone bands. Fractional bins share bass energy between bars.
+        // The integral of each semitone band is a fixed weighted sum of
+        // adjacent FFT bins. Compute fractional bin overlaps only once.
         // Skip bin zero, which microfft also uses to store Nyquist.
-        static EDGES: std::sync::LazyLock<[f32; BANDS + 1]> = std::sync::LazyLock::new(|| {
+        type Weights = (usize, Box<[f32]>);
+        static FILTERS: std::sync::LazyLock<[Weights; BANDS]> = std::sync::LazyLock::new(|| {
             let scale = (BINS - 1) as f32 / (BANDS as f32 / 12.).exp2();
-            std::array::from_fn(|i| 1. + ((i as f32 / 12.).exp2() - 1.) * scale)
+            let edge = |i: usize| 1. + ((i as f32 / 12.).exp2() - 1.) * scale;
+            std::array::from_fn(|i| {
+                let mut left = edge(i);
+                let end = edge(i + 1);
+                let start = left as usize;
+                let mut weights = vec![0.; end.ceil() as usize + 1 - start];
+                while left < end {
+                    let k = left as usize;
+                    let right = end.min((k + 1) as f32);
+                    let fraction = (left + right) * 0.5 - k as f32;
+                    weights[k - start] += (right - left) * (1. - fraction);
+                    weights[k + 1 - start] += (right - left) * fraction;
+                    left = right;
+                }
+                (start, weights.into_boxed_slice())
+            })
         });
         let dt = elapsed.as_secs_f32();
-        for i in 0..BANDS {
-            let mut left = EDGES[i];
-            let end = EDGES[i + 1];
-            let mut sum = 0.;
-            while left < end {
-                let k = left as usize;
-                let right = end.min((k + 1) as f32);
-                let fraction = (left + right) * 0.5 - k as f32;
-                let value = magnitudes[k] + fraction * (magnitudes[k + 1] - magnitudes[k]);
-                sum += value * (right - left);
-                left = right;
-            }
+        for (i, (start, weights)) in FILTERS.iter().enumerate() {
+            let sum: f32 = magnitudes[*start..]
+                .iter()
+                .zip(weights.iter())
+                .map(|(value, weight)| value * weight)
+                .sum();
             // Fifteen rows at full height. Ignore sub-pixel noise.
             let level = (sum / 15.).min(1.).max(self.levels[i] - 3. * dt);
             self.levels[i] = if level < 0.01 { 0. } else { level };
@@ -302,6 +352,13 @@ pub fn meter_gain(percent: u8) -> f32 {
 }
 
 const BLOCK_BYTES: usize = HOP * 2 * size_of::<f32>();
+const MAX_HOPS: usize = SAMPLES / HOP;
+
+// Read several analysis blocks at once at normal frame rates, but preserve
+// the original 128-sample resolution for bass attacks and high-refresh modes.
+fn capture_hops(fps: u16) -> usize {
+    (RATE / (HOP * usize::from(fps.max(1)))).clamp(1, MAX_HOPS)
+}
 
 fn push_block(input: &mut Samples, bytes: &[u8; BLOCK_BYTES], gain: f32) {
     if gain == 0. {
@@ -325,13 +382,15 @@ async fn capture(
     pid: Option<u32>,
     tx: &Publisher,
     gain: &tokio::sync::watch::Receiver<f32>,
+    hops: usize,
 ) -> Result<()> {
     let name = format!("spotvoreny-vis-{}", std::process::id());
     let props = format!(
         "{{ node.name = \"{name}\" node.autoconnect = false node.dont-fallback = true node.dont-reconnect = true }}"
     );
-    // pw-cat buffers stdout in 4096-byte bursts (~12 ms of stereo f32 PCM).
-    // Pass each PipeWire block through immediately, even at high refresh rates.
+    // Request the same cadence from PipeWire. Batching read_exact alone
+    // would still wake the runtime for every 128-sample write to the pipe.
+    let latency = (hops * HOP).to_string();
     let mut child = Command::new("stdbuf")
         .args([
             "-o0",
@@ -341,7 +400,7 @@ async fn capture(
             "--target",
             "0",
             "--latency",
-            "4ms",
+            &latency,
             "--rate",
             &RATE.to_string(),
             "--format",
@@ -385,12 +444,14 @@ async fn capture(
     }
     let mut input = [0f32; SAMPLES];
     let mut bass = BassPulse::default();
-    let mut bytes = [0u8; BLOCK_BYTES];
+    let mut bytes = [0u8; BLOCK_BYTES * MAX_HOPS];
+    let batch = &mut bytes[..BLOCK_BYTES * hops];
+    let mut silent = 0;
     loop {
         // A suspended stream can stop delivering blocks instead of sending
         // zeros. Clear the last image promptly, keeping the pending read
         // intact so a partial stereo sample stays aligned when audio resumes.
-        let mut read = std::pin::pin!(stream.read_exact(&mut bytes));
+        let mut read = std::pin::pin!(stream.read_exact(batch));
         if let Ok(result) = timeout(Duration::from_millis(100), &mut read).await {
             result?;
         } else {
@@ -400,11 +461,30 @@ async fn capture(
             timeout(Duration::from_millis(1900), read).await??;
         }
         let gain = *gain.borrow();
-        push_block(&mut input, &bytes, gain);
-        if gain == 0. {
-            bass = BassPulse::default();
+        let mut pulse = 0.;
+        for block in batch.as_chunks::<BLOCK_BYTES>().0 {
+            push_block(&mut input, block, gain);
+            let samples = &input[SAMPLES - HOP..];
+            if samples.iter().all(|value| *value == 0.) {
+                // All decay envelopes have settled after one second. Avoid
+                // denormal filter state and repeated publication of zeros.
+                if silent >= RATE {
+                    continue;
+                }
+                silent += HOP;
+                if silent >= RATE {
+                    bass = BassPulse::default();
+                    tx.send_replace(None);
+                    continue;
+                }
+            } else {
+                silent = 0;
+            }
+            pulse = bass.advance(samples);
         }
-        let pulse = bass.advance(&input[SAMPLES - HOP..]);
+        if silent >= RATE {
+            continue;
+        }
         // Keep only the newest overlapping window. The display samples it at
         // its own cadence, so a hidden window never builds a backlog of FFTs.
         tx.send_replace(Some(Signal {
@@ -414,9 +494,24 @@ async fn capture(
     }
 }
 
-pub async fn monitor(pid: Option<u32>, tx: Publisher, gain: tokio::sync::watch::Receiver<f32>) {
+pub async fn monitor(
+    pid: Option<u32>,
+    tx: Publisher,
+    gain: tokio::sync::watch::Receiver<f32>,
+    mut rate: tokio::sync::watch::Receiver<Option<u16>>,
+) {
     while !tx.is_closed() {
-        let result = capture(pid, &tx, &gain).await;
+        let Some(hops) = rate.borrow_and_update().map(capture_hops) else {
+            break;
+        };
+        let result = tokio::select! {
+            _ = tx.closed() => return,
+            change = rate.wait_for(|fps| fps.map(capture_hops) != Some(hops)) => {
+                if change.is_err() { return }
+                continue;
+            }
+            result = capture(pid, &tx, &gain, hops) => result,
+        };
         tx.send_replace(None);
         if result
             .err()
@@ -433,6 +528,48 @@ pub async fn monitor(pid: Option<u32>, tx: Publisher, gain: tokio::sync::watch::
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn capture_is_batched_without_undersampling_the_display() {
+        for fps in MIN_FPS..=MAX_FPS {
+            let hops = capture_hops(fps);
+            assert!((1..=MAX_HOPS).contains(&hops));
+            assert!(RATE >= HOP * hops * usize::from(fps));
+        }
+        assert_eq!(capture_hops(60), 5);
+        assert_eq!(capture_hops(240), 1);
+        assert_eq!(
+            Style {
+                mode: Mode::Off,
+                ..Style::default()
+            }
+            .capture_rate(),
+            None
+        );
+    }
+
+    #[test]
+    fn analysis_skips_hidden_modes_and_does_not_redraw_silence() {
+        let input = Signal {
+            samples: std::array::from_fn(|i| (i as f32 * 0.1).sin()),
+            pulse: 0.8,
+        };
+        let silence = Signal {
+            samples: [0.; SAMPLES],
+            pulse: 0.,
+        };
+        let mut frame = Frame::default();
+        let dt = Duration::from_secs(1);
+        assert!(frame.update(Mode::Glow, &input, dt));
+        assert_eq!(frame.levels, [0.; BANDS]);
+        assert_eq!(frame.wave, [0.; POINTS]);
+        assert!(!frame.update(Mode::Glow, &input, dt));
+        assert!(frame.update(Mode::Wave, &input, dt));
+        assert_eq!(frame.levels, [0.; BANDS]);
+        assert!(frame.update(Mode::Spectrum, &input, dt));
+        assert!(frame.update(Mode::Spectrum, &silence, dt));
+        assert!(!frame.update(Mode::Spectrum, &silence, dt));
+    }
 
     fn object(id: u64, kind: &str, props: Value) -> Value {
         json!({"id":id,"type":format!("PipeWire:Interface:{kind}"),"info":{"props":props}})

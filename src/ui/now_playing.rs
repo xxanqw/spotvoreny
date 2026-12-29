@@ -1,5 +1,5 @@
 use super::*;
-use crate::canvas_video::{Picture, Stream};
+use crate::canvas_video::Stream;
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
@@ -29,17 +29,15 @@ impl CanvasReveal {
 
 pub(crate) struct CanvasView {
     uri: String,
-    picture: Option<Picture>,
-    displayed: Option<Picture>,
+    pub(super) frames: Entity<VideoLayer>,
     reveal: CanvasReveal,
     playing: watch::Sender<bool>,
-    _reader: Task<()>,
 }
 
 impl CanvasView {
-    fn new(uri: String, live: &live::Live, parent: EntityId, cx: &mut Context<Self>) -> Self {
+    fn new(uri: String, live: &live::Live, cx: &mut Cx) -> Self {
         let (playing, active) = watch::channel(true);
-        let (frames, mut rx) = mpsc::channel(1);
+        let (frames, input) = mpsc::channel(1);
         live.request(account::Request::Canvas(
             uri.clone(),
             Stream {
@@ -47,70 +45,12 @@ impl CanvasView {
                 playing: active,
             },
         ));
-        let reader = cx.spawn(async move |view, cx| {
-            // The receiver and GPU texture belong to this track's view.
-            // Late frames from a previous song cannot overwrite a new one.
-            loop {
-                let next = rx.recv().await;
-                let done = next.is_none();
-                let result = view.update(cx, |s, cx| {
-                    // Only the first frame and a return to the cover change the panel layout.
-                    if s.picture.is_some() != next.is_some() {
-                        App::notify(cx, parent);
-                    }
-                    // The decoder can outrun presentation or run while minimized.
-                    // Superseded frames that never rendered have no GPU resources.
-                    s.picture = next;
-                    cx.notify();
-                });
-                if done || result.is_err() {
-                    break;
-                }
-            }
-        });
         Self {
             uri,
-            picture: None,
-            displayed: None,
+            frames: VideoLayer::new(input, false, cx),
             reveal: CanvasReveal::default(),
             playing,
-            _reader: reader,
         }
-    }
-
-    fn retire(&mut self, window: &Window) {
-        let Some(old) = self.displayed.take() else {
-            return;
-        };
-        // GPUI 0.2.2 removes an empty atlas texture immediately. Blade only
-        // waits for the previous submission when presenting its replacement.
-        // Frame callbacks run *before* presentation, so leave a full frame
-        // between replacing the image and removing it from this window's atlas.
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, _| {
-                let _ = window.drop_image(old);
-            });
-        });
-    }
-}
-
-impl Render for CanvasView {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        if self.displayed != self.picture {
-            self.retire(window);
-            self.displayed = self.picture.clone();
-        }
-        div()
-            .size_full()
-            .overflow_hidden()
-            .when_some(self.picture.clone(), |el, picture| {
-                el.debug_selector(|| "canvas-video".into()).child(
-                    img(picture)
-                        .size_full()
-                        .object_fit(ObjectFit::Cover)
-                        .rounded(px(PANEL_RADIUS)),
-                )
-            })
     }
 }
 
@@ -119,14 +59,17 @@ impl Spot {
         let open = self.web.stage == Setup::Player
             && !self.queue
             && !self.devices_open()
+            && self.column_preview().is_none()
             && (self.large || !self.now_collapsed)
             && !self.player.prefs.settings.disable_now_playing
             && !self.live.as_ref().is_some_and(|l| l.full_lyrics);
         if self.web.stage == Setup::Player
             && let Some(l) = &mut self.live
         {
-            l.sync_details(&self.player, open);
-            if open && !l.side_lyrics {
+            let reading = self.page == Page::Episode(self.player.current)
+                && self.podcast.tab == podcast::Tab::Transcript;
+            l.sync_details(&self.player, open || reading);
+            if reading || open && !l.side_lyrics {
                 l.last_line = l.current_line(&self.player);
             }
         }
@@ -143,17 +86,11 @@ impl Spot {
                 && account::track_id(uri).is_some()
         });
         if let Some(view) = &self.canvas_view {
-            let state = view.read(cx);
-            let keep = live.is_some() && &state.uri == uri;
-            // A closed panel, a new track and end-of-stream all remove the
-            // child from the scene without calling CanvasView::render again.
-            if (!keep || state.picture.is_none()) && state.displayed.is_some() {
-                view.update(cx, |state, _| state.retire(window));
-            }
+            let keep = live.is_some() && &view.uri == uri;
+            view.frames.update(cx, |layer, _| layer.reset(keep, window));
             if keep {
-                let state = view.read(cx);
-                if *state.playing.borrow() != self.player.playing {
-                    state.playing.send_replace(self.player.playing);
+                if *view.playing.borrow() != self.player.playing {
+                    view.playing.send_replace(self.player.playing);
                 }
                 return;
             }
@@ -162,17 +99,16 @@ impl Spot {
             self.canvas_view = None;
             return;
         };
-        let parent = cx.entity_id();
         self.canvas_view = self
             .player
             .playing
-            .then(|| cx.new(|cx| CanvasView::new(uri.clone(), live, parent, cx)));
+            .then(|| CanvasView::new(uri.clone(), live, cx));
     }
 
-    pub(super) fn ready_canvas(&self, cx: &App) -> Option<&Entity<CanvasView>> {
+    pub(super) fn ready_canvas(&self, cx: &App) -> Option<&CanvasView> {
         self.canvas_view
             .as_ref()
-            .filter(|v| v.read(cx).picture.is_some())
+            .filter(|v| v.frames.read(cx).ready())
     }
 
     pub(super) fn now_playing(
@@ -190,8 +126,13 @@ impl Spot {
         let liked = self.likes.contains(&id);
         let video = self.ready_canvas(cx);
         let has_video = video.is_some();
+        let hover = window.use_keyed_state("now-hover", cx, |_, _| false);
+        let reveal_controls = *hover.read(cx);
+        let share = Link::Track(id).available(p) && (has_video || reveal_controls);
+        let info_width = width - 30. - if valid { 32. } else { 0. } - if share { 32. } else { 0. };
+        let show_label = episode.then(|| single_line(&t.artist, info_width, 14., window));
         let reveal = video.map_or(0., |v| {
-            let motion = &v.read(cx).reveal;
+            let motion = &v.reveal;
             let amount = motion.amount(cx.background_executor().now());
             if (motion.expanded && amount < 1.) || (!motion.expanded && amount > 0.) {
                 window.request_animation_frame();
@@ -205,19 +146,30 @@ impl Spot {
         let fitted = full.min(h - caption);
         let height = compact + (fitted + caption - compact) * reveal;
         let m = &self.motion[Pane::Now as usize];
+        let title_size = if episode {
+            if width < 300. { 18. } else { 21. }
+        } else {
+            24.
+        };
+        let display_title = if episode {
+            single_line_weight(&t.title, info_width, title_size, FontWeight::BOLD, window)
+        } else {
+            t.title.clone()
+        };
         let title = clickable(
             "side-album",
             if episode {
-                Cmd::OpenTrack(id)
+                Cmd::Go(Page::Episode(id))
             } else {
                 Cmd::Visit(id, Destination::Album)
             },
             cx,
         )
         .debug_selector(|| "side-album".into())
+        .when(display_title != t.title, |s| full_text_tip(s, &t.title))
         .max_w_full()
         .child(
-            bold(t.title.clone(), 24., INK)
+            bold(display_title, title_size, INK)
                 .line_height(px(30.))
                 .whitespace_normal()
                 .line_clamp(2)
@@ -229,6 +181,7 @@ impl Spot {
             .mr(px(8.))
             .child(
                 col()
+                    .debug_selector(|| "side-info-labels".into())
                     .flex_1()
                     .min_w_0()
                     .items_start()
@@ -240,19 +193,16 @@ impl Spot {
                             Some((id, cx)),
                             14.,
                             if has_video { INK } else { SUB },
-                            None,
+                            show_label.as_deref(),
                         )
                         .max_w_full(),
                     ),
             )
-            .when(Link::Track(id).available(p), |el| {
-                el.child(
-                    share_button("share-current", Link::Track(id), INK, cx)
-                        .rounded_full()
-                        .when(!has_video, |el| {
-                            el.opacity(0.).group_hover("now-panel", |s| s.opacity(1.))
-                        }),
-                )
+            .when(share, |el| {
+                el.child(share_button("share-current", Link::Track(id), INK, cx).rounded_full())
+            })
+            .when(valid && episode, |el| {
+                el.child(episodes::save(id, liked, cx))
             })
             .when(valid && !episode, |el| {
                 el.child(
@@ -292,7 +242,55 @@ impl Spot {
             .id("now-hero")
             .debug_selector(|| "now-hero".into())
             .when(valid, |el| track_menu(el, id, cx));
-        let hero = if let Some(video) = video {
+        let hero = if let Some(video) = &self.episode_video {
+            hero.flex()
+                .flex_col()
+                .pt(px(60.))
+                .pb(px(12.))
+                .gap(px(14.))
+                .child(
+                    video
+                        .element(cx)
+                        .mx(px(16.))
+                        .h(px(((width - 32.) * 9. / 16.).min(h * 0.6)))
+                        .child(
+                            row()
+                                .absolute()
+                                .right(px(8.))
+                                .top(px(8.))
+                                .gap(px(4.))
+                                .opacity(0.)
+                                .group_hover("now-panel", |s| s.opacity(1.))
+                                .child(
+                                    button(
+                                        "episode-fullscreen",
+                                        "expand",
+                                        16.,
+                                        INK,
+                                        Cmd::Fullscreen,
+                                        cx,
+                                    )
+                                    .bg(rgba(0x00000088)),
+                                )
+                                .child(
+                                    button(
+                                        "episode-expand",
+                                        "open-panel",
+                                        16.,
+                                        INK,
+                                        Cmd::Large,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "episode-expand".into())
+                                    .bg(rgba(0x00000088)),
+                                ),
+                        ),
+                )
+                .when_some(self.live.as_ref(), |s, l| {
+                    s.child(episodes::controls(id, l, width, window, cx))
+                })
+                .child(info)
+        } else if let Some(video) = video {
             // Reveal the bottom of the same top-aligned frame. Only shrink
             // it when a short window can't fit a full-width portrait clip.
             let frame_h = full + (fitted - full) * reveal;
@@ -312,14 +310,11 @@ impl Spot {
                             if !e.standard_click() {
                                 return;
                             }
-                            let Some(view) = s.ready_canvas(cx) else {
+                            let Some(view) = s.canvas_view.as_mut() else {
                                 return;
                             };
-                            let expanded = view.update(cx, |v, cx| {
-                                v.reveal.toggle(cx.background_executor().now());
-                                v.reveal.expanded
-                            });
-                            if expanded {
+                            view.reveal.toggle(cx.background_executor().now());
+                            if view.reveal.expanded {
                                 s.motion[Pane::Now as usize].slide_to(0.);
                             }
                             cx.stop_propagation();
@@ -332,7 +327,7 @@ impl Spot {
                                 .left(px((width - frame_w) * 0.5))
                                 .w(px(frame_w))
                                 .h(px(frame_h))
-                                .child(video.clone()),
+                                .child(video.frames.read(cx).slot()),
                         )
                         .child(at(clear, mid - clear).child(gradient(180., 0x12121200, 0x121212cc)))
                         .child(at(mid, solid - mid).child(gradient(180., 0x121212cc, 0x121212ff)))
@@ -343,13 +338,16 @@ impl Spot {
             hero.flex()
                 .flex_col()
                 .pt(px(64.))
-                .pb(px(28.))
+                .pb(px(if episode { 14. } else { 28. }))
                 .gap(px(16.))
                 .child(
                     panel_cover(t, width - 32., window, cx)
                         .ml(px(16.))
                         .debug_selector(|| "panel-cover".into()),
                 )
+                .when_some(self.live.as_ref().filter(|_| episode), |s, l| {
+                    s.child(episodes::controls(id, l, width, window, cx))
+                })
                 .child(info)
         };
         let mut content = col()
@@ -359,19 +357,15 @@ impl Spot {
             .w_full()
             .pb(px(16.))
             .child(hero);
-        if let Some(l) = &self.live
-            && !episode
-        {
+        if let Some(l) = &self.live {
+            if episode {
+                content = content.child(episodes::info(p, l, width, window, cx));
+            }
             if let Some(words) = l.words.as_ref().filter(|w| !w.lines.is_empty()) {
-                let tone = if words.colors.is_none() {
-                    cover_tone(track_image(t, 300.), t.art, true, window, cx)
-                } else {
-                    None
-                };
                 content = content.child(self.lyric_motion.preview(
                     words,
+                    t,
                     l.last_line,
-                    tone,
                     width,
                     window,
                     cx,
@@ -426,16 +420,30 @@ impl Spot {
                     .child(skeleton::line(0.7, 12.)),
             );
         }
-        let context = match p.source {
+        let source = if episode { Page::Episode(id) } else { p.source };
+        let context = match source {
+            Page::Episode(i) => p.tracks.get(i).map(|episode| episode.title.as_str()),
             Page::Liked => Some(tr::liked_songs()),
             Page::List(i) => p.prefs.playlists.get(i).map(|list| list.title.as_str()),
             Page::Media(i) => p.catalog.entries.get(i).map(|e| e.item.name.as_str()),
             _ => None,
         }
         .filter(|title| !title.is_empty() && p.dj_uri(p.source).is_none());
-        let hover = window.use_keyed_state("now-hover", cx, |_, _| false);
-        let reveal_controls = *hover.read(cx);
-        let caption = bold(context.unwrap_or(tr::now_playing()).to_owned(), 16., INK);
+        // The source owns the space between the visible buttons. An invisible
+        // button would still occupy its 32 px and intercept clicks.
+        let left = if reveal_controls { 8. + 32. + 4. } else { 16. };
+        let actions = if reveal_controls {
+            32. + if valid { 32. } else { 0. }
+        } else {
+            0.
+        };
+        let room = width - left - 16. - actions;
+        let title = context.unwrap_or(tr::now_playing());
+        let shown = single_line_weight(title, room, 16., FontWeight::BOLD, window);
+        let shortened = shown != title;
+        let caption = line_label(shown, 16., INK)
+            .font_weight(FontWeight::BOLD)
+            .debug_selector(|| "now-caption".into());
         let buttons = row()
             .absolute()
             .top(px(16.))
@@ -454,9 +462,11 @@ impl Spot {
                     .pl(px(if reveal_controls { 4. } else { 8. }))
                     .flex_1()
                     .min_w_0()
+                    .debug_selector(|| "now-caption-slot".into())
                     .child(if context.is_some() {
-                        clickable("now-source", Cmd::Go(p.source), cx)
+                        clickable("now-source", Cmd::Go(source), cx)
                             .debug_selector(|| "now-source".into())
+                            .when(shortened, |s| full_text_tip(s, title))
                             .max_w_full()
                             .child(caption.hover_underline(None))
                             .into_any_element()
@@ -464,7 +474,7 @@ impl Spot {
                         caption.into_any_element()
                     }),
             )
-            .when(valid, |el| {
+            .when(reveal_controls && valid, |el| {
                 el.child(
                     button(
                         "now-options",
@@ -475,18 +485,18 @@ impl Spot {
                         cx,
                     )
                     .debug_selector(|| "now-options".into())
-                    .opacity(if reveal_controls { 1. } else { 0. })
                     .rounded_full()
                     .tooltip(|_, cx| cx.new(|_| Tip(tr::actions())).into()),
                 )
             })
-            .child(
-                button("expand-now", "open-panel", 17., INK, Cmd::Large, cx)
-                    .debug_selector(|| "expand-now".into())
-                    .opacity(if reveal_controls { 1. } else { 0. })
-                    .rounded_full()
-                    .tooltip(|_, cx| cx.new(|_| Tip(tr::expand())).into()),
-            );
+            .when(reveal_controls, |el| {
+                el.child(
+                    button("expand-now", "open-panel", 17., INK, Cmd::Large, cx)
+                        .debug_selector(|| "expand-now".into())
+                        .rounded_full()
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr::expand())).into()),
+                )
+            });
         let weak = cx.weak_entity();
         let fade_start = if has_video { height - 200. } else { 0. };
         let view = viewport(Pane::Now, h, cx)
@@ -524,7 +534,13 @@ impl Spot {
             })
             .child(buttons)
             .child(thumb(m, h, Pane::Now, cx));
-        panel(width).occlude().child(view)
+        panel(width)
+            .when_some(self.ready_video(cx), |el, video| {
+                el.bg(rgba(0))
+                    .child(video.read(cx).backdrop(rgb(BG).into()))
+            })
+            .occlude()
+            .child(view)
     }
 }
 
@@ -539,7 +555,7 @@ fn panel_cover(t: &Track, size: f32, window: &mut Window, cx: &mut Cx) -> Div {
         if url.is_empty() {
             continue;
         }
-        match window.use_asset::<assets::SquareArt>(&art_resource(url), cx) {
+        match assets::art::<assets::SquareArt>(window, &art_resource(url), cx) {
             Some(Ok(photo)) => {
                 image = Some(photo);
                 break;
@@ -588,7 +604,7 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
     if banner {
         let source = art_resource(&card.banner);
         let photo = ImageSource::from(move |window: &mut Window, cx: &mut App| {
-            window.use_asset::<assets::CroppedArt<3, 2>>(&source, cx)
+            assets::art::<assets::CroppedArt<3, 2>>(window, &source, cx)
         });
         header = header
             .child(
@@ -648,4 +664,75 @@ fn artist_card(card: &account::Card, fallback: &str, width: f32, cx: &Cx) -> Div
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Page, Player, Spot, single_line_weight, text_width_weight};
+    use gpui::{FontWeight, Modifiers, TestAppContext, point, px, size};
+
+    #[gpui::test]
+    fn source_reclaims_the_header_when_the_pointer_leaves(cx: &mut TestAppContext) {
+        const TITLE: &str = "Музика на весь вечір 👩🏽‍🎤 • Київ та Львів";
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.prefs.playlists[0].title = TITLE.into();
+            let mut s = Spot::new(w, cx, p);
+            s.page = Page::Home;
+            s
+        });
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("now-options").is_none());
+        assert!(cx.debug_bounds("expand-now").is_none());
+        let mut options = None;
+        for width in [238, 375, 560, 238] {
+            spot.update(cx, |s, cx| {
+                s.player.prefs.settings.player_width = Some(width);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let hero = cx.debug_bounds("now-hero").unwrap();
+            for hover in [false, true, false] {
+                let pointer = if hover {
+                    hero.center()
+                } else {
+                    point(px(4.), px(4.))
+                };
+                cx.simulate_mouse_move(pointer, None, Modifiers::default());
+                cx.run_until_parked();
+                let source = cx.debug_bounds("now-source").unwrap();
+                let slot = cx.debug_bounds("now-caption-slot").unwrap();
+                let left = hero.left() + px(if hover { 44. } else { 16. });
+                let right = hero.right() - px(if hover { 80. } else { 16. });
+                assert_eq!(source.left(), left);
+                assert_eq!(slot.right(), right);
+                assert_eq!(cx.debug_bounds("now-caption").unwrap(), source);
+                assert!(source.right() <= right);
+                if hover {
+                    let button = cx.debug_bounds("now-options").unwrap();
+                    assert_eq!(button.left(), right);
+                    options = Some(button.center());
+                    assert!(cx.debug_bounds("collapse-now").unwrap().right() < left);
+                }
+                cx.update(|window, _| {
+                    let room = f32::from(right - left);
+                    let shown = single_line_weight(TITLE, room, 16., FontWeight::BOLD, window);
+                    let measured = text_width_weight(&shown, 16., FontWeight::BOLD, window);
+                    assert!((source.size.width - px(measured.ceil())).abs() <= px(1.));
+                    assert_eq!(
+                        shown.ends_with('…'),
+                        text_width_weight(TITLE, 16., FontWeight::BOLD, window) > room
+                    );
+                });
+            }
+        }
+        // After leaving the panel, the source also owns the old options hit area.
+        let source = cx.debug_bounds("now-source").unwrap();
+        let previous_options = options.unwrap();
+        assert!(source.contains(&previous_options));
+        cx.simulate_click(previous_options, Modifiers::default());
+        assert_eq!(spot.read_with(cx, |s, _| s.page), Page::List(0));
+        assert!(spot.read_with(cx, |s, _| s.popup.is_none() && !s.large));
+    }
 }

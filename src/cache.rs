@@ -20,6 +20,8 @@ use std::{
 const MINUTE: u64 = 60;
 const SAVED_LIBRARY: &str = "library-v4";
 const SAVED_ALBUMS: &str = "saved-albums";
+const SAVED_SHOWS: &str = "saved-shows";
+const SAVED_EPISODES: &str = "saved-episodes";
 const FOLLOWED_ARTISTS: &str = "followed-artists";
 const LIBRARY_TTL: u64 = 10 * MINUTE;
 const FULL_SYNC: u64 = 7 * 86400;
@@ -118,6 +120,9 @@ impl Store {
         if let Target::Detail(_) = target {
             let item = item?;
             if item.kind == Kind::Show {
+                if item.uri == crate::catalog::EPISODES_URI {
+                    return Some((SAVED_EPISODES.into(), LIBRARY_TTL));
+                }
                 let id = item
                     .uri
                     .strip_prefix("spotify:show:")
@@ -172,6 +177,7 @@ impl Store {
             }
             Target::Library => (SAVED_LIBRARY.into(), LIBRARY_TTL),
             Target::SavedAlbums => (SAVED_ALBUMS.into(), LIBRARY_TTL),
+            Target::SavedShows => (SAVED_SHOWS.into(), LIBRARY_TTL),
             Target::FollowedArtists => (FOLLOWED_ARTISTS.into(), LIBRARY_TTL),
             Target::Profile => ("public-profile".into(), LIBRARY_TTL),
             Target::Detail(_)
@@ -214,7 +220,21 @@ impl Store {
         }
         None
     }
+    pub fn saved_episode(&self, track: Track, on: bool) {
+        if let Some((at, mut batch)) = self.read::<(u64, Batch)>(SAVED_EPISODES) {
+            batch.tracks.retain(|t| t.uri != track.uri);
+            if on {
+                batch.tracks.insert(0, track);
+            }
+            if self.write(SAVED_EPISODES, &(at, batch)).is_err() {
+                self.remove(SAVED_EPISODES);
+            }
+        }
+    }
     pub fn saved_item(&self, item: &Item, on: bool) {
+        if item.kind == Kind::Show {
+            return self.update_saved(SAVED_SHOWS, item, on, None);
+        }
         // Retain the release format for the Singles & EPs filter on restart.
         let release = if on && item.kind == Kind::Album {
             Self::catalog_key(Target::Detail(0), 0, Some(item))
@@ -544,7 +564,26 @@ impl Cache {
             }
         } else {
             for row in rows {
-                if let Some(t) = track(row) {
+                let song = track(row);
+                let item = song.or_else(|| {
+                    if !matches!(c, Collection::List(_)) {
+                        return None;
+                    }
+                    let data = if row["item"].is_object() {
+                        &row["item"]
+                    } else {
+                        &row["track"]
+                    };
+                    let mut episode = crate::podcast::episode(data, None)?;
+                    episode.date = row["added_at"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(10)
+                        .collect();
+                    Some(episode)
+                });
+                if let Some(t) = item {
                     if matches!(c, Collection::List(_)) {
                         p.data.credits.push(crate::playlist::credits::web(row));
                     }

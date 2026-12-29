@@ -129,6 +129,19 @@ impl Live {
             self.socket(with("set_shuffle", "enabled", false));
         }
     }
+    // MPRIS has a boolean Shuffle switch. Turning it off leaves both Smart
+    // Shuffle and ordinary local mixes in a single step.
+    pub(super) fn clear_mix(&mut self, p: &Player) -> bool {
+        if self.smart.loading(p, p.source) {
+            self.smart.pending = None;
+        }
+        if self.smart.order(p, p.source).is_none() {
+            return false;
+        }
+        self.smart.mix = None;
+        self.switch_queue(p, p.source);
+        true
+    }
     fn switch_queue(&mut self, p: &Player, page: Page) {
         let Page::List(i) = page else { return };
         let list = &p.prefs.playlists[i];

@@ -5,6 +5,8 @@ pub(crate) struct FooterText {
     parent: WeakEntity<Spot>,
     current: Option<Id>,
     since: Instant,
+    hovered: bool,
+    tick: Option<Task<()>>,
 }
 
 impl FooterText {
@@ -13,6 +15,8 @@ impl FooterText {
             parent,
             current: None,
             since: Instant::now(),
+            hovered: false,
+            tick: None,
         }
     }
 }
@@ -30,7 +34,7 @@ fn offset(extra: f32, elapsed: f32) -> f32 {
 impl Render for FooterText {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(parent) = self.parent.upgrade() else {
-            return div();
+            return div().into_any_element();
         };
         let p = &parent.read(cx).player;
         let id = p.current;
@@ -47,17 +51,28 @@ impl Render for FooterText {
             .floor()
             .max(40.);
         let episode = t.uri.starts_with("spotify:episode:");
+        let hovered = self.hovered;
         let mut widest = 0_f32;
         let mut line = |key: &'static str, size: f32, color, parts: Vec<(&str, Option<Cmd>)>| {
             let mut strip = row().absolute().top_0().h_full();
             let mut total = 0.;
+            let count = parts.len();
             for (i, (name, cmd)) in parts.into_iter().enumerate() {
-                let name = name.replace(['\n', '\r'], " ");
+                let mut name = name.replace(['\n', '\r'], " ");
                 let w = text_width(&name, size, window).ceil();
+                let available = limit - total;
+                let overflow = !hovered && w + if i + 1 == count { 0. } else { size } > available;
                 total += w;
+                if overflow {
+                    if w <= available {
+                        name.push('…');
+                    }
+                    name = single_line(&name, available, size, window);
+                    total = limit + 1.;
+                }
                 let part = div()
                     .flex_none()
-                    .w(px(w))
+                    .w(px(if overflow { available } else { w }))
                     .whitespace_nowrap()
                     .text_size(px(size))
                     .line_height(px(size * 1.35))
@@ -82,9 +97,16 @@ impl Render for FooterText {
                 } else {
                     strip.child(part)
                 };
+                if overflow {
+                    break;
+                }
             }
             widest = widest.max(total);
-            let shift = offset((total - limit).max(0.), elapsed);
+            let shift = if hovered {
+                offset((total - limit).max(0.), elapsed)
+            } else {
+                0.
+            };
             div()
                 .debug_selector(move || key.into())
                 .relative()
@@ -96,12 +118,12 @@ impl Render for FooterText {
         };
         let title = line(
             "now-album",
-            14.,
+            13.,
             INK,
             vec![(
                 &t.title,
                 Some(if episode {
-                    Cmd::OpenTrack(id)
+                    Cmd::Go(Page::Episode(id))
                 } else {
                     Cmd::Visit(id, Destination::Album)
                 }),
@@ -111,7 +133,14 @@ impl Render for FooterText {
         if episode || t.artists.is_empty() {
             artists.push((
                 t.artist.as_str(),
-                (!episode).then_some(Cmd::Visit(id, Destination::Artist(0))),
+                Some(Cmd::Visit(
+                    id,
+                    if episode {
+                        Destination::Show
+                    } else {
+                        Destination::Artist(0)
+                    },
+                )),
             ));
         } else {
             for (i, (_, name)) in t.artists.iter().enumerate() {
@@ -122,15 +151,32 @@ impl Render for FooterText {
             }
         }
         let byline = line("now-artists", 12., SUB, artists);
-        if widest > limit {
-            window.request_animation_frame();
+        // A long title used to invalidate the whole app at the monitor's
+        // refresh rate even on pause. Scroll on demand, one pixel per tick.
+        if hovered && widest > limit && self.tick.is_none() {
+            let delay = Duration::from_secs_f32((1.5 - elapsed).max(1. / 28.));
+            self.tick = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = view.update(cx, |s, cx| {
+                    s.tick = None;
+                    cx.notify();
+                });
+            }));
         }
         col()
+            .id("footer-labels")
+            .on_hover(cx.listener(|s, on: &bool, _, cx| {
+                s.hovered = *on;
+                s.since = Instant::now();
+                s.tick = None;
+                cx.notify();
+            }))
             .items_start()
             .flex_none()
             .w(px(widest.min(limit)))
             .child(title)
             .child(byline)
+            .into_any_element()
     }
 }
 

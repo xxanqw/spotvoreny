@@ -207,7 +207,9 @@ impl Spot {
                     .rounded(px(5.))
                     .hover(|s| s.bg(rgb(0x292929)))
                     .when(expanded || !searching || width > 380., |v| {
-                        v.child(label(sort, 14., SUB).max_w(px((width - 100.).min(132.))))
+                        // Leave the search button and the view glyph their full width.
+                        let room = (width - 32. - 8. - 32. - 12. - 7. - 18.).min(132.);
+                        v.child(line_label(single_line(sort, room, 14., window), 14., SUB))
                     })
                     .child(view.glyph(SUB))
                     .tooltip(|_, cx| cx.new(|_| Tip(tr::sort())).into())
@@ -227,14 +229,37 @@ impl Spot {
             )
     }
 
-    fn sidebar_item(&self, layout: &Layout, folded: bool, i: usize, cx: &Cx) -> Stateful<Div> {
+    fn sidebar_item(
+        &self,
+        layout: &Layout,
+        folded: bool,
+        i: usize,
+        window: &Window,
+        cx: &Cx,
+    ) -> Stateful<Div> {
         let p = &self.player;
         let (page, pinned) = self.filtered_library[i];
         let expanded = self.expanded_library();
         let current = p.source == page;
         let active = current && p.playing;
         let color = if active { GREEN } else { INK };
-        let mut item = page_menu(action(("side", i), Cmd::Go(page), cx), p, page, cx)
+        // GPUI can cache an unconstrained line before flex assigns the text column.
+        // Fit each string once, accounting for the icons on its own line.
+        let item_label = |id: &'static str, text: &str, room: f32, size: f32, color| {
+            let shown = single_line(text, room.floor(), size, window);
+            let shortened = shown != text;
+            line_label(shown, size, color)
+                .id(id)
+                .debug_selector(|| format!("{id}-{i}"))
+                .min_w_0()
+                .when(shortened, |v| full_text_tip(v, text))
+        };
+        let cmd = if expanded {
+            self.card_command(Preview::Page(page), Cmd::Go(page))
+        } else {
+            Cmd::Go(page)
+        };
+        let mut item = page_menu(action(("side", i), cmd, cx), p, page, cx)
             .w(px(layout.step))
             .h_full()
             .flex_none()
@@ -247,15 +272,40 @@ impl Spot {
                 (_, true) => "liked-tile".into(),
                 _ => "liked".into(),
             })
-            .when(self.page == page, |s| s.bg(rgb(0x292929)));
+            .when(
+                self.page == page || self.column_preview() == Some(Preview::Page(page)),
+                |s| s.bg(rgb(0x292929)),
+            );
+        let mut menu = if let Page::Media(n) = page
+            && matches!(
+                crate::share::parts(&p.catalog.entries[n].item.uri),
+                Some(("show", _))
+            )
+            && !folded
+            && layout.view != LibraryView::CompactGrid
+        {
+            Some(
+                episodes::show_options(n, cx)
+                    .opacity(0.)
+                    .group_hover("library-item", |v| v.opacity(1.)),
+            )
+        } else {
+            None
+        };
         if layout.view == LibraryView::Compact {
             let name = self.page_title(page);
+            let room = layout.step
+                - 16.
+                - if pinned { 13. + 6. } else { 0. }
+                - if active { 15. + 6. } else { 0. }
+                - if menu.is_some() { 32. + 6. } else { 0. };
             return item
                 .px(px(8.))
                 .gap(px(6.))
                 .when(pinned, |v| v.child(icon("pin", 13., GREEN)))
-                .child(label(name.to_owned(), 14., color).flex_1().min_w_0())
-                .when(active, |v| v.child(icon("vol", 15., GREEN)));
+                .child(item_label("library-name", name, room, 14., color).flex_1())
+                .when(active, |v| v.child(icon("vol", 15., GREEN)))
+                .children(menu);
         }
         let (name, artwork) = library_art(p, page, layout.art, self.live.is_some());
         let grid = layout.cols > 1;
@@ -266,6 +316,10 @@ impl Spot {
             .child(artwork);
         // In the collapsed sidebar the cover is the entire navigation target.
         if layout.view == LibraryView::Grid {
+            cover = cover.children(
+                menu.take()
+                    .map(|button| button.absolute().right(px(4.)).top(px(4.))),
+            );
             let slot = Slot::Tile(i);
             let amount = self.play_motion.amount(slot);
             item = self.play_motion.watch(item, slot);
@@ -314,34 +368,50 @@ impl Spot {
             let waiting = page == Page::Liked
                 && p.prefs.liked.is_empty()
                 && self.live.as_ref().is_some_and(|l| l.loading_liked);
+            let room = if grid {
+                layout.art
+            } else {
+                layout.step
+                    - 16.
+                    - layout.art
+                    - 12.
+                    - if active { 16. + 12. } else { 0. }
+                    - if menu.is_some() { 32. + 12. } else { 0. }
+            };
             let labels = col()
                 .min_w_0()
                 .gap(px(1.))
                 .when(grid, |v| v.w(px(layout.art)))
                 .when(!grid, |v| v.flex_1())
-                .child(label(name.to_owned(), 16., color).w_full())
+                .child(item_label("library-name", name, room, 16., color).w_full())
                 .child(
                     row()
                         .gap(px(5.))
                         .when(pinned, |v| v.child(icon("pin", 13., GREEN)))
                         .when(waiting, |v| v.child(skeleton::line(0.55, 11.)))
                         .when(!waiting, |v| {
-                            v.child(label(library_description(self, page), 14., SUB).flex_1())
+                            let room = room - if pinned { 13. + 5. } else { 0. };
+                            let description = library_description(self, page);
+                            v.child(
+                                item_label("library-info", &description, room, 14., SUB).flex_1(),
+                            )
                         }),
                 );
             item = item
                 .child(labels)
-                .when(active && !grid, |v| v.child(icon("vol", 16., GREEN)));
+                .when(active && !grid, |v| v.child(icon("vol", 16., GREEN)))
+                .children(menu);
         }
         item
     }
 
     fn library_header(&self, width: f32, reveal: bool, window: &Window, cx: &Cx) -> Div {
         let expanded = self.expanded_library();
+        let create_text = text_width_weight(tr::create(), 14., FontWeight::BOLD, window).ceil();
         let wide = width >= 344.
             && width
-                > text_width(tr::library(), 16., window)
-                    + text_width(tr::create(), 14., window)
+                > text_width_weight(tr::library(), 16., FontWeight::BOLD, window)
+                    + create_text
                     + 172.;
         let create = clickable("create", Cmd::Open(Popup::Edit(None)), cx)
             .debug_selector(|| "create-playlist".into())
@@ -389,6 +459,14 @@ impl Spot {
                 tr::expand(),
             )
         };
+        let left = if reveal { 4. + 32. + 4. } else { 20. };
+        let create_width = if wide {
+            32. + 18. + 8. + create_text
+        } else {
+            36.
+        };
+        let room = width - left - create_width - 8. - 32. - 16.;
+        let title = single_line_weight(tr::library(), room, 16., FontWeight::BOLD, window);
         row()
             .w_full()
             .flex_none()
@@ -408,7 +486,7 @@ impl Spot {
                     .flex_1()
                     .min_w_0()
                     .pl(px(if reveal { 4. } else { 0. }))
-                    .child(bold(tr::library(), 16., INK).min_w_0()),
+                    .child(line_label(title, 16., INK).font_weight(FontWeight::BOLD)),
             )
             .child(create)
             .child(
@@ -518,7 +596,7 @@ impl Spot {
                     }
                     continue;
                 };
-                line = line.child(self.sidebar_item(&layout, folded, i, cx));
+                line = line.child(self.sidebar_item(&layout, folded, i, window, cx));
             }
             content = content.child(line);
         }
@@ -543,6 +621,63 @@ mod tests {
         cx.simulate_mouse_move(b.center(), None, Modifiers::default());
         cx.simulate_click(b.center(), Modifiers::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn long_library_labels_fit_around_pins_and_playback(cx: &mut TestAppContext) {
+        const TITLE: &str = "Вечірній поїзд 👩🏽‍🎤 — до Києва";
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            let n = p.catalog.sections[0].1.ids[0];
+            let uri = p.catalog.entries[n].item.uri.clone();
+            p.prefs.playlists[0].uri = uri.clone();
+            p.prefs.playlists[0].title = TITLE.into();
+            p.prefs.playlists[0].owner = "A very long name for a playlist owner".into();
+            p.catalog.saved.ids = vec![n];
+            p.catalog.pinned.insert(uri);
+            p.prefs.settings.library_width = Some(224);
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        let name = cx.debug_bounds("library-name-0").unwrap();
+        let info = cx.debug_bounds("library-info-0").unwrap();
+        assert_eq!(name.size.width, px(104.));
+        assert_eq!(info.left(), name.left() + px(18.));
+        assert_eq!(info.right(), name.right());
+        cx.simulate_mouse_move(name.center(), None, Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(750));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(TITLE).is_some());
+
+        for (view, width, room) in [
+            (LibraryView::Compact, 224, 152.),
+            (LibraryView::Grid, 224, 80.),
+            (LibraryView::List, 600, 480.),
+            (LibraryView::List, 224, 104.),
+        ] {
+            spot.update(cx, |s, cx| {
+                s.player.prefs.settings.library_view = view;
+                s.player.prefs.settings.library_width = Some(width);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let item = cx.debug_bounds("side-0").unwrap();
+            let name = cx.debug_bounds("library-name-0").unwrap();
+            assert_eq!(name.size.width, px(room), "{view:?}");
+            assert!(item.contains(&name.center()) && name.right() < item.right());
+            cx.update(|window, _| {
+                let size = if view == LibraryView::Compact {
+                    14.
+                } else {
+                    16.
+                };
+                let shown = super::single_line(TITLE, room, size, window);
+                assert_eq!(shown.ends_with('…'), width == 224);
+                assert!(super::text_width(&shown, size, window) <= room);
+            });
+        }
     }
 
     #[gpui::test]

@@ -5,9 +5,13 @@ mod columns;
 mod contributors;
 mod discover;
 mod dj_panel;
+mod episode_video;
+pub(crate) use episode_video::EpisodeVideo;
 mod emoji;
+mod episodes;
 mod footer_text;
 mod panels;
+mod podcast_page;
 pub(crate) use panels::PanelDrag;
 mod playlists;
 pub(crate) use collections::{Flyout, PlaylistMenu};
@@ -19,8 +23,10 @@ mod languages;
 mod library;
 pub(crate) use languages::LanguagePicker;
 mod lyric;
+mod navigation;
 mod now_playing;
 pub(crate) use lyric::LyricMotion;
+pub(crate) use navigation::{Navigation, Preview};
 pub(crate) use now_playing::CanvasView;
 mod menus;
 mod results;
@@ -29,6 +35,8 @@ mod setup;
 pub(crate) use settings::SettingsTab;
 mod skeleton;
 mod strip;
+mod video_layer;
+use video_layer::VideoLayer;
 mod visual;
 use super::*;
 use Command as Cmd;
@@ -71,13 +79,17 @@ fn col() -> Div {
 fn space() -> Div {
     div().flex_1().min_w_0()
 }
-fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+fn line_label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div()
         .text_size(px(size))
         .line_height(px(size * 1.35))
         .text_color(rgb(color))
-        .truncate()
+        .whitespace_nowrap()
+        .overflow_hidden()
         .child(text.into())
+}
+fn label(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
+    line_label(text, size, color).text_ellipsis()
 }
 fn bold(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
     label(text, size, color).font_weight(FontWeight::BOLD)
@@ -95,6 +107,14 @@ fn text_width_weight(text: &str, size: f32, weight: FontWeight, window: &Window)
             .layout_line(text, px(size), &[run], None)
             .width,
     )
+}
+
+fn measured_ellipsis(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let boundaries: Vec<_> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+    let count = boundaries.partition_point(|&i| fits(&format!("{}…", &text[..i])));
+    let end = boundaries[..count].last().copied().unwrap_or(0);
+    format!("{}…", text[..end].trim_end())
 }
 
 // Resolve the ellipsis at the actual column width, before flex layout.
@@ -117,7 +137,20 @@ fn single_line_weight(
         .text_system()
         .layout_line(&text, px(size), &[run], None);
     if line.width > px(width) {
-        let remaining = (width - text_width("…", size, window) - 2.).max(0.);
+        // A visual x coordinate only identifies a logical prefix in left-to-right
+        // glyph order. Shape whole prefixes for RTL and mixed-direction labels.
+        if !text.is_ascii()
+            && !line
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .is_sorted_by(|a, b| a.index <= b.index && a.position.x <= b.position.x)
+        {
+            return measured_ellipsis(&text, |candidate| {
+                text_width_weight(candidate, size, weight, window) <= width
+            });
+        }
+        let remaining = (width - text_width_weight("…", size, weight, window) - 2.).max(0.);
         let cut = line.index_for_x(px(remaining)).unwrap_or(text.len());
         let end = text
             .grapheme_indices(true)
@@ -174,20 +207,12 @@ impl RenderOnce for HoverLabel {
 }
 
 fn text_link(text: String, size: f32, color: u32) -> HoverLabel {
-    div()
-        .text_size(px(size))
-        .line_height(px(size * 1.35))
-        .text_color(rgb(color))
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .child(text)
-        .hover_underline(Some(INK))
+    line_label(text, size, color).hover_underline(Some(INK))
 }
 
 // Measure against the final column width. GPUI's automatic ellipsis can
 // otherwise keep the result of a much narrower intermediate flex layout.
 fn fit_heading(name: &str, width: f32, max_size: f32, window: &Window) -> (String, f32) {
-    use unicode_segmentation::UnicodeSegmentation;
     let measure = |text: &str, size: f32| text_width_weight(text, size, FontWeight::BOLD, window);
     let name = name.replace(['\r', '\n'], " ");
     let available = (width - 3.).max(1.);
@@ -201,11 +226,8 @@ fn fit_heading(name: &str, width: f32, max_size: f32, window: &Window) -> (Strin
         return (name, size);
     }
     // Only truncate once the minimum readable size has been reached.
-    let boundaries: Vec<_> = name.grapheme_indices(true).map(|(i, _)| i).collect();
-    let count =
-        boundaries.partition_point(|&i| measure(&format!("{}…", &name[..i]), size) <= available);
-    let end = boundaries[count.saturating_sub(1)];
-    (format!("{}…", name[..end].trim_end()), size)
+    let shown = measured_ellipsis(&name, |candidate| measure(candidate, size) <= available);
+    (shown, size)
 }
 
 fn page_heading(name: &str, width: f32, max_size: f32, window: &Window) -> Div {
@@ -411,8 +433,11 @@ fn playlist_button(n: usize, saved: bool, saving: bool, cx: &Cx) -> Stateful<Div
 fn track_menu(el: Stateful<Div>, id: Id, cx: &Cx) -> Stateful<Div> {
     context_menu(el, Popup::Track(id), cx)
 }
+fn has_page_menu(p: &Player, page: Page) -> bool {
+    p.dj_uri(page).is_some() || p.can_add_playlist(page) || Link::Page(page).available(p)
+}
 fn page_menu(el: Stateful<Div>, p: &Player, page: Page, cx: &Cx) -> Stateful<Div> {
-    if p.dj_uri(page).is_some() || p.can_add_playlist(page) || Link::Page(page).available(p) {
+    if has_page_menu(p, page) {
         context_menu(el, Popup::Media(page), cx)
     } else {
         el
@@ -436,8 +461,22 @@ fn artist_line(
     shortened: Option<&str>,
 ) -> Div {
     if let Some((id, cx)) = link
+        && t.uri.starts_with("spotify:episode:")
+    {
+        let show = if t.artist.is_empty() {
+            tr::podcast()
+        } else {
+            shortened.unwrap_or(&t.artist)
+        };
+        return row().min_w_0().overflow_hidden().child(
+            clickable(("episode-show", id), Cmd::Visit(id, Destination::Show), cx)
+                .debug_selector(move || format!("episode-show-{id}"))
+                .min_w_0()
+                .child(label(show.to_owned(), size, color).hover_underline(Some(INK))),
+        );
+    }
+    if let Some((id, cx)) = link
         && (!t.artist.is_empty() || !t.artists.is_empty())
-        && !t.uri.starts_with("spotify:episode:")
     {
         let mut line = row().min_w_0().overflow_hidden();
         let link = |i: usize, name: String| {
@@ -552,6 +591,17 @@ fn song(
         .when_some(link, |el, (id, _)| {
             el.debug_selector(move || format!("song-title-{id}"))
         })
+        .when_some(
+            link.filter(|_| t.uri.starts_with("spotify:episode:")),
+            |el, (id, cx)| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |s, _: &ClickEvent, w, cx| {
+                        cx.stop_propagation();
+                        let open = s.card_command(Preview::Track(id), Cmd::Go(Page::Episode(id)));
+                        s.dispatch(open, w, cx)
+                    }))
+            },
+        )
         .flex_none()
         .when(shortened, |el| full_text_tip(el, &t.title));
     let artist = || {
@@ -597,6 +647,17 @@ fn gradient(deg: f32, c1: u32, c2: u32) -> Div {
     ))
 }
 fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> {
+    marked_slider(kind, percent, dragging, &[], 0, cx)
+}
+
+fn marked_slider(
+    kind: Slider,
+    percent: f32,
+    dragging: bool,
+    chapters: &[podcast::Chapter],
+    duration_ms: u64,
+    cx: &Cx,
+) -> Stateful<Div> {
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let track = bounds.clone();
     let id = match kind {
@@ -665,6 +726,7 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
     }
     control.h(px(20.)).flex_1().min_w_0().child(
         div()
+            .relative()
             .w_full()
             .h(px(4.))
             .rounded_full()
@@ -699,6 +761,21 @@ fn slider(kind: Slider, percent: f32, dragging: bool, cx: &Cx) -> Stateful<Div> 
                             )
                             .group_hover(id, |s| s.opacity(1.)),
                     ),
+            )
+            .children(
+                chapters
+                    .iter()
+                    .filter(|chapter| chapter.start > 0 && chapter.start < duration_ms)
+                    .map(|c| {
+                        div()
+                            .absolute()
+                            .left(relative(c.start as f32 / duration_ms as f32))
+                            .top_0()
+                            .w(px(2.))
+                            .h_full()
+                            .bg(rgb(SIDE))
+                            .debug_selector(|| "chapter-boundary".into())
+                    }),
             ),
     )
 }
@@ -723,9 +800,7 @@ fn cover_tone(
     } else {
         return None;
     };
-    window
-        .use_asset::<assets::CoverTone>(&resource, cx)
-        .flatten()
+    assets::art::<assets::CoverTone>(window, &resource, cx).flatten()
 }
 
 // Keep the cover, metadata and controls aligned as either sidebar is resized.
@@ -810,7 +885,7 @@ fn glow_tail(y: f32, dark: u32) -> Div {
 fn original_art(image: &str) -> ImageSource {
     let resource = art_resource(image);
     ImageSource::from(move |window: &mut Window, cx: &mut App| {
-        window.use_asset::<assets::OriginalArt>(&resource, cx)
+        assets::art::<assets::OriginalArt>(window, &resource, cx)
     })
 }
 fn thumb_edge(size: f32, window: &Window) -> u32 {
@@ -819,7 +894,7 @@ fn thumb_edge(size: f32, window: &Window) -> u32 {
 fn thumbnail(resource: Resource, size: f32) -> ImageSource {
     ImageSource::from(move |window: &mut Window, cx: &mut App| {
         let key = (resource.clone(), thumb_edge(size, window));
-        window.use_asset::<assets::Thumbnail>(&key, cx)
+        assets::thumbnail(window, &key, cx)
     })
 }
 fn square_art(image: &str, size: f32) -> ImageSource {
@@ -828,7 +903,7 @@ fn square_art(image: &str, size: f32) -> ImageSource {
         return thumbnail(resource, size);
     }
     ImageSource::from(move |window: &mut Window, cx: &mut App| {
-        window.use_asset::<assets::SquareArt>(&resource, cx)
+        assets::art::<assets::SquareArt>(window, &resource, cx)
     })
 }
 fn avatar(name: &str, image: &str, d: f32) -> Div {
@@ -975,7 +1050,11 @@ fn library_description(spot: &Spot, page: Page) -> String {
         }
         Page::Media(n) => {
             let e = &p.catalog.entries[n];
-            if let Some(name) = profile
+            if p.catalog.episodes == Some(n) {
+                tr::episodes().into()
+            } else if e.item.kind == Kind::Show && !e.item.subtitle.is_empty() {
+                format!("{} • {}", tr::podcast(), e.item.subtitle)
+            } else if let Some(name) = profile
                 && e.details.playlist.as_ref().map_or_else(
                     || discover::has_mix_cover(&e.item),
                     |info| info.personalized,
@@ -1012,17 +1091,18 @@ fn library_description(spot: &Spot, page: Page) -> String {
 const FILTER_GAP: f32 = 8.;
 
 // Measure the same labels used in the full-width library when the sidebar is folded.
-fn library_filters(active: LibraryFilter, window: &Window, cx: &Cx) -> (Div, [f32; 5]) {
+fn library_filters(active: LibraryFilter, window: &Window, cx: &Cx) -> (Div, [f32; 6]) {
     use LibraryFilter::*;
     let mut line = row().gap(px(FILTER_GAP)).flex_none();
     let mut end = 0.;
-    let mut ends = [0.; 5];
+    let mut ends = [0.; 6];
     let chip = |f: LibraryFilter| (f.label(), Cmd::LibraryCategory(f), active == f);
     let chips = [
         chip(Playlists),
         chip(Albums),
         chip(Singles),
         chip(Artists),
+        chip(Podcasts),
         (tr::recent(), Cmd::Go(Page::Recent), false),
     ];
     for (i, (title, cmd, selected)) in chips.into_iter().enumerate() {
@@ -1620,12 +1700,16 @@ impl Spot {
             )
     }
     fn library_pending(&self) -> bool {
-        self.library_order.len() <= 1
+        // Liked Songs and Saved Episodes exist before any library data arrives.
+        self.library_order.len() <= 1 + usize::from(self.player.catalog.episodes.is_some())
             && (self.player.catalog.saved.busy
                 || self.live.as_ref().is_some_and(|l| l.loading_library))
     }
     fn filtered_pending(&self) -> bool {
         let c = &self.player.catalog;
+        if self.library_filter == LibraryFilter::Podcasts {
+            return c.shows.busy && c.shows.ids.is_empty();
+        }
         self.filtered_library.is_empty()
             && (c.saved.busy
                 || match self.library_filter {
@@ -1653,6 +1737,9 @@ impl Spot {
             Page::Media(n) => {
                 let catalog = &self.player.catalog;
                 let item = &catalog.entries.get(n)?.item;
+                if item.kind == Kind::Show {
+                    return Some(catalog.entries[n].details.bio.trim());
+                }
                 if item.kind != Kind::Playlist
                     || catalog.owners.get(&n) == Some(&item.subtitle)
                     || item.subtitle == item.kind.title()
@@ -2057,7 +2144,8 @@ impl Spot {
                 SUB,
             )));
         }
-        for r in scroll::visible(top - m.y, h, step, order.len().div_ceil(cols)) {
+        let y = m.y;
+        for r in scroll::visible(top - y, h, step, order.len().div_ceil(cols)) {
             for c in 0..cols {
                 let i = r * cols + c;
                 let Some(&page) = order.get(i) else {
@@ -2067,17 +2155,21 @@ impl Spot {
                 let title = single_line(title, size, 16., window);
                 let slot = Slot::Tile(i);
                 let amount = self.play_motion.amount(slot);
+                let command = self.card_command(Preview::Page(page), Cmd::Go(page));
                 v = v.child(
                     page_menu(
                         self.play_motion
-                            .watch(action(("tile", i), Cmd::Go(page), cx), slot),
+                            .watch(action(("tile", i), command, cx), slot),
                         &self.player,
                         page,
                         cx,
                     )
                     .absolute()
-                    .top(px(top + step * r as f32 - m.y))
+                    .top(px(top + step * r as f32 - y))
                     .left(px(pad - 12. + stride * c as f32))
+                    .when(self.column_preview() == Some(Preview::Page(page)), |s| {
+                        s.bg(rgb(LINE))
+                    })
                     .debug_selector(|| match page {
                         Page::List(i) => format!("playlist-{i}"),
                         Page::Media(i) => format!("tile-pin-{i}"),
@@ -2104,7 +2196,7 @@ impl Spot {
                 );
             }
         }
-        v.child(thumb(m, h, Pane::Main, cx))
+        v.child(thumb(&self.motion[0], h, Pane::Main, cx))
     }
     fn content(&mut self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         if self.page == Page::Library {
@@ -2115,6 +2207,14 @@ impl Spot {
         }
         if self.page == Page::Home {
             return self.home(width, h, window, cx);
+        }
+        if let Page::Episode(id) = self.page {
+            return self.episode_page(id, width, h, window, cx);
+        }
+        if let Page::Media(i) = self.page
+            && self.player.catalog.entries[i].item.kind == Kind::Show
+        {
+            return self.show_page(i, width, h, window, cx);
         }
         if let Page::Media(i) | Page::About(i) = self.page {
             return self.media(i, width, h, window, cx);
@@ -2336,18 +2436,8 @@ impl Spot {
         let gap = if show_people && width < 525. { 7. } else { 14. };
         let hide_width = if hide { 12. + gap } else { 0. };
         let rows_start = start + if popular { 0. } else { TRACK_HEADER };
-        let plays = popular
-            || matches!(self.page, Page::Media(i) if p.catalog.entries[i].item.kind == Kind::Album);
-        let compact = plays && width < 565.;
-        let plays_width = if compact {
-            112.
-        } else if popular {
-            // Keep plays near 62% after reserving save, duration and menu.
-            (width * 0.38 - pad - 2. * 32. - 45. - 3. * gap).max(112.)
-        } else {
-            136.
-        };
-        let duration_width = if compact { plays_width } else { 45. };
+        let album =
+            matches!(self.page, Page::Media(i) if p.catalog.entries[i].item.kind == Kind::Album);
         let editable = self.customizable();
         let layout = if editable {
             let mut columns = p.prefs.settings.columns.clone();
@@ -2359,23 +2449,31 @@ impl Spot {
                 columns.0.push(mix::Column::AddedBy);
             }
             columns::Layout::new(width - hide_width, &columns)
-        } else if plays {
-            columns::Layout {
-                cells: vec![],
-                duration: true,
-            }
         } else {
-            columns::Layout::new(
-                width,
-                &mix::Columns(vec![mix::Column::Album, mix::Column::Duration]),
-            )
+            let column = if popular || album {
+                mix::Column::Plays
+            } else {
+                mix::Column::Album
+            };
+            columns::Layout::new(width, &mix::Columns(vec![column, mix::Column::Duration]))
         };
+        let plays = layout.plays_width > 0.;
+        let compact = layout.stacked;
+        let plays_width = if popular && !compact {
+            // Keep plays near 62% after reserving save, duration and menu.
+            (width * 0.38 - pad - 2. * 32. - 45. - 3. * gap).max(layout.plays_width)
+        } else {
+            layout.plays_width
+        };
+        let plays_pad = (plays_width - 136.).clamp(0., 24.);
+        let plays_size = if compact { 12. } else { 14. };
+        let duration_width = if compact { plays_width } else { 45. };
         let count = self.table_len();
         // Keep the sticky header, number and hover target aligned across the whole list.
         let digits = count.max(1).ilog10() + 1;
         let number_width = px((digits as f32 * 10.).max(26.));
         let base = || row().w_full().px(px(10.)).gap(px(gap)).flex_none();
-        let cover_size = if plays && !popular {
+        let cover_size = if album {
             0.
         } else if dense {
             29.
@@ -2420,7 +2518,7 @@ impl Spot {
                         ),
                 );
             }
-        } else if self.rows.is_empty() {
+        } else if self.rows.is_empty() && !popular {
             let status = tr::tracks_not_found();
             table = table.child(at(start + 72., 34.).child(label(status, 15., SUB).text_center()))
         }
@@ -2460,7 +2558,7 @@ impl Spot {
             let url = track_image(&p.tracks[self.rows[i]], cover_size);
             if !url.is_empty() {
                 let key = (art_resource(url), thumb_edge(cover_size, window));
-                window.use_asset::<assets::Thumbnail>(&key, cx);
+                assets::thumbnail(window, &key, cx);
             }
         }
         for index in rows {
@@ -2505,18 +2603,23 @@ impl Spot {
                     .w(px(plays_width))
                     .flex_none()
                     .justify_end()
-                    .when(!compact, |s| s.pr(px(24.)))
+                    .pr(px(plays_pad))
+                    .overflow_hidden()
                     .debug_selector(move || format!("track-plays-{index}"));
                 if value.is_none()
                     && matches!(self.page, Page::Media(n) if p.catalog.entries[n].data.busy)
                 {
                     cell.child(skeleton::block(4.).w(px(76.)).h(px(10.)))
                 } else {
-                    cell.child(label(
-                        tr::play_count(value),
-                        if compact { 12. } else { 14. },
-                        SUB,
-                    ))
+                    let full = tr::play_count(value);
+                    let shown = single_line(&full, plays_width - plays_pad, plays_size, window);
+                    let shortened = shown != full;
+                    cell.child(
+                        line_label(shown, plays_size, SUB)
+                            .id("play-count")
+                            .debug_selector(move || format!("track-plays-text-{index}"))
+                            .when(shortened, |s| full_text_tip(s, &full)),
+                    )
                 }
             };
             let tr = base()
@@ -2529,6 +2632,7 @@ impl Spot {
                 .debug_selector(|| format!("track-{id}"))
                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                     s.queue_selection = None;
+                    s.navigation.preview = None;
                     s.selected = Some(index);
                     s.focus.focus(w);
                     if e.click_count() == 2 {
@@ -2585,20 +2689,25 @@ impl Spot {
                         .w(px(album_width))
                         .flex_none()
                         .overflow_hidden()
-                        .when(episodes, |el| el.child(label(text.clone(), 14., SUB)))
-                        .when(!episodes && !text.is_empty(), |el| {
-                            el.child(
-                                clickable(
-                                    ("row-album", index),
-                                    Cmd::Visit(id, Destination::Album),
-                                    cx,
-                                )
-                                .debug_selector(move || format!("row-album-{index}"))
-                                .when(text != t.album, |el| full_text_tip(el, &t.album))
-                                .max_w_full()
-                                .child(text_link(text, 14., SUB)),
-                            )
+                        .when(t.uri.starts_with("spotify:episode:"), |el| {
+                            el.child(label(text.clone(), 14., SUB))
                         })
+                        .when(
+                            !t.uri.starts_with("spotify:episode:") && !text.is_empty(),
+                            |el| {
+                                el.child(
+                                    clickable(
+                                        ("row-album", index),
+                                        Cmd::Visit(id, Destination::Album),
+                                        cx,
+                                    )
+                                    .debug_selector(move || format!("row-album-{index}"))
+                                    .when(text != t.album, |el| full_text_tip(el, &t.album))
+                                    .max_w_full()
+                                    .child(text_link(text, 14., SUB)),
+                                )
+                            },
+                        )
                 }))
                 .when(plays && !compact, |s| s.child(play_count()))
                 .when(hide, |s| {
@@ -2624,7 +2733,10 @@ impl Spot {
                     )
                 })
                 .when(t.uri.starts_with("spotify:episode:"), |s| {
-                    s.child(div().w(px(32.)))
+                    let liked = self.likes.contains(&id);
+                    s.child(episodes::save(id, liked, cx).when(!liked, |s| {
+                        s.opacity(0.).group_hover("track-row", |s| s.opacity(1.))
+                    }))
                 })
                 .when(layout.duration, |s| {
                     s.child(
@@ -2634,6 +2746,9 @@ impl Spot {
                             .flex_none()
                             .items_end()
                             .child(label(t.display_duration(), 14., SUB))
+                            .when(t.uri.starts_with("spotify:episode:"), |s| {
+                                s.children(episodes::progress(t, active.then_some(p.position)))
+                            })
                             .when(compact, |s| s.child(play_count())),
                     )
                 })
@@ -2649,9 +2764,6 @@ impl Spot {
                     .child(tr),
             );
         }
-        if popular {
-            return table;
-        }
         let divider = || {
             div()
                 .absolute()
@@ -2664,6 +2776,7 @@ impl Spot {
         };
         let mut heading = |sort: Sort| {
             let duration = sort == Sort::Duration;
+            let count = sort == Sort::Plays;
             let avatars = sort == Sort::AddedBy
                 && layout
                     .cells
@@ -2682,22 +2795,44 @@ impl Spot {
             };
             let active = self.sort == sort;
             let down = sort.descending(self.desc);
+            let arrow = if down { "▼" } else { "▲" };
             // Text runs need their foreground before layout, just like HoverLabel.
             let hover = window.use_keyed_state(("sort-hover", sort as usize), cx, |_, _| false);
             let highlighted = *hover.read(cx);
             let color = if highlighted { INK } else { SUB };
             let target = clickable(sort.name(), Cmd::Sort(sort), cx)
                 .debug_selector(move || format!("column-{sort:?}"))
+                .gap(px(4.))
                 .min_w_0()
+                .overflow_hidden()
                 .when(duration, |s| s.child(icon("time", 16., color)))
                 .when(avatars, |s| {
                     full_text_tip(s.child(icon("artist", 16., color)), name)
                 })
-                .when(!duration && !avatars, |s| {
+                .when(count, |s| {
+                    let arrow_width = if active {
+                        text_width(arrow, 10., window).ceil() + 4.
+                    } else {
+                        0.
+                    };
+                    let room = plays_width - plays_pad - arrow_width;
+                    let shown = single_line(name, room, plays_size, window);
+                    let shortened = shown != name;
+                    s.when(shortened, |s| full_text_tip(s, name)).child(
+                        line_label(shown, plays_size, color)
+                            .min_w_0()
+                            .debug_selector(|| "column-Plays-text".into())
+                            .when(highlighted, |el| {
+                                el.debug_selector(|| "highlighted-sort".into())
+                            }),
+                    )
+                })
+                .when(!duration && !avatars && !count, |s| {
                     s.child(label(name, 14., color).min_w_0().when(highlighted, |el| {
                         el.debug_selector(|| "highlighted-sort".into())
                     }))
                 })
+                .when(active, |s| s.child(label(arrow, 10., GREEN).flex_none()))
                 .on_hover(move |on, _, cx| {
                     hover.update(cx, |value, cx| {
                         *value = *on;
@@ -2709,23 +2844,40 @@ impl Spot {
                 .relative()
                 .h_full()
                 .min_w_0()
-                .gap(px(4.))
-                .when(!matches!(sort, Sort::Title | Sort::Artist), |s| {
-                    s.child(divider())
-                })
+                .when(
+                    !popular && !compact && !matches!(sort, Sort::Title | Sort::Artist),
+                    |s| s.child(divider()),
+                )
                 .when(duration, |s| {
                     s.justify_center().when(!compact, |s| s.pl(px(20.)))
                 })
                 .when(!duration, |s| s.px(px(gap / 2.)))
-                .child(target.when(!compact, |v| v.mb(px(8.))))
-                .when(active, |s| {
-                    s.child(
-                        label(if down { "▼" } else { "▲" }, 10., GREEN)
-                            .flex_none()
-                            .mb(px(8.)),
-                    )
-                })
+                .when(count, |s| s.justify_end().pr(px(gap / 2. + plays_pad)))
+                .child(target.when(!compact && !popular, |v| v.mb(px(8.))))
         };
+        if popular {
+            // Share the Popular row so long translations stay clear of the sort target.
+            let after = pad + 32. + gap + if compact { 0. } else { 32. + 45. + 2. * gap };
+            let right = if count > 0 { after - gap / 2. } else { inset };
+            let sort =
+                (count > 0).then(|| heading(Sort::Plays).w(px(plays_width + gap)).flex_none());
+            let room = width - inset - right - if count > 0 { plays_width + gap } else { 0. };
+            let title = single_line_weight(tr::popular(), room, 24., FontWeight::BOLD, window);
+            return table.child(
+                at(start - 48., 38.)
+                    .flex()
+                    .pl(px(inset))
+                    .pr(px(right))
+                    .child(
+                        line_label(title, 24., INK)
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::BOLD)
+                            .debug_selector(|| "popular-heading".into()),
+                    )
+                    .children(sort),
+            );
+        }
         // Half-gaps align the labels with the track values without enlarging the targets.
         let head = row()
             .group("table-heading")
@@ -2767,14 +2919,7 @@ impl Spot {
                 }
             }))
             .when(plays && !compact, |s| {
-                s.child(
-                    label(tr::plays(), 14., SUB)
-                        .mb(px(8.))
-                        .w(px(plays_width + gap))
-                        .pr(px(31.))
-                        .text_right()
-                        .flex_none(),
-                )
+                s.child(heading(Sort::Plays).w(px(plays_width + gap)).flex_none())
             })
             .child(div().w(px(32. + gap + hide_width)).flex_none())
             .when(!compact && layout.duration, |s| {
@@ -2783,12 +2928,18 @@ impl Spot {
             .when(compact, |s| {
                 s.child(
                     col()
+                        .relative()
                         .w(px(duration_width + gap))
                         .flex_none()
                         .items_end()
-                        .pr(px(gap / 2.))
-                        .child(heading(Sort::Duration).h(px(22.)).w(px(42.)))
-                        .child(label(tr::plays(), 12., SUB)),
+                        .child(divider())
+                        .child(
+                            heading(Sort::Duration)
+                                .h(px(22.))
+                                .w(px(42.))
+                                .mr(px(gap / 2.)),
+                        )
+                        .child(heading(Sort::Plays).h(px(20.)).w_full()),
                 )
             })
             .child(
@@ -2896,6 +3047,7 @@ impl Spot {
     fn footer(&self, width: f32, cx: &Cx) -> Div {
         let p = &self.player;
         let t = p.track();
+        let episode = t.uri.starts_with("spotify:episode:");
         let wide = width >= 980.;
         let cover = if width >= 900. { 56. } else { 48. };
         let dj = self
@@ -2919,7 +3071,29 @@ impl Spot {
         let controls = row()
             .gap(px(if wide { 8. } else { 5. }))
             .justify_center()
-            .child(if self.live.as_ref().is_some_and(live::Live::dj_active) {
+            .when(episode, |s| {
+                s.child(
+                    button(
+                        "footer-chapters",
+                        "list",
+                        17.,
+                        SUB,
+                        Cmd::Episode(p.current, podcast::Action::Chapters),
+                        cx,
+                    )
+                    .debug_selector(|| "footer-chapters".into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr::chapters())).into())
+                    .when(
+                        self.live
+                            .as_ref()
+                            .is_none_or(|l| l.chapters(p.current).is_empty()),
+                        |b| b.invisible(),
+                    ),
+                )
+            })
+            .child(if episode {
+                episodes::skip(false, cx).into_any_element()
+            } else if self.live.as_ref().is_some_and(live::Live::dj_active) {
                 // Balance the DJ control so Play stays centered over the seek bar.
                 div().size(px(32.)).flex_none().into_any_element()
             } else {
@@ -2963,7 +3137,9 @@ impl Spot {
                 }
             })
             .child(transport("next", Cmd::Next).when(wide, |s| s.ml(px(8.))))
-            .child(if let Some(l) = dj {
+            .child(if episode {
+                episodes::skip(true, cx).into_any_element()
+            } else if let Some(l) = dj {
                 self.dj_control(l, cx).into_any_element()
             } else {
                 button(
@@ -3000,6 +3176,24 @@ impl Spot {
                 })
                 .into_any_element()
             });
+        let controls = controls.when(episode, |s| {
+            s.child(
+                button(
+                    "sleep-timer",
+                    "time",
+                    17.,
+                    if self.sleep_timer.is_some() {
+                        GREEN
+                    } else {
+                        SUB
+                    },
+                    Cmd::Open(Popup::SleepTimer),
+                    cx,
+                )
+                .debug_selector(|| "sleep-timer".into())
+                .tooltip(|_, cx| cx.new(|_| Tip(tr::sleep_timer())).into()),
+            )
+        });
         let drag = self.slider.as_ref();
         let seek = drag
             .filter(|d| d.kind == Slider::Seek)
@@ -3016,8 +3210,19 @@ impl Spot {
         let clock = |text: String| {
             label(text, 12., SUB)
                 .font(clock_font.clone())
-                .w(px(46.))
+                .w(px(if episode && t.seconds >= 3600 {
+                    59.
+                } else {
+                    46.
+                }))
                 .flex_none()
+        };
+        let duration = |secs: u32| {
+            if episode {
+                podcast_page::stamp(u64::from(secs) * 1000)
+            } else {
+                duration(secs)
+            }
         };
         let elapsed = (seek * t.seconds as f32).round() as u32;
         let end = if p.prefs.settings.remaining_time {
@@ -3029,10 +3234,15 @@ impl Spot {
             .w_full()
             .gap(px(8.))
             .child(clock(duration(elapsed)).text_right())
-            .child(slider(
+            .child(marked_slider(
                 Slider::Seek,
                 seek,
                 drag.is_some_and(|d| d.kind == Slider::Seek),
+                self.live
+                    .as_ref()
+                    .map(|l| l.chapters(p.current))
+                    .unwrap_or_default(),
+                t.duration_ms(),
                 cx,
             ))
             .child(
@@ -3073,13 +3283,26 @@ impl Spot {
                         "lyrics",
                         18.,
                         if l.full_lyrics { GREEN } else { SUB },
-                        Cmd::Lyrics,
+                        if episode {
+                            Cmd::Episode(p.current, podcast::Action::Transcript)
+                        } else {
+                            Cmd::Lyrics
+                        },
                         cx,
                     )
                     .relative()
                     .when(l.full_lyrics, |s| s.child(active_dot()))
                     .debug_selector(|| "lyrics".into())
-                    .tooltip(|_, cx| cx.new(|_| Tip(tr::lyrics())).into()),
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            Tip(if episode {
+                                tr::transcript()
+                            } else {
+                                tr::lyrics()
+                            })
+                        })
+                        .into()
+                    }),
                 )
             })
             .when(
@@ -3229,8 +3452,10 @@ impl Spot {
                             )
                             .child(self.footer_text.clone()),
                     )
-                    .when(!t.uri.starts_with("spotify:episode:"), |s| {
-                        s.child(heart(p.current, self.likes.contains(&p.current), cx))
+                    .child(if episode {
+                        episodes::save(p.current, self.likes.contains(&p.current), cx)
+                    } else {
+                        heart(p.current, self.likes.contains(&p.current), cx)
                     }),
             )
             .child(
@@ -3424,6 +3649,7 @@ impl Spot {
         else {
             return self.now_playing(width, h, window, cx);
         };
+        let episode = t.uri.starts_with("spotify:episode:");
         let sidebar = !l.full_lyrics;
         let colors = l.words.as_ref().and_then(|words| words.colors);
         let cover = if colors.is_none() {
@@ -3459,7 +3685,22 @@ impl Spot {
                     .w_full()
                     .px(px(16.))
                     .gap(px(4.))
-                    .child(bold(tr::lyrics(), if sidebar { 15. } else { 17. }, controls).min_w_0())
+                    .child(
+                        bold(
+                            if episode {
+                                tr::transcript()
+                            } else {
+                                tr::lyrics()
+                            },
+                            if sidebar { 15. } else { 17. },
+                            controls,
+                        )
+                        .min_w_0(),
+                    )
+                    .when(episode, |s| {
+                        let id = self.player.current;
+                        s.child(episodes::video_button(id, l, controls, cx))
+                    })
                     .child(space())
                     .when(
                         !sidebar && Link::Track(self.player.current).available(&self.player),
@@ -3495,7 +3736,25 @@ impl Spot {
                         .debug_selector(|| "close-lyrics".into()),
                     ),
             );
-        view = view.bg(rgb(theme.background));
+        view = if let Some(video) = self.ready_video(cx) {
+            view.bg(rgba(0))
+                .child(video.read(cx).backdrop(rgb(theme.background).into()))
+        } else {
+            view.bg(rgb(theme.background))
+        };
+        let mut h = h;
+        if let Some(video) = &self.episode_video {
+            let video_height = ((width - 32.) * 9. / 16.).min(h * 0.45);
+            h -= video_height;
+            view = view.child(
+                video
+                    .element(cx)
+                    .flex_none()
+                    .mx(px(16.))
+                    .h(px(video_height))
+                    .rounded(px(7.)),
+            );
+        }
         if t.uri.is_empty() || l.loading {
             return view
                 .child(
@@ -3523,7 +3782,13 @@ impl Spot {
                     .items_center()
                     .justify_center()
                     .child(bold(
-                        l.lyric_error.unwrap_or(tr::no_lyrics()),
+                        l.lyric_error.unwrap_or_else(|| {
+                            if episode {
+                                tr::no_transcript()
+                            } else {
+                                tr::no_lyrics()
+                            }
+                        }),
                         20.,
                         theme.active,
                     ))
@@ -3544,12 +3809,17 @@ impl Spot {
                     )),
             );
         };
-        self.lyric_lines(view, theme, width, h, window, cx)
+        if episode {
+            self.transcript_lines(view, theme, width, h, cx)
+        } else {
+            self.lyric_lines(view, theme, width, h, window, cx)
+        }
     }
 
     fn large_view(&self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
         let t = self.player.track();
         let id = self.player.current;
+        let episode = t.uri.starts_with("spotify:episode:");
         let fullscreen = self.large_before_fullscreen.is_some();
         let tone =
             cover_tone(&t.image, t.art, self.live.is_some(), window, cx).unwrap_or(0x414141ff);
@@ -3563,7 +3833,15 @@ impl Spot {
             .top(px(16.))
             .right(px(16.))
             .gap(px(8.))
-            .when(valid && !t.artist.is_empty(), |s| {
+            .when_some(
+                self.live.as_ref().filter(|l| {
+                    episode
+                        && l.metadata_ready
+                        && !matches!(l.video_source(id), Some(podcast::video::Source::Missing))
+                }),
+                |s, l| s.child(episodes::video_switch(id, l, cx)),
+            )
+            .when(valid && !t.artist.is_empty() && !episode, |s| {
                 s.child(
                     button(
                         "large-artist",
@@ -3578,8 +3856,28 @@ impl Spot {
             })
             .when(valid && self.live.is_some(), |s| {
                 s.child(
-                    button("large-lyrics", "lyrics", 18., INK, Cmd::Lyrics, cx)
-                        .tooltip(|_, cx| cx.new(|_| Tip(tr::lyrics())).into()),
+                    button(
+                        "large-lyrics",
+                        "lyrics",
+                        18.,
+                        INK,
+                        if episode {
+                            Cmd::Episode(id, podcast::Action::Transcript)
+                        } else {
+                            Cmd::Lyrics
+                        },
+                        cx,
+                    )
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            Tip(if episode {
+                                tr::transcript()
+                            } else {
+                                tr::lyrics()
+                            })
+                        })
+                        .into()
+                    }),
                 )
             })
             .when(valid, |s| {
@@ -3635,14 +3933,31 @@ impl Spot {
             .flex_none()
             .debug_selector(|| "expanded-player".into())
             .justify_center()
-            .child(gradient(180., tone, glow_base(tone)))
-            .child(if let Some(view) = self.ready_canvas(cx) {
+            .map(|s| {
+                if let Some(view) = self.ready_video(cx) {
+                    s.child(view.read(cx).backdrop(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(tone), 0.),
+                        linear_color_stop(rgba(glow_base(tone)), 1.),
+                    )))
+                } else {
+                    s.child(gradient(180., tone, glow_base(tone)))
+                }
+            })
+            .child(if let Some(video) = &self.episode_video {
+                video.element(cx).w(px(width)).h(px(h))
+            } else if let Some(view) = self.ready_canvas(cx) {
                 let height = (h - 48.).min(width * 16. / 9.);
                 div()
                     .relative()
                     .w(px(height * 9. / 16.))
                     .h(px(height))
-                    .child(div().absolute().inset_0().child(view.clone()))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(view.frames.read(cx).slot()),
+                    )
             } else {
                 track_art(t, d)
                     .shadow_lg()
@@ -3692,9 +4007,55 @@ impl Spot {
             }
             Popup::PlaylistPreview(i) => return self.playlist_preview(i, width, height, cx),
             Popup::Photo(n) => return self.photo_view(n, width, height, cx),
+            Popup::EpisodeFilter => {
+                use podcast::Filter::*;
+                for filter in [All, Unplayed, InProgress] {
+                    lines.push((
+                        "list",
+                        filter.label().into(),
+                        Cmd::EpisodeFilter(filter),
+                        filter == self.podcast.filter,
+                    ));
+                }
+                tr::episodes()
+            }
+            Popup::EpisodeOrder => {
+                lines.push((
+                    "sort",
+                    tr::newest_first().into(),
+                    Cmd::OldestFirst(false),
+                    !self.podcast.oldest_first,
+                ));
+                lines.push((
+                    "sort",
+                    tr::oldest_first().into(),
+                    Cmd::OldestFirst(true),
+                    self.podcast.oldest_first,
+                ));
+                tr::sort()
+            }
+            Popup::SleepTimer => {
+                if self.sleep_timer.is_some() {
+                    lines.push(("close", tr::off().into(), Cmd::SleepTimer(None), false));
+                }
+                for n in [5, 10, 15, 30, 45, 60] {
+                    lines.push(("time", tr::minutes(n), Cmd::SleepTimer(Some(n)), false));
+                }
+                lines.push((
+                    "time",
+                    tr::end_episode().into(),
+                    Cmd::SleepTimer(Some(0)),
+                    matches!(self.sleep_timer, Some((_, None))),
+                ));
+                tr::sleep_timer()
+            }
             Popup::Description(page) => {
                 custom_note = self.playlist_description(page).map(str::to_owned);
-                tr::description()
+                if matches!(page,Page::Media(n) if p.catalog.entries[n].item.kind==Kind::Show) {
+                    tr::episode_description()
+                } else {
+                    tr::description()
+                }
             }
             Popup::LibrarySort => {
                 return self.menu_overlay(self.library_sort_menu(height, cx), false, cx);
@@ -3736,8 +4097,11 @@ impl Spot {
             }
             Popup::Track(id) => {
                 let song = !p.tracks[id].uri.starts_with("spotify:episode:");
+                if !song {
+                    self.episode_actions(id, &mut lines);
+                }
+                lines.push(add_option(AddSource::Track(id)));
                 if song {
-                    lines.push(add_option(AddSource::Track(id)));
                     let liked = self.likes.contains(&id);
                     lines.push((
                         if liked { "saved" } else { "save" },
@@ -3745,16 +4109,16 @@ impl Spot {
                         Cmd::Like(id),
                         liked,
                     ));
-                    if let Page::List(i) = self.page
-                        && p.prefs.playlists[i].tracks.contains(&id)
-                    {
-                        lines.push((
-                            "close",
-                            tr::remove_from_playlist().into(),
-                            Cmd::Remove(id),
-                            false,
-                        ));
-                    }
+                }
+                if let Page::List(i) = self.page
+                    && p.prefs.playlists[i].tracks.contains(&id)
+                {
+                    lines.push((
+                        "close",
+                        tr::remove_from_playlist().into(),
+                        Cmd::Remove(id),
+                        false,
+                    ));
                 }
                 if !self.live.as_ref().is_some_and(live::Live::dj_active) {
                     lines.push(("add", tr::add_to_queue().into(), Cmd::QueueAdd(id), false));
@@ -3780,6 +4144,18 @@ impl Spot {
                         "album",
                         tr::go_album().into(),
                         Cmd::Visit(id, Destination::Album),
+                        false,
+                    ));
+                }
+                if p.tracks[id]
+                    .episode
+                    .as_ref()
+                    .is_some_and(|e| !e.description.is_empty())
+                {
+                    lines.push((
+                        "list",
+                        tr::episode_description().into(),
+                        Cmd::Episode(id, podcast::Action::Tab(podcast::Tab::Description)),
                         false,
                     ));
                 }
@@ -3813,6 +4189,9 @@ impl Spot {
                                 ));
                             }
                             lines.push(("artist", tr::about_artist().into(), Cmd::About(n), false));
+                        }
+                        Kind::Show if Link::Page(page).available(p) => {
+                            self.show_actions(n, &mut lines)
                         }
                         Kind::Album => lines.push((
                             "compact",
@@ -3866,6 +4245,16 @@ impl Spot {
                         Cmd::CopyLink(Link::Page(page)),
                         false,
                     ));
+                    if let Page::Media(n) = page
+                        && p.catalog.entries[n].item.kind == Kind::Show
+                    {
+                        lines.push((
+                            "external",
+                            tr::open_in_spotify().into(),
+                            Cmd::OpenShow(n),
+                            false,
+                        ));
+                    }
                 }
                 ""
             }
@@ -3920,7 +4309,14 @@ impl Spot {
             }
         };
         let note = custom_note.or_else(|| note.map(str::to_owned));
-        let compact = matches!(menu, Popup::Track(_) | Popup::Media(_) | Popup::List);
+        let compact = matches!(
+            menu,
+            Popup::Track(_)
+                | Popup::Media(_)
+                | Popup::List
+                | Popup::EpisodeFilter
+                | Popup::EpisodeOrder
+        );
         let divider = |cmd: Cmd| {
             matches!(
                 cmd,
@@ -3931,6 +4327,10 @@ impl Spot {
             (width - 72.).min(540.)
         } else if modal {
             390.
+        } else if matches!(menu, Popup::Track(id) if p.tracks[id].uri.starts_with("spotify:episode:"))
+            || matches!(menu, Popup::Media(Page::Media(n)) if p.catalog.entries[n].item.kind == Kind::Show)
+        {
+            274.
         } else if compact {
             232.
         } else {
@@ -4182,6 +4582,7 @@ impl Spot {
 
 impl Render for Spot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        assets::begin_frame(window, cx);
         // Navigation, search and the queue can all dismiss the expanded player.
         if !self.large && self.large_before_fullscreen.take().is_some() && window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -4192,6 +4593,7 @@ impl Render for Spot {
         let width = f32::from(viewport.width).max(760.);
         let height = f32::from(viewport.height).max(490.);
         self.sync_canvas(window, cx);
+        self.sync_episode_video(window, cx);
         let now = std::time::Instant::now();
         let elapsed = Intro::frame(&mut self.intro, now);
         let root = col()
@@ -4232,7 +4634,8 @@ impl Render for Spot {
         self.refresh(cx);
         let lyrics = self.live.as_ref().is_some_and(|l| l.full_lyrics);
         let (side, mid, panel) = self.panel_widths(width);
-        let expanded = self.expanded_library();
+        let previous = self.previous_column();
+        let expanded = self.expanded_library() && previous.is_none();
         let content_width = if expanded { side + 8. + mid } else { mid };
         let footer_height = self.footer_height();
         let h = height - footer_height - if fullscreen { 8. } else { BAR };
@@ -4251,7 +4654,12 @@ impl Render for Spot {
                 .px(px(8.))
                 .gap(px(8.))
                 .when(!expanded, |s| {
-                    s.child(self.sidebar(side, h, window, cx).child(corners_on(SIDE)))
+                    let left = if let Some(page) = previous {
+                        self.navigation_panel(page, side, h, cx)
+                    } else {
+                        self.sidebar(side, h, window, cx)
+                    };
+                    s.child(left.child(corners_on(SIDE)))
                 })
                 .child(
                     (if lyrics {
@@ -4277,6 +4685,8 @@ impl Render for Spot {
                             self.device_panel(panel, cx)
                         } else if self.queue {
                             self.queue_panel(panel, h, window, cx)
+                        } else if let Some(item) = self.column_preview() {
+                            self.preview_panel(item, panel, h, window, cx)
                         } else {
                             self.details(panel, h, window, cx)
                         })
@@ -4544,6 +4954,17 @@ mod tests {
         assert!(m.step(at(4016)));
         assert!(!m.step(at(4200)));
         assert!(m.buttons.is_empty());
+    }
+
+    #[test]
+    fn measured_prefix_keeps_mixed_direction_labels_and_emoji_intact() {
+        let title = "موسيقى 👩🏽‍🎤 — Київ";
+        for expected in ["موسيقى…", "موسيقى 👩🏽‍🎤…", "موسيقى 👩🏽‍🎤 — К…"]
+        {
+            let budget = expected.chars().count();
+            let shown = super::measured_ellipsis(title, |s| s.chars().count() <= budget);
+            assert_eq!(shown, expected);
+        }
     }
 
     #[gpui::test]

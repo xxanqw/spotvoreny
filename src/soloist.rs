@@ -15,7 +15,7 @@ pub enum Control {
     Key(String),
     Restart,
     Playing(bool),
-    Visualize(bool),
+    Visualize(Option<u16>),
     SourceVolume(u8),
 }
 pub enum Event {
@@ -42,6 +42,7 @@ pub struct Status {
     pub version: String,
     pub context: String,
     pub clock: Option<(Instant, f64, f64)>,
+    pub playback_speed: Option<f64>,
 }
 impl Status {
     pub fn set_buffering(&mut self, waiting: bool) {
@@ -65,9 +66,25 @@ impl Status {
         false
     }
 
+    // A paused position reports zero speed. Keep the requested podcast
+    // speed across a seek and the initial resume event without a position.
+    pub fn rate(&self) -> f64 {
+        self.clock
+            .map(|(_, _, rate)| rate)
+            .filter(|rate| *rate > 0.)
+            .or(self.playback_speed)
+            .unwrap_or(1.)
+    }
+
     pub fn sync(&mut self, pos: &Value) {
         if let Some(ms) = pos["position_ms"].as_f64() {
-            let speed = pos["speed"].as_f64().unwrap_or(1.).clamp(0., 4.);
+            let speed = pos["speed"]
+                .as_f64()
+                .unwrap_or_else(|| self.rate())
+                .clamp(0., 4.);
+            if speed > 0. {
+                self.playback_speed = Some(speed);
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
