@@ -1,4 +1,4 @@
-# Spotvoreny
+# Spotvoreny (pronounced spoht-VOH-reh-nihy, Ukrainian: «спотворений», meaning “distorted”).
 
 An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Choose from 74 languages and regional variants during setup or in Settings. New translations are machine-assisted and may need corrections.
 
