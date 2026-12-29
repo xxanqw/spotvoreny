@@ -4,6 +4,13 @@
   <sub><sup><sub><sup>(pronounced spoh-TVOH-reh-nihy, Ukrainian: «спотворений», meaning “distorted”)</sup></sub></sup></sub>
 </h1>
 
+> [!NOTE]
+> This app is still in active development. Some features may not work as intended, while others may be outright broken. Expect bugs and rough edges until version `1.0.0`.  
+>
+> Most of the app was `vibe-coded`. I built it because other Spotify clients don't give me everything I need, including an interface that feels like Spotify itself.  
+>
+> Support for other operating systems is planned, but not anytime soon.
+
 An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Choose from 74 languages and regional variants during setup or in Settings. New translations are machine-assisted and may need corrections.
 
 Browse your library, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles playback. An optional librespot connection adds Spotify metadata, lyrics, radio, and DJ.
