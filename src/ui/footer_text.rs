@@ -133,21 +133,23 @@ impl Render for FooterText {
         if episode || t.artists.is_empty() {
             artists.push((
                 t.artist.as_str(),
-                Some(Cmd::Visit(
-                    id,
-                    if episode {
-                        Destination::Show
-                    } else {
-                        Destination::Artist(0)
-                    },
-                )),
+                if episode {
+                    Some(Cmd::Visit(id, Destination::Show))
+                } else {
+                    t.artist_link(0)
+                        .map(|_| Cmd::Visit(id, Destination::Artist(0)))
+                },
             ));
         } else {
             for (i, (_, name)) in t.artists.iter().enumerate() {
                 if i > 0 {
                     artists.push((", ", None));
                 }
-                artists.push((name.as_str(), Some(Cmd::Visit(id, Destination::Artist(i)))));
+                artists.push((
+                    name.as_str(),
+                    t.artist_link(i)
+                        .map(|_| Cmd::Visit(id, Destination::Artist(i))),
+                ));
             }
         }
         let byline = line("now-artists", 12., SUB, artists);

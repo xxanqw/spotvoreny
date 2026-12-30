@@ -324,23 +324,7 @@ impl Spot {
                     row()
                         .justify_between()
                         .child(bold("librespot", 19., INK))
-                        .when(live.metadata_ready, |el| el.child(ready()))
-                        .when(!live.metadata_ready, |el| {
-                            el.child(
-                                pill(
-                                    "link-session",
-                                    if live.busy {
-                                        tr::cancel()
-                                    } else {
-                                        tr::connect()
-                                    },
-                                    false,
-                                    Cmd::LinkSession,
-                                    cx,
-                                )
-                                .debug_selector(|| "link-session".into()),
-                            )
-                        }),
+                        .when(live.metadata_ready, |el| el.child(ready())),
                 )
                 .child(note(if live.busy {
                     tr::grant_hint()
@@ -352,15 +336,31 @@ impl Spot {
                 .when_some(self.web.error, |el, msg| {
                     el.child(note(msg).text_color(rgb(0xff9b93)))
                 })
-                .when(!live.busy && !self.web.key_pending, |el| {
+                .when(!live.metadata_ready, |el| {
                     el.child(primary(
-                        "finish-setup",
-                        tr::open_app(),
-                        Cmd::FinishSetup,
+                        "link-session",
+                        if live.busy {
+                            tr::cancel()
+                        } else {
+                            tr::link_librespot()
+                        },
+                        Cmd::LinkSession,
                         compact,
                         cx,
                     ))
-                });
+                })
+                .when(
+                    live.metadata_ready && !live.busy && !self.web.key_pending,
+                    |el| {
+                        el.child(primary(
+                            "finish-setup",
+                            tr::open_app(),
+                            Cmd::FinishSetup,
+                            compact,
+                            cx,
+                        ))
+                    },
+                );
         }
         let right = col()
             .id("setup-form")

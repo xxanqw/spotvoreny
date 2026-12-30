@@ -232,8 +232,13 @@ impl Spot {
                     .id("artist-options")
                     .max_h(px(height - 28.))
                     .overflow_y_scroll();
-                let names = &self.player.tracks[id].artists;
-                for (i, (_, name)) in names.iter().enumerate() {
+                let track = &self.player.tracks[id];
+                let mut count = 0;
+                for (i, (_, name)) in track.artists.iter().enumerate() {
+                    if track.artist_link(i).is_none() {
+                        continue;
+                    }
+                    count += 1;
                     artists = artists.child(
                         action(
                             ("artist-choice", i),
@@ -248,7 +253,7 @@ impl Spot {
                     );
                 }
                 card = card.child(artists);
-                names.len() as f32 * 38. + 12.
+                count as f32 * 38. + 12.
             }
             Flyout::Add(source) => {
                 let (list, h) = self.destination_list(source, false, height, cx);

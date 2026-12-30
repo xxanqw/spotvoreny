@@ -480,6 +480,9 @@ fn artist_line(
     {
         let mut line = row().min_w_0().overflow_hidden();
         let link = |i: usize, name: String| {
+            if t.artist_link(i).is_none() {
+                return label(name, size, color).into_any_element();
+            }
             clickable(
                 ("artist-link", i),
                 Cmd::Visit(id, Destination::Artist(i)),
@@ -494,6 +497,7 @@ fn artist_line(
             })
             .min_w_0()
             .child(label(name, size, color).hover_underline(Some(INK)))
+            .into_any_element()
         };
         let ellipsis = || label("…", size, color).flex_none();
         if t.artists.is_empty() {
@@ -906,6 +910,19 @@ fn square_art(image: &str, size: f32) -> ImageSource {
         assets::art::<assets::SquareArt>(window, &resource, cx)
     })
 }
+fn profile_photo(name: &str, image: &str, d: f32) -> Div {
+    if image.is_empty() {
+        return row()
+            .size(px(d))
+            .flex_none()
+            .rounded_full()
+            .bg(rgb(0x303030))
+            .justify_center()
+            .child(icon("artist", d * 0.4, INK));
+    }
+    avatar(name, image, d)
+}
+
 fn avatar(name: &str, image: &str, d: f32) -> Div {
     row()
         .relative()
@@ -2000,18 +2017,36 @@ impl Spot {
             )
     }
     fn profile(&mut self, width: f32, h: f32, window: &mut Window, cx: &mut Cx) -> Div {
-        let l = self.live.as_ref().expect("signed-in profile");
         let catalog = &self.player.catalog;
-        let info = catalog.profile_info.as_ref();
-        let data = &catalog.profile;
+        let (target, data, info, fallback_name, fallback_photo) = if let Page::Media(n) = self.page
+        {
+            let entry = &catalog.entries[n];
+            (
+                Target::Detail(n),
+                &entry.data,
+                entry.details.public_profile.as_deref(),
+                &entry.item.name,
+                &entry.item.image,
+            )
+        } else {
+            let l = self.live.as_ref().expect("signed-in profile");
+            (
+                Target::Profile,
+                &catalog.profile,
+                catalog.profile_info.as_ref(),
+                &l.profile,
+                &l.avatar,
+            )
+        };
+        let link = Link::Page(self.page);
         let name = info
             .map(|p| &p.name)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&l.profile);
+            .unwrap_or(fallback_name);
         let photo = info
             .map(|p| &p.photo)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&l.avatar);
+            .unwrap_or(fallback_photo);
         let layout = MediaLayout::new(width, h);
         let header = layout.hero;
         let pad = layout.pad;
@@ -2019,7 +2054,13 @@ impl Spot {
         let dark = glow_base(tone);
         let mut stats = Vec::new();
         if let Some(info) = info {
-            stats.push(format!("{} {}", info.total, tr::public_playlists()));
+            if info.total > 0 {
+                stats.push(format!(
+                    "{} · {}",
+                    tr::public_playlists(),
+                    tr::grouped(info.total)
+                ));
+            }
             if let Some(n) = info.followers {
                 stats.push(tr::profile_followers(n));
             }
@@ -2027,13 +2068,20 @@ impl Spot {
                 stats.push(tr::following_count(tr::grouped(n)));
             }
         }
+        let title_width = width - 3. * pad - layout.art;
+        let stats = stats.join(" • ");
+        let lines = if text_width(&stats, 14., window) > title_width {
+            stats.split_once(" • ")
+        } else {
+            None
+        };
         let hero = row()
             .size_full()
             .p(px(pad))
             .gap(px(pad))
             .items_end()
             .child(gradient(180., tone, dark))
-            .child(avatar(name, photo, layout.art).shadow_lg())
+            .child(profile_photo(name, photo, layout.art).shadow_lg())
             .child(
                 col()
                     .flex_1()
@@ -2042,15 +2090,21 @@ impl Spot {
                     .child(label(tr::profile(), 14., INK))
                     .child(page_heading(
                         name,
-                        width - 3. * pad - layout.art,
-                        layout.title_size(width, false),
+                        title_width,
+                        layout.title_size(width, lines.is_some()),
                         window,
                     ))
                     .when(info.is_none() && data.busy, |el| {
                         el.child(skeleton::line(0.42, 13.))
                     })
                     .when(!stats.is_empty(), |el| {
-                        el.child(label(stats.join(" • "), 14., INK))
+                        let stat =
+                            |text| label(single_line(text, title_width, 14., window), 14., INK);
+                        if let Some((first, rest)) = lines {
+                            el.child(col().child(stat(first)).child(stat(rest)))
+                        } else {
+                            el.child(stat(&stats))
+                        }
                     }),
             );
         let order = &self.profile_order;
@@ -2075,41 +2129,40 @@ impl Spot {
                         .size_full()
                         .px(px(pad))
                         .gap(px(12.))
-                        .child(
-                            button(
-                                "profile-preferences",
-                                "settings",
-                                24.,
-                                SUB,
-                                Cmd::Go(Page::Settings),
-                                cx,
+                        .when(self.page == Page::Profile, |el| {
+                            el.child(
+                                button(
+                                    "profile-preferences",
+                                    "settings",
+                                    24.,
+                                    SUB,
+                                    Cmd::Go(Page::Settings),
+                                    cx,
+                                )
+                                .debug_selector(|| "profile-preferences".into())
+                                .tooltip(|_, cx| cx.new(|_| Tip(tr::settings())).into()),
                             )
-                            .debug_selector(|| "profile-preferences".into())
-                            .tooltip(|_, cx| cx.new(|_| Tip(tr::settings())).into()),
-                        )
-                        .when(catalog.profile_url.is_some(), |el| {
-                            el.child(share_button(
-                                "share-profile",
-                                Link::Page(Page::Profile),
-                                SUB,
-                                cx,
-                            ))
-                            .child(space())
-                            .child(pill(
-                                "open-profile",
-                                tr::open_in_spotify(),
-                                false,
-                                Cmd::OpenProfile,
-                                cx,
-                            ))
+                        })
+                        .when(link.available(&self.player), |el| {
+                            el.child(share_button("share-profile", link, SUB, cx))
+                                .child(space())
+                                .child(pill(
+                                    "open-profile",
+                                    tr::open_in_spotify(),
+                                    false,
+                                    Cmd::OpenSpotify(link),
+                                    cx,
+                                ))
                         }),
                 ),
             )
-            .child(at(title_top - m.y, 36.).px(px(pad)).child(bold(
-                tr::public_playlists(),
-                24.,
-                INK,
-            )));
+            .when(!order.is_empty() || pending, |el| {
+                el.child(at(title_top - m.y, 36.).px(px(pad)).child(bold(
+                    tr::public_playlists(),
+                    24.,
+                    INK,
+                )))
+            });
         if pending {
             for i in order.len()..cols * 2 {
                 v = v.child(
@@ -2119,7 +2172,7 @@ impl Spot {
                 );
             }
         }
-        if !self.live.as_ref().is_some_and(|l| l.metadata_ready) {
+        if self.live.as_ref().is_some_and(|l| !l.metadata_ready) {
             v = v.child(
                 at(top - m.y, 68.).child(
                     row()
@@ -2136,13 +2189,16 @@ impl Spot {
                 ),
             );
         } else if more && !pending {
-            v = v.child(discover::more(data, Target::Profile, end - m.y, cx));
+            v = v.child(discover::more(data, target, end - m.y, cx));
         } else if order.is_empty() && !pending {
-            v = v.child(at(top - m.y, 68.).px(px(pad)).child(label(
-                tr::no_public_playlists(),
-                15.,
-                SUB,
-            )));
+            v = v.child(
+                at(title_top - m.y, 68.)
+                    .px(px(pad))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(bold(tr::no_public_playlists(), 20., INK)),
+            );
         }
         let y = m.y;
         for r in scroll::visible(top - y, h, step, order.len().div_ceil(cols)) {
@@ -2202,7 +2258,7 @@ impl Spot {
         if self.page == Page::Library {
             return self.sidebar(width, h, window, cx);
         }
-        if self.page == Page::Profile {
+        if self.player.catalog.profile_data(self.page).is_some() {
             return panel(width).child(self.profile(width, h, window, cx));
         }
         if self.page == Page::Home {
@@ -3841,19 +3897,22 @@ impl Spot {
                 }),
                 |s, l| s.child(episodes::video_switch(id, l, cx)),
             )
-            .when(valid && !t.artist.is_empty() && !episode, |s| {
-                s.child(
-                    button(
-                        "large-artist",
-                        "artist",
-                        18.,
-                        INK,
-                        Cmd::Visit(id, Destination::Artist(0)),
-                        cx,
+            .when(
+                valid && !t.artist.is_empty() && !episode && t.artist_link(0).is_some(),
+                |s| {
+                    s.child(
+                        button(
+                            "large-artist",
+                            "artist",
+                            18.,
+                            INK,
+                            Cmd::Visit(id, Destination::Artist(0)),
+                            cx,
+                        )
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr::artist())).into()),
                     )
-                    .tooltip(|_, cx| cx.new(|_| Tip(tr::artist())).into()),
-                )
-            })
+                },
+            )
             .when(valid && self.live.is_some(), |s| {
                 s.child(
                     button(
@@ -3962,6 +4021,9 @@ impl Spot {
                 track_art(t, d)
                     .shadow_lg()
                     .debug_selector(|| "expanded-cover".into())
+            })
+            .when_some(self.music_video_label(INK), |s, label| {
+                s.child(label.absolute().top(px(23.)).left(px(20.)))
             })
             .child(controls)
     }
@@ -4130,16 +4192,21 @@ impl Spot {
                         Cmd::Visit(id, Destination::Radio),
                         false,
                     ));
-                    lines.push((
-                        "artist",
-                        tr::go_artist().into(),
-                        if p.tracks[id].artists.len() > 1 {
-                            Cmd::Submenu(Flyout::Artists(id))
-                        } else {
-                            Cmd::Visit(id, Destination::Artist(0))
-                        },
-                        false,
-                    ));
+                    let track = &p.tracks[id];
+                    let mut artists =
+                        (0..track.artists.len().max(1)).filter(|&i| track.artist_link(i).is_some());
+                    if let Some(first) = artists.next() {
+                        lines.push((
+                            "artist",
+                            tr::go_artist().into(),
+                            if artists.next().is_some() {
+                                Cmd::Submenu(Flyout::Artists(id))
+                            } else {
+                                Cmd::Visit(id, Destination::Artist(first))
+                            },
+                            false,
+                        ));
+                    }
                     lines.push((
                         "album",
                         tr::go_album().into(),
@@ -4246,12 +4313,12 @@ impl Spot {
                         false,
                     ));
                     if let Page::Media(n) = page
-                        && p.catalog.entries[n].item.kind == Kind::Show
+                        && matches!(p.catalog.entries[n].item.kind, Kind::Show | Kind::Profile)
                     {
                         lines.push((
                             "external",
                             tr::open_in_spotify().into(),
-                            Cmd::OpenShow(n),
+                            Cmd::OpenSpotify(Link::Page(page)),
                             false,
                         ));
                     }

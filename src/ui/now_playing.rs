@@ -55,6 +55,20 @@ impl CanvasView {
 }
 
 impl Spot {
+    pub(super) fn music_video_label(&self, color: u32) -> Option<Div> {
+        self.live
+            .as_ref()?
+            .has_music_video(&self.player.track().uri)
+            .then(|| {
+                row()
+                    .debug_selector(|| "music-video".into())
+                    .flex_none()
+                    .gap(px(5.))
+                    .child(icon("video", 15., color))
+                    .child(label(tr::music_video(), 13., color))
+            })
+    }
+
     pub(super) fn sync_canvas(&mut self, window: &Window, cx: &mut Cx) {
         let open = self.web.stage == Setup::Player
             && !self.queue
@@ -69,6 +83,9 @@ impl Spot {
             let reading = self.page == Page::Episode(self.player.current)
                 && self.podcast.tab == podcast::Tab::Transcript;
             l.sync_details(&self.player, open || reading);
+            if self.large || (open && !l.side_lyrics) {
+                l.request_music_video(&self.player.track().uri);
+            }
             if reading || open && !l.side_lyrics {
                 l.last_line = l.current_line(&self.player);
             }
@@ -156,6 +173,8 @@ impl Spot {
         } else {
             t.title.clone()
         };
+        let wrapped = !episode
+            && text_width_weight(&display_title, title_size, FontWeight::BOLD, window) > info_width;
         let title = clickable(
             "side-album",
             if episode {
@@ -186,6 +205,7 @@ impl Spot {
                     .min_w_0()
                     .items_start()
                     .pr(px(6.))
+                    .when(wrapped, |s| s.min_h(px(2. * 30. + 19.)))
                     .child(title)
                     .child(
                         artist_line(
@@ -195,6 +215,7 @@ impl Spot {
                             if has_video { INK } else { SUB },
                             show_label.as_deref(),
                         )
+                        .flex_none()
                         .max_w_full(),
                     ),
             )
@@ -234,6 +255,16 @@ impl Spot {
                     }),
                 )
             });
+        let info =
+            if let Some(video_label) = self.music_video_label(if has_video { INK } else { SUB }) {
+                col()
+                    .flex_none()
+                    .gap(px(5.))
+                    .child(video_label.ml(px(16.)))
+                    .child(info)
+            } else {
+                info
+            };
         let hero = div()
             .relative()
             .flex_none()
@@ -375,7 +406,11 @@ impl Spot {
             }
         }
         if let Some(card) = self.live.as_ref().and_then(|l| l.card.as_ref()) {
-            if !episode && (!card.name.is_empty() || !t.artist.is_empty()) {
+            if !episode
+                && (!card.name.is_empty() || !t.artist.is_empty())
+                && t.artist_link(0).is_some()
+                && !catalog::various_artists(&card.id, &card.name)
+            {
                 content = content.child(artist_card(card, &t.artist, width - 32., cx));
             }
             if !card.credits.is_empty() {

@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 
 pub const LIKED_URI: &str = "spotify:collection:tracks";
 pub const EPISODES_URI: &str = "spotify:collection:your-episodes";
+
+// Compilation credits can be localized, or arrive without an artist ID.
+pub fn various_artists(id: &str, name: &str) -> bool {
+    id.strip_prefix("spotify:artist:").unwrap_or(id) == "0LyfQWJT6nXafLPZqxe9Of"
+        || name.trim().eq_ignore_ascii_case("Various Artists")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Playlist,
@@ -15,6 +22,7 @@ pub enum Kind {
     Artist,
     Show,
     Audiobook,
+    Profile,
 }
 impl Kind {
     pub fn title(self) -> &'static str {
@@ -26,6 +34,7 @@ impl Kind {
             Self::Artist => tr::artist(),
             Self::Show => tr::podcast(),
             Self::Audiobook => tr::audiobook(),
+            Self::Profile => tr::profile(),
         }
     }
     pub fn context(self) -> bool {
@@ -44,11 +53,15 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn navigable(&self) -> bool {
+        self.kind != Kind::Artist || !various_artists(&self.uri, &self.name)
+    }
+
     pub fn subtitle_text(&self) -> String {
-        if self.kind == Kind::Artist {
-            tr::artist_stats(&self.subtitle)
-        } else {
-            self.subtitle.clone()
+        match self.kind {
+            Kind::Artist => tr::artist_stats(&self.subtitle),
+            Kind::Profile => tr::profile().into(),
+            _ => self.subtitle.clone(),
         }
     }
     pub fn has_subtitle(&self) -> bool {
@@ -112,6 +125,8 @@ pub struct HomeSection {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_music_video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browse: Option<crate::browse::Response>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +251,7 @@ impl ArtistTab {
 #[derive(Default)]
 pub struct Details {
     pub playlist: Option<Box<crate::playlist::Info>>,
+    pub public_profile: Option<Box<PublicProfile>>,
     pub tuning: bool,
     pub verified: bool,
     pub world_rank: Option<u32>,
@@ -258,6 +274,16 @@ pub struct Entry {
     pub item: Item,
     pub data: PageData,
     pub details: Details,
+}
+impl Entry {
+    pub fn track_ids(&self) -> &[Id] {
+        // A public profile contains catalog handles for playlists.
+        if self.item.kind == Kind::Profile {
+            &[]
+        } else {
+            &self.data.ids
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum LibraryFilter {
@@ -329,15 +355,29 @@ pub struct Catalog {
     pub recent: PageData,
 }
 impl Catalog {
+    pub fn profile_data(&self, page: Page) -> Option<&PageData> {
+        match page {
+            Page::Profile => Some(&self.profile),
+            Page::Media(n) => self
+                .entries
+                .get(n)
+                .filter(|e| e.item.kind == Kind::Profile)
+                .map(|e| &e.data),
+            _ => None,
+        }
+    }
+
     pub fn current(&self, target: Target) -> bool {
         match target {
-            Target::Detail(n) | Target::Releases(n, _) => n < self.entries.len(),
+            Target::Detail(n) | Target::Releases(n, _) => {
+                self.entries.get(n).is_some_and(|e| e.item.navigable())
+            }
             Target::ArtistFacts(n, language) => {
                 language == tr::current()
                     && self
                         .entries
                         .get(n)
-                        .is_some_and(|e| e.item.kind == Kind::Artist)
+                        .is_some_and(|e| e.item.kind == Kind::Artist && e.item.navigable())
             }
             Target::Browse(_, language) | Target::Home(language) => {
                 language == crate::i18n::current()
@@ -464,7 +504,7 @@ impl Catalog {
             let mut featured = std::collections::HashSet::new();
             for section in batch.home {
                 let mut ids = Vec::new();
-                for card in section.cards {
+                for card in section.cards.into_iter().filter(Item::navigable) {
                     let release = batch.releases.remove(&card.uri);
                     let i = self.add(card);
                     let entry = &mut self.entries[i];
@@ -511,6 +551,7 @@ impl Catalog {
         let ids: Vec<_> = batch
             .items
             .into_iter()
+            .filter(Item::navigable)
             .map(|item| {
                 let owner = (target == Target::Library
                     && item.kind == Kind::Playlist
@@ -543,6 +584,7 @@ impl Catalog {
         let artist_pages = [batch.appears_on, batch.related, batch.discovered_on].map(|cards| {
             cards
                 .into_iter()
+                .filter(Item::navigable)
                 .map(|card| {
                     let release = batch.releases.remove(&card.uri);
                     let i = self.add(card);
@@ -567,8 +609,15 @@ impl Catalog {
         } else if matches!(target, Target::SavedAlbums | Target::SavedShows) {
             self.library_added.extend(batch.library_added);
         }
+        let public_profile =
+            matches!(target, Target::Detail(n) if self.entries[n].item.kind == Kind::Profile);
         if target == Target::Profile && offset == 0 {
             self.profile_info = batch.profile;
+        } else if public_profile
+            && offset == 0
+            && let Target::Detail(n) = target
+        {
+            self.entries[n].details.public_profile = batch.profile.map(Box::new);
         }
         let data = self.data(target);
         data.error = None;
@@ -614,17 +663,19 @@ impl Catalog {
             self.entries[n].details.discography[Group::All as usize] = all;
             return;
         }
-        if matches!(
-            target,
-            Target::Section(..)
-                | Target::BrowseSection(..)
-                | Target::Library
-                | Target::SavedAlbums
-                | Target::SavedShows
-                | Target::FollowedArtists
-                | Target::Profile
-                | Target::Releases(..)
-        ) {
+        if public_profile
+            || matches!(
+                target,
+                Target::Section(..)
+                    | Target::BrowseSection(..)
+                    | Target::Library
+                    | Target::SavedAlbums
+                    | Target::SavedShows
+                    | Target::FollowedArtists
+                    | Target::Profile
+                    | Target::Releases(..)
+            )
+        {
             let previous = data.ids.len();
             for id in ids {
                 if !data.ids.contains(&id) {

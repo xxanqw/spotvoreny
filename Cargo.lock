@@ -5816,7 +5816,7 @@ dependencies = [
 
 [[package]]
 name = "spotvoreny"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "base64",
@@ -5835,6 +5835,7 @@ dependencies = [
  "microfft",
  "oauth2",
  "open",
+ "percent-encoding",
  "protobuf",
  "protobuf-codegen",
  "rand 0.8.5",

@@ -1,4 +1,4 @@
-//! Keep librespot metadata optional. librespot-core 0.8 can call process::exit
+//! Isolate librespot metadata. librespot-core 0.8 can call process::exit
 //! on an unsupported account. Its lifetime must not control the Web API session.
 use crate::account::{Card, Words, track_id, valid};
 use crate::catalog::Batch;
@@ -34,6 +34,7 @@ enum Query {
 }
 #[derive(Serialize, Deserialize)]
 enum LookupKind {
+    MusicVideo(String),
     DjMenu(String, Option<String>),
     Smart(String),
     Tune(String, String),
@@ -169,6 +170,12 @@ impl CatalogClient {
             .await?
             .dj_menu
             .context("missing DJ menu")
+    }
+    pub async fn has_music_video(&self, credentials: &Credentials, uri: &str) -> Result<bool> {
+        Ok(self
+            .lookup(credentials, LookupKind::MusicVideo(uri.into()))
+            .await?
+            .has_music_video)
     }
     pub async fn smart(
         &self,
@@ -309,6 +316,10 @@ pub fn run() -> Result<()> {
                 rt.spawn(async move {
                     let result = timeout(Duration::from_secs(16), async {
                         match kind {
+                            LookupKind::MusicVideo(uri) => Ok(Batch {
+                                has_music_video: crate::music_video::lookup(&session, &uri).await?,
+                                ..Default::default()
+                            }),
                             LookupKind::Page(language, uri, offset) => {
                                 tr::REQUEST_LANGUAGE
                                     .scope(

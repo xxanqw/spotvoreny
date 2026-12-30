@@ -72,6 +72,7 @@ fn item_with_uri(
         Kind::Artist => "spotify:artist:",
         Kind::Show => "spotify:show:",
         Kind::Audiobook => "spotify:audiobook:",
+        Kind::Profile => return None, // User IDs are not 22-character media IDs.
     };
     if !valid(uri.strip_prefix(prefix)?) {
         return None;
@@ -160,6 +161,7 @@ const ALBUM_COUNTS: &str = "album-counts:";
 const ARTIST_FACTS: &str = "artist-facts:";
 const HOME: &str = "spotify:collection:home-feed";
 const PROFILE: &str = "spotify:collection:public-profile";
+pub const PROFILE_SEARCH: &str = "profile-search:";
 const LIBRARY: &str = "spotify:collection:your-library";
 fn saved_release(obj: &Value, uri: &str, b: &mut Batch) -> Option<Item> {
     let name = string(&obj["name"]);
@@ -747,12 +749,78 @@ fn station_tracks(
     Ok(keys)
 }
 
+fn profile_query(term: &str, offset: usize) -> Value {
+    // Spotify Web Player, xpui-routes-search.57c7d794.js
+    json!({
+        "operationName": "searchUsers",
+        "variables": {
+            "searchTerm": term, "limit": 10, "offset": offset,
+            "includeAudiobooks": true, "includeAuthors": true, "includePreReleases": true,
+            "includeAlbumPreReleases": true, "includeEpisodeContentRatingsV2": false
+        },
+        "extensions": {"persistedQuery": {"version": 1,
+            "sha256Hash": "8f358dd82e62f61dd4ceaa9f8cd0889e644c9b707f1b724fbfb356a757cb7e5a"
+        }}
+    })
+}
+
+pub fn profile_item(id: &str, name: &str, image: String) -> Option<Item> {
+    if !crate::account::valid_user(id) {
+        return None;
+    }
+    let name = name.trim();
+    Some(Item {
+        kind: Kind::Profile,
+        uri: format!("spotify:user:{id}"),
+        name: if name.is_empty() { id } else { name }.into(),
+        image,
+        subtitle: String::new(),
+        art: 0,
+    })
+}
+
+fn profile_results(data: &Value, offset: usize) -> Result<Batch> {
+    let page = &data["data"]["searchV2"]["users"];
+    let rows = page["items"]
+        .as_array()
+        .context("missing profile results")?;
+    let items = rows
+        .iter()
+        .filter_map(|row| {
+            let user = &row["data"];
+            let id = match user["uri"].as_str().or_else(|| row["_uri"].as_str()) {
+                Some(uri) => uri.strip_prefix("spotify:user:")?,
+                None => user["username"].as_str().or_else(|| user["id"].as_str())?,
+            };
+            let image = crate::account::profile_image(&user["avatar"]["sources"]);
+            let name = ["displayName", "name", "username"]
+                .into_iter()
+                .find_map(|key| user[key].as_str().filter(|s| !s.trim().is_empty()))?;
+            profile_item(id, name, image)
+        })
+        .collect();
+    Ok(Batch {
+        items,
+        next: crate::browse::section_next(page, offset),
+        ..Default::default()
+    })
+}
+
 fn public_profile(data: &Value, offset: usize) -> Result<Batch> {
     // The user's saved library can include private playlists. Only display
     // the entries published by Spotify on the public profile.
+    // Empty profiles can omit both the repeated field and the zero count.
+    let empty_profile = offset == 0
+        && data["public_playlists"].is_null()
+        && data["total_public_playlists_count"].is_null()
+        && data["uri"]
+            .as_str()
+            .and_then(crate::share::parts)
+            .is_some_and(|(kind, _)| kind == "user");
     ensure!(
         data["public_playlists"].is_array()
             || number(&data["total_public_playlists_count"]) == Some(0)
+            || empty_profile
     );
     let playlists: Vec<_> = items(&data["public_playlists"])
         .filter_map(|p| {
@@ -973,8 +1041,16 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
             ..Default::default()
         });
     }
-    if uri == PROFILE {
-        let url = crate::account::profile_url(&session.username()).context("profile ID")?;
+    if let Some(term) = uri.strip_prefix(PROFILE_SEARCH) {
+        let data = partner(session, &profile_query(term, offset)).await?;
+        return profile_results(&data, offset);
+    }
+    if uri == PROFILE || uri.starts_with("spotify:user:") {
+        let username = uri
+            .strip_prefix("spotify:user:")
+            .map(str::to_owned)
+            .unwrap_or_else(|| session.username());
+        let url = crate::account::profile_url(&username).context("profile ID")?;
         let id = url.path().strip_prefix("/user/").context("profile path")?;
         let base = format!("/user-profile-view/v3/profile/{id}");
         let path = if offset == 0 {
@@ -986,7 +1062,11 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
             .spclient()
             .request(&reqwest::Method::GET, &path, None, None)
             .await?;
-        return public_profile(&serde_json::from_slice(&body)?, offset);
+        let data: Value = serde_json::from_slice(&body)?;
+        if uri != PROFILE && offset == 0 {
+            ensure!(data["uri"] == uri, "profile mismatch");
+        }
+        return public_profile(&data, offset);
     }
     if uri == LIBRARY {
         let mut batch = Batch::default();
@@ -1410,6 +1490,10 @@ impl Spotify {
             Target::FollowedArtists => return self.followed_artists().await,
             Target::Detail(n) | Target::Releases(n, _) => {
                 let m = media.context("missing media")?;
+                if m.kind == Kind::Profile {
+                    ensure!(matches!(crate::share::parts(&m.uri), Some(("user", _))));
+                    return self.private(tr::current(), &m.uri, offset).await;
+                }
                 if m.uri == crate::catalog::EPISODES_URI {
                     return self.saved_podcasts(PodcastLibrary::Episodes).await;
                 }
@@ -1424,6 +1508,7 @@ impl Spotify {
                     return self.discography(id, group, offset).await;
                 }
                 match m.kind {
+                    Kind::Profile => unreachable!(),
                     Kind::Artist => return self.artist(n, id).await,
                     Kind::Audiobook => anyhow::bail!("open in Spotify"),
                     Kind::Dj => anyhow::bail!("DJ is playback only"),
@@ -1786,7 +1871,41 @@ mod tests {
     }
 
     #[test]
+    fn profile_search_handles_missing_avatars_and_uses_spotifys_cursor() {
+        let query = profile_query("J. Лі", 10);
+        assert_eq!(query["variables"]["searchTerm"], "J. Лі");
+        assert_eq!(query["variables"]["offset"], 10);
+        let mut data = json!({"data":{"searchV2":{"users":{
+            "items":[
+                {"data":{"displayName":"J. Лі","username":"person_one","uri":"spotify:user:person_one","avatar":{"sources":[
+                    {"width":40, "url":"https://i.scdn.co/small"},
+                    {"width":300, "url":"https://i.scdn.co/large"},
+                    {"width":400, "url":"https://example.com/other"}
+                ]}}},
+                null,
+                {"data":{"name":"Alex","id":"alex.2","avatar":null}},
+                {"data":{"name":"Other","uri":"spotify:artist:invalid"}},
+                {"data":{"id":"..","name":"Invalid"}}
+            ],"pagingInfo":{"nextOffset":20},"totalCount":100
+        }}}});
+        let page = profile_results(&data, 10).unwrap();
+        assert_eq!(page.next, Some(20));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].kind, Kind::Profile);
+        assert_eq!(page.items[0].name, "J. Лі");
+        assert_eq!(page.items[0].image, "https://i.scdn.co/large");
+        assert_eq!(page.items[1].uri, "spotify:user:alex.2");
+        assert!(page.items[1].image.is_empty());
+        data["data"]["searchV2"]["users"]["pagingInfo"]["nextOffset"] = Value::Null;
+        assert_eq!(profile_results(&data, 20).unwrap().next, None);
+        assert!(profile_results(&json!({"errors":[{}]}), 0).is_err());
+    }
+
+    #[test]
     fn profile_only_includes_published_playlists_and_visible_counts() {
+        let empty = public_profile(&json!({"uri":"spotify:user:alex","name":"Alex"}), 0).unwrap();
+        assert_eq!(empty.profile.unwrap().total, 0);
+        assert!(empty.items.is_empty() && empty.next.is_none());
         let mut d = json!({
             "name":"Test","followers_count":"0","following_count":12,
             "public_playlists":[{"uri":"spotify:playlist:1111111111111111111111","name":"Published"}],

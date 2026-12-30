@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=proto/playback.proto");
     println!("cargo:rerun-if-changed=proto/artist_facts.proto");
     println!("cargo:rerun-if-changed=proto/podcast.proto");
+    println!("cargo:rerun-if-changed=proto/music_video.proto");
     protobuf_codegen::Codegen::new()
         .pure()
         .cargo_out_dir("wire")
@@ -18,6 +19,7 @@ fn main() {
             "proto/playback.proto",
             "proto/artist_facts.proto",
             "proto/podcast.proto",
+            "proto/music_video.proto",
         ])
         .run_from_script();
 }

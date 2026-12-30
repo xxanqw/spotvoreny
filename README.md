@@ -13,7 +13,7 @@
 
 An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Choose from 74 languages and regional variants during setup or in Settings. New translations are machine-assisted and may need corrections.
 
-Browse your library, watch podcasts, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles playback. An optional librespot connection adds Spotify metadata, lyrics, episode transcripts, chapters, video, Canvas, radio, and DJ.
+Browse your library, watch podcasts, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles local playback. Spotvoreny requires librespot for Spotify metadata, profile search, lyrics, episode transcripts, chapters, video, Canvas, radio, and DJ.
 
 In a Spotify Blend, hover over a participant’s avatar to see whether Spotify linked them to the song or to the artist. In regular playlists, **Added by** appears only when at least two people have added tracks. Use the column menu to enable **Plays** and select its heading to sort. A dash means the play count is unavailable.
 
@@ -30,9 +30,13 @@ You can also download the x86_64 Arch package from [GitHub Releases](https://git
 1. Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and register `http://127.0.0.1:8888/callback` as its redirect URI.
 2. Launch Spotvoreny, enter your Client ID and Client Secret, then sign in through your browser. Keep your secret private.
 3. For local playback, connect [Soloist](https://developer.spotify.com/dashboard/soloist) with a Premium account and select **Spotvoreny** in Spotify Connect.
-4. To enable the extra features, connect librespot with the same account.
+4. Connect librespot with the same Spotify account to finish setup. If you previously skipped this step, Spotvoreny will ask you to complete it on your next launch.
 
 ## Playback and navigation
+
+Search by display name and choose **Profiles** to see matching listeners. You can also paste a Spotify profile link or `spotify:user:` URI. Open a profile to browse its public playlists.
+
+The **Music video** label in **Now Playing** and the expanded player indicates that Spotify lists a video for the current song.
 
 Spotvoreny registers the MPRIS player `spotvoreny` on your session bus when the app opens. It stays registered through pauses and Soloist reconnects until you close the app. If you use Hyprland with `playerctl`, you can target this player directly in your key bindings.
 

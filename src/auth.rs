@@ -1,4 +1,4 @@
-//! User-supplied credentials for Web API calls. The optional librespot
+//! User-supplied credentials for Web API calls. The required librespot
 //! streaming grant uses its own public PKCE client and no app secret.
 use crate::i18n as tr;
 use oauth2::{

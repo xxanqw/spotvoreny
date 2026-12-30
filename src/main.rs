@@ -22,6 +22,7 @@ mod input;
 mod mix;
 mod model;
 mod mpris;
+mod music_video;
 mod playback;
 mod playlist;
 mod podcast;
@@ -149,7 +150,7 @@ enum Command {
     RestoreHidden(usize),
     SaveItem(usize),
     CopyLink(Link),
-    OpenProfile,
+    OpenSpotify(Link),
     ShowBioCard,
     About(usize),
     CyclePhoto(usize, bool),
@@ -157,7 +158,6 @@ enum Command {
     EpisodeFilter(podcast::Filter),
     OldestFirst(bool),
     SleepTimer(Option<u16>),
-    OpenShow(usize),
     Latest(usize, podcast::Latest),
     Episode(Id, podcast::Action),
     OpenTrack(Id),
@@ -612,21 +612,8 @@ impl Spot {
         self.library_order = self.player.catalog.library(&self.player.prefs.playlists);
         self.update_library_results(cx);
         self.profile_order.clear();
-        if self.page == Page::Profile || self.previous_page() == Some(Page::Profile) {
-            let lists = &self.player.prefs.playlists;
-            let web: std::collections::HashMap<_, _> = lists
-                .iter()
-                .enumerate()
-                .map(|(i, list)| (list.uri.as_str(), Page::List(i)))
-                .collect();
-            let catalog = &self.player.catalog;
-            self.profile_order
-                .extend(catalog.profile.ids.iter().map(|&n| {
-                    let item = &catalog.entries[n].item;
-                    web.get(item.uri.as_str())
-                        .copied()
-                        .unwrap_or(Page::Media(n))
-                }));
+        if let Some(pages) = self.player.profile_playlists(self.page) {
+            self.profile_order.extend(pages);
         }
         if let Some(l) = &mut self.live {
             l.smart.refresh(&self.player);
@@ -909,7 +896,11 @@ impl Spot {
             self.load_catalog(Target::Profile);
         }
         if let Page::Media(i) = to {
-            if !self.player.catalog.entries[i].data.loaded {
+            let entry = &self.player.catalog.entries[i];
+            if !entry.data.loaded
+                && (entry.item.kind != Kind::Profile
+                    || self.live.as_ref().is_some_and(|l| l.metadata_ready))
+            {
                 self.load_catalog(Target::Detail(i));
             }
             // A card preview can load artist details before the page opens.
@@ -938,6 +929,22 @@ impl Spot {
         self.large = false;
     }
     fn go(&mut self, to: Page, cx: &mut Context<Self>) {
+        if let Page::Media(n) | Page::About(n) = to
+            && !self.player.catalog.entries[n].item.navigable()
+        {
+            return;
+        }
+        let to = if let Page::Media(n) = to
+            && let Some(id) = self.player.catalog.entries[n]
+                .item
+                .uri
+                .strip_prefix("spotify:user:")
+            && self.live.as_ref().is_some_and(|l| l.user_id == id)
+        {
+            Page::Profile
+        } else {
+            to
+        };
         if to != self.page {
             self.back.push(self.page);
             self.forward.clear()
@@ -1020,6 +1027,8 @@ impl Spot {
                 "enter" if !busy && self.web.stage == Setup::Connections => {
                     if self.web.soloist.focus_handle(cx).is_focused(w) {
                         self.dispatch(Command::SetupKey, w, cx)
+                    } else if self.live.as_ref().is_some_and(|l| !l.metadata_ready) {
+                        self.dispatch(Command::LinkSession, w, cx)
                     } else {
                         self.dispatch(Command::FinishSetup, w, cx)
                     }
@@ -1132,7 +1141,9 @@ impl Spot {
                 self.lyric_motion.reset_lines();
             } else if self.column_preview().is_some() {
                 self.select_preview(None);
-            } else if matches!(self.page, Page::Settings | Page::Profile | Page::Library) {
+            } else if matches!(self.page, Page::Settings | Page::Library)
+                || self.player.catalog.profile_data(self.page).is_some()
+            {
                 self.travel(false, cx)
             } else if self.filter_open {
                 self.filter_open = false;
@@ -1355,19 +1366,17 @@ impl Spot {
         let demo = self.live.is_none();
         let (kind, uri, name) = match dest {
             Destination::Artist(index) => {
-                let (key, name) = t
-                    .artists
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| (t.artist_id.clone(), t.artist.clone()));
+                let Some((key, name)) = t.artist_link(index) else {
+                    return;
+                };
                 let uri = if demo {
                     format!("demo:artist:{name}")
-                } else if account::valid(&key) {
+                } else if account::valid(key) {
                     format!("spotify:artist:{key}")
                 } else {
                     String::new()
                 };
-                (Kind::Artist, uri, name)
+                (Kind::Artist, uri, name.to_owned())
             }
             Destination::Show => {
                 let uri = if matches!(share::parts(&t.album_uri), Some(("show", _))) {
@@ -1715,6 +1724,7 @@ impl Spot {
                     .as_ref()
                     .and_then(|r| r.artists.get(index))
                     && account::valid(id)
+                    && !catalog::various_artists(id, name)
                 {
                     let i = self.player.catalog.add(Item {
                         uri: format!("spotify:artist:{id}"),
@@ -1774,9 +1784,9 @@ impl Spot {
                 *expanded = (*expanded != Some(r)).then_some(r);
                 self.play_motion = Default::default();
             }
-            OpenProfile => {
-                if let Some(url) = &self.player.catalog.profile_url {
-                    cx.open_url(url.as_str());
+            OpenSpotify(link) => {
+                if let Some(url) = link.url(&self.player) {
+                    cx.open_url(&url);
                 }
             }
             CopyLink(link) => {
@@ -1888,11 +1898,6 @@ impl Spot {
                 } else {
                     position.saturating_sub(15_000)
                 });
-            }
-            OpenShow(n) => {
-                if let Some(url) = Link::Page(Page::Media(n)).url(&self.player) {
-                    cx.open_url(&url);
-                }
             }
             Latest(n, action) => self.latest_episode(n, action),
             Episode(id, action) => self.episode_action(id, action, cx),
@@ -3026,6 +3031,64 @@ mod tests {
         click(cx, "clear-searches");
         click(cx, "confirm-clear");
         assert!(spot.read_with(cx, |s, _| s.find.recent.is_empty()));
+    }
+
+    #[gpui::test]
+    fn compilation_credit_is_text_and_real_artist_links_keep_their_indices(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{Command, Destination, Item, Kind, release::Release, ui::Preview};
+        let (spot, cx) = cx.add_window_view(|w, cx| {
+            let mut p = Player::demo();
+            p.tracks[0].artist = "Various Artists".into();
+            p.tracks[0].artists.clear();
+            Spot::new(w, cx, p)
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        let (album, artist) = spot.update(cx, |s, cx| {
+            let a = s.player.catalog.add(Item {
+                kind: Kind::Artist,
+                uri: "spotify:artist:0LyfQWJT6nXafLPZqxe9Of".into(),
+                name: "Різні виконавці".into(),
+                image: "cover".into(),
+                subtitle: String::new(),
+                art: 0,
+            });
+            let n = s.player.catalog.sections[2].1.ids[0];
+            let release = Release {
+                artists: vec![
+                    ("0LyfQWJT6nXafLPZqxe9Of".into(), "Різні виконавці".into()),
+                    ("1111111111111111111111".into(), "Artist".into()),
+                ],
+                ..Default::default()
+            };
+            s.player.catalog.entries[n].details.release = Some(Box::new(release));
+            s.go(Page::Media(n), cx);
+            cx.notify();
+            (n, a)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("album-artist-0").is_none());
+        assert!(cx.debug_bounds("song-artists-0").is_some());
+        assert!(cx.debug_bounds("artist-0").is_none());
+        cx.update(|w, cx| {
+            spot.update(cx, |s, cx| {
+                let history = s.back.clone();
+                s.dispatch(Command::AlbumArtist(album, 0), w, cx);
+                s.visit(0, Destination::Artist(0), true, cx);
+                s.go(Page::Media(artist), cx);
+                s.go(Page::About(artist), cx);
+                s.select_preview(Some(Preview::Page(Page::Media(artist))));
+                assert_eq!(s.navigation.preview, None);
+                assert_eq!(s.page, Page::Media(album));
+                assert_eq!(s.back, history);
+            })
+        });
+        click(cx, "album-artist-1");
+        spot.read_with(cx, |s, _| {
+            let Page::Media(n) = s.page else { panic!() };
+            assert_eq!(s.player.catalog.entries[n].item.name, "Artist");
+        });
     }
 
     #[gpui::test]

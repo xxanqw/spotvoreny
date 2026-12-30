@@ -75,13 +75,17 @@ impl Spot {
             Tab::All,
             Tab::Tracks,
             Tab::Artists,
+            Tab::Profiles,
             Tab::Playlists,
             Tab::Albums,
             Tab::Shows,
             Tab::Episodes,
             Tab::Books,
         ] {
-            if tab != Tab::All && self.find.ids(tab).is_empty() {
+            if tab != Tab::All
+                && self.find.ids(tab).is_empty()
+                && !(tab == Tab::Profiles && (self.find.has_more(tab) || tab == self.find.tab))
+            {
                 continue;
             }
             let size = text_width(tab.label(), 14., window).ceil() + chip_padding * 2.;
@@ -118,6 +122,15 @@ impl Spot {
             v = self.mixed_results(v, &grid, best, width, h, cx);
         } else {
             let ids = self.find.ids(tab);
+            if ids.is_empty() && !self.find.more() {
+                return panel(width).child(filters).child(
+                    col()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .child(bold(tr::nothing_found(&self.find.term), 18., INK).max_w_full()),
+                );
+            }
             let stride = if self.player.prefs.settings.dense {
                 40.
             } else {

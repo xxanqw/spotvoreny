@@ -77,13 +77,18 @@ impl Spot {
     }
 
     pub(crate) fn select_preview(&mut self, item: Option<Preview>) {
+        if let Some(Preview::Page(Page::Media(n) | Page::About(n))) = item
+            && !self.player.catalog.entries[n].item.navigable()
+        {
+            return;
+        }
         self.selected = None;
         self.queue_selection = None;
         self.navigation.preview = item;
         if let Some(Preview::Page(Page::Media(n))) = item
             && let Some(entry) = self.player.catalog.entries.get(n)
             && !entry.data.loaded
-            && !matches!(entry.item.kind, Kind::Dj | Kind::Audiobook)
+            && !matches!(entry.item.kind, Kind::Dj | Kind::Audiobook | Kind::Profile)
         {
             self.load_catalog(Target::Detail(n));
         } else if let Some(Preview::Page(Page::List(i))) = item
@@ -163,7 +168,7 @@ impl Spot {
                 if entry.item.kind == Kind::Artist && !entry.details.popular_expanded {
                     limit = POPULAR_PREVIEW;
                 }
-                &entry.data.ids
+                entry.track_ids()
             }
             Page::Search => self.find.tracks(),
             _ => &[],
@@ -196,6 +201,8 @@ impl Spot {
         let media = |&n| Preview::Page(Page::Media(n));
         if let Some(rows) = &self.navigation.custom_rows {
             entries.extend(rows.iter().copied().map(Preview::Track));
+        } else if let Some(pages) = self.player.profile_playlists(page) {
+            entries.extend(pages.map(Preview::Page));
         } else {
             entries.extend(self.page_tracks(page).map(Preview::Track));
         }
@@ -245,7 +252,6 @@ impl Spot {
             Page::Library => {
                 entries.extend(self.filtered_library.iter().map(|&(p, _)| Preview::Page(p)))
             }
-            Page::Profile => entries.extend(self.profile_order.iter().copied().map(Preview::Page)),
             Page::Media(n) if catalog.entries[n].item.kind == Kind::Artist => {
                 let info = &catalog.entries[n].details;
                 let mut seen = std::collections::HashSet::new();
@@ -546,7 +552,10 @@ impl Spot {
                 .debug_selector(|| "preview-caption".into())
                 .w_full();
             let link = match item {
-                Preview::Track(id) if !p.tracks[id].uri.starts_with("spotify:episode:") => {
+                Preview::Track(id)
+                    if !p.tracks[id].uri.starts_with("spotify:episode:")
+                        && p.tracks[id].artist_link(0).is_some() =>
+                {
                     Some(Cmd::Visit(id, Destination::Artist(0)))
                 }
                 Preview::Track(id)

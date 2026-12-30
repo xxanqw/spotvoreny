@@ -30,6 +30,15 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn artist_link(&self, index: usize) -> Option<(&str, &str)> {
+        let (id, name) = self
+            .artists
+            .get(index)
+            .map(|(id, name)| (id.as_str(), name.as_str()))
+            .or_else(|| (index == 0).then_some((self.artist_id.as_str(), self.artist.as_str())))?;
+        (!crate::catalog::various_artists(id, name)).then_some((id, name))
+    }
+
     // Keep playback and individual rows in seconds, but add the fractional
     // parts before formatting a whole album or playlist.
     pub fn with_duration_ms(ms: u64) -> Self {
@@ -438,6 +447,24 @@ impl Player {
         };
         (!credits.is_empty()).then_some((source, credits))
     }
+    pub fn profile_playlists(&self, page: Page) -> Option<impl Iterator<Item = Page> + '_> {
+        let data = self.catalog.profile_data(page)?;
+        let library: std::collections::HashMap<_, _> = self
+            .prefs
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, list)| (list.uri.as_str(), Page::List(i)))
+            .collect();
+        Some(data.ids.iter().map(move |&n| {
+            let item = &self.catalog.entries[n].item;
+            library
+                .get(item.uri.as_str())
+                .copied()
+                .unwrap_or(Page::Media(n))
+        }))
+    }
+
     pub fn ids(&self, page: Page, query: &str, sort: Sort, desc: bool) -> Vec<Id> {
         let ids = match page {
             Page::List(i) => self.prefs.playlists[i].tracks.clone(),
@@ -445,7 +472,7 @@ impl Player {
             Page::Recent => self.recent.clone(),
             Page::Home | Page::Browse(_) => vec![],
             Page::Episode(id) => vec![id],
-            Page::Media(n) | Page::About(n) => self.catalog.entries[n].data.ids.clone(),
+            Page::Media(n) | Page::About(n) => self.catalog.entries[n].track_ids().to_vec(),
             Page::Settings | Page::Profile => vec![],
             Page::Search | Page::Library => (0..self.tracks.len()).collect(),
         };

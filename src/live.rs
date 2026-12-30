@@ -47,6 +47,7 @@ pub struct Live {
     pub contributors_busy: std::cell::Cell<bool>,
     pub contributors_retry: Option<std::time::Instant>,
     pub metadata_ready: bool,
+    music_videos: HashMap<String, bool>,
     pub mix_queue: Vec<Id>,
     pub mix_busy: std::cell::Cell<bool>,
     pub mix_retry: Option<std::time::Instant>,
@@ -140,6 +141,7 @@ impl Live {
             contributors_busy: Default::default(),
             contributors_retry: None,
             metadata_ready: false,
+            music_videos: Default::default(),
             mix_busy: Default::default(),
             mix_queue: Vec::new(),
             mix_retry: None,
@@ -183,6 +185,21 @@ impl Live {
     }
     pub fn request(&self, job: Request) {
         let _ = self.api.send(job);
+    }
+    pub fn request_music_video(&mut self, uri: &str) {
+        if self.metadata_ready
+            && self.issue.is_none()
+            && account::track_id(uri).is_some()
+            && !self.music_videos.contains_key(uri)
+        {
+            // Hide the label while pending and avoid duplicate requests on redraw.
+            self.music_videos.insert(uri.to_owned(), false);
+            self.request(Request::MusicVideo(uri.to_owned()));
+        }
+    }
+
+    pub fn has_music_video(&self, uri: &str) -> bool {
+        self.music_videos.get(uri).copied().unwrap_or(false)
     }
     pub fn load_older_recent(&mut self) {
         if !self.loading_recent
@@ -1012,6 +1029,7 @@ impl Spot {
             }
             Reply::SessionReady => {
                 l.podcasts.clear();
+                l.music_videos.clear();
                 self.web.error = None;
                 l.metadata_ready = true;
                 l.busy = false;
@@ -1032,6 +1050,7 @@ impl Spot {
             }
             Reply::Profile(identity, connected) => {
                 l.podcasts.clear();
+                l.music_videos.clear();
                 l.contributors.clear();
                 l.contributors_busy.set(false);
                 l.contributors_retry = None;
@@ -1089,9 +1108,11 @@ impl Spot {
                 l.pending_liked = None;
                 l.cancel = None;
                 self.web.error = None;
+                // Older saved logins and account switches can lack a matching
+                // librespot grant even after the Web API has authenticated.
                 self.web.stage = match self.web.stage {
-                    Setup::Account => Setup::Connections,
-                    _ => Setup::Player,
+                    Setup::Restoring | Setup::Player if connected => Setup::Player,
+                    _ => Setup::Connections,
                 };
                 l.busy = false;
                 for collection in [Collection::Liked, Collection::Library, Collection::Recent] {
@@ -1122,6 +1143,7 @@ impl Spot {
             }
             Reply::LoggedOut => {
                 l.podcasts.clear();
+                l.music_videos.clear();
                 l.contributors.clear();
                 l.contributors_busy.set(false);
                 l.contributors_retry = None;
@@ -1500,6 +1522,11 @@ impl Spot {
                     l.intern(p, track);
                 }
             }
+            Reply::MusicVideo(uri, available) => {
+                if let Some(slot) = l.music_videos.get_mut(&uri) {
+                    *slot = available;
+                }
+            }
             Reply::Artist(uri, card) => {
                 if uri == p.track().uri {
                     l.card = Some(card);
@@ -1823,10 +1850,13 @@ impl Spot {
                     self.web.stage = Setup::Account;
                 }
             }
-            FinishSetup
-                if self.web.stage == Setup::Connections && !l.busy && !l.profile.is_empty() =>
-            {
-                if self.web.key_pending {
+            FinishSetup => {
+                if self.web.stage != Setup::Connections
+                    || !l.metadata_ready
+                    || l.busy
+                    || l.profile.is_empty()
+                    || self.web.key_pending
+                {
                     return true;
                 }
                 if !l.status.connected && !self.web.soloist.read(cx).content.trim().is_empty() {
@@ -1947,6 +1977,7 @@ impl Spot {
             OpenArtist => {
                 if let Some(card) = &l.card
                     && account::valid(&card.id)
+                    && !catalog::various_artists(&card.id, &card.name)
                 {
                     let id = p.current;
                     p.tracks[id].artist_id = card.id.clone();
@@ -2037,7 +2068,7 @@ impl Spot {
                         let ids = match page {
                             Page::Liked => p.prefs.liked.as_slice(),
                             Page::Recent => p.recent.as_slice(),
-                            Page::Media(n) => p.catalog.entries[n].data.ids.as_slice(),
+                            Page::Media(n) => p.catalog.entries[n].track_ids(),
                             Page::List(i) => p.prefs.playlists[i].tracks.as_slice(),
                             _ => &[],
                         };
@@ -2872,6 +2903,7 @@ mod tests {
         cx.update(crate::input::bind);
         let (mut live, _, jobs) = mock();
         live.profile = "test".into();
+        live.metadata_ready = true;
         let (spot, cx) = cx.add_window_view(move |w, cx| {
             let mut s = Spot::new(w, cx, Player::empty());
             s.live = Some(live);
@@ -2908,8 +2940,13 @@ mod tests {
             "audiobooks":{"items":[{"name":"Book","uri":"spotify:audiobook:0TnOYISbd1XYRBk9myaseg"}]},
         });
         spot.update(cx, |s, cx| {
-            let batch = Box::new(Batch::parse(&page, &query));
-            s.reply(Reply::Results(query.clone(), batch), cx);
+            let batch = Batch::parse(&page, &query).with_profiles(crate::catalog::Batch {
+                items: vec![
+                    crate::discovery::profile_item("listener", "Listener", String::new()).unwrap(),
+                ],
+                ..Default::default()
+            });
+            s.reply(Reply::Results(query.clone(), Box::new(batch)), cx);
             assert_eq!(s.find.best.unwrap().0, Tab::Artists);
             for t in Tab::CATEGORIES {
                 assert_eq!(s.find.ids(t).len(), 1, "{t:?}")
@@ -3266,6 +3303,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn music_video_label_is_passive_and_follows_the_current_track(cx: &mut TestAppContext) {
+        let (mut live, commands, jobs) = mock();
+        live.metadata_ready = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.page = Page::Home;
+            s.player.prefs.settings.disable_canvas = true;
+            live.frame(json!({"type":"auth_state","logged_in":true}), &mut s.player);
+            live.frame(snapshot(), &mut s.player);
+            s.live = Some(live);
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.run_until_parked();
+        assert!(matches!(jobs.try_recv(), Ok(Request::MusicVideo(uri)) if uri == URI));
+        assert!(cx.debug_bounds("music-video").is_none());
+        let title_top = cx.debug_bounds("side-album").unwrap().top();
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::MusicVideo(URI.into(), true), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(jobs.is_empty() && commands.is_empty() && cx.opened_url().is_none());
+        let label = cx.debug_bounds("music-video").unwrap();
+        assert!(label.bottom() <= cx.debug_bounds("side-album").unwrap().top());
+        assert!(cx.debug_bounds("side-album").unwrap().top() > title_top);
+        cx.simulate_click(label.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(jobs.is_empty() && commands.is_empty() && cx.opened_url().is_none());
+        spot.update(cx, |s, cx| {
+            s.large = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let label = cx.debug_bounds("music-video").unwrap();
+        assert!(
+            cx.debug_bounds("expanded-player")
+                .unwrap()
+                .contains(&label.center())
+        );
+        cx.simulate_click(label.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(jobs.is_empty() && commands.is_empty() && cx.opened_url().is_none());
+        assert!(spot.read_with(cx, |s, _| s.player.playing));
+        spot.update(cx, |s, cx| {
+            s.large = false;
+            let old = s.player.current;
+            s.live.as_mut().unwrap().frame(
+                json!({"type":"track_changed","item":{"uri":"spotify:track:3n3Ppam7vgaVa1iaRUc9Lp"}}),
+                &mut s.player,
+            );
+            s.reply(Reply::MusicVideo(URI.into(), true), cx);
+            let live = s.live.as_ref().unwrap();
+            assert!(!live.has_music_video(&s.player.track().uri));
+            assert!(live.has_music_video(&s.player.tracks[old].uri));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // GPUI retains old selector bounds. Check that the title reclaimed the label's space.
+        assert_eq!(cx.debug_bounds("side-album").unwrap().top(), title_top);
+    }
+
+    #[gpui::test]
     fn canvas_follows_the_visible_playing_track(cx: &mut TestAppContext) {
         let (mut live, _, jobs) = mock();
         live.metadata_ready = true;
@@ -3283,6 +3383,7 @@ mod tests {
         let spot = root.read_with(cx, |root, _| root.spot.clone());
         cx.simulate_resize(size(px(1360.), px(860.)));
         cx.run_until_parked();
+        assert!(matches!(jobs.try_recv(), Ok(Request::MusicVideo(uri)) if uri == URI));
         let Request::Canvas(uri, stream) = jobs.try_recv().unwrap() else {
             panic!()
         };
@@ -3370,6 +3471,9 @@ mod tests {
         cx.run_until_parked();
         assert!(stream.frames.is_closed());
         assert!(second_texture.upgrade().is_some());
+        assert!(
+            matches!(jobs.try_recv(), Ok(Request::MusicVideo(uri)) if uri == "spotify:track:3n3Ppam7vgaVa1iaRUc9Lp")
+        );
         let Request::Canvas(_, next) = jobs.try_recv().unwrap() else {
             panic!()
         };
@@ -4219,6 +4323,103 @@ mod tests {
         );
         assert!(jobs.is_empty() && commands.is_empty());
     }
+    #[gpui::test]
+    fn profile_results_open_the_selected_users_public_playlists(cx: &mut TestAppContext) {
+        use crate::{
+            Kind, Target, catalog,
+            discovery::profile_item,
+            search::{Batch, Recent, Tab},
+        };
+        cx.update(crate::input::bind);
+        let (mut live, commands, jobs) = mock();
+        live.profile = "Me".into();
+        live.metadata_ready = true;
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.live = Some(live);
+            s.player.catalog.profile_url = account::profile_url("me");
+            s.page = Page::Home;
+            s
+        });
+        cx.simulate_resize(size(px(1360.), px(860.)));
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("Alex");
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(310));
+        let Request::Search(query) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        let results = Batch::default().with_profiles(catalog::Batch {
+            items: vec![
+                profile_item("first", "Alex", String::new()).unwrap(),
+                profile_item("second.user", "Alex", String::new()).unwrap(),
+            ],
+            ..Default::default()
+        });
+        spot.update(cx, |s, cx| {
+            s.reply(Reply::Results(query, Box::new(results)), cx);
+            assert_eq!(s.find.best, Some((Tab::Profiles, 0)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("best-play").is_none());
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let center = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(center, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "search-Profiles");
+        click(cx, "card-16-1");
+        let Request::Discover(Target::Detail(n), 0, Some(user)) = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(user.uri, "spotify:user:second.user");
+        let batch = catalog::Batch {
+            profile: Some(catalog::PublicProfile {
+                name: "Alex".into(),
+                total: 1,
+                ..Default::default()
+            }),
+            items: vec![catalog::Item {
+                kind: Kind::Playlist,
+                name: "Published".into(),
+                uri: "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M".into(),
+                subtitle: "Alex".into(),
+                image: String::new(),
+                art: 0,
+            }],
+            ..Default::default()
+        };
+        spot.update(cx, |s, cx| {
+            assert_eq!(s.page, Page::Media(n));
+            assert!(matches!(s.find.recent.first(), Some(Recent::Media(item)) if item.uri == user.uri && s.find.recent[0].valid()));
+            s.reply(Reply::Discover(Target::Detail(n), 0, Ok(batch)), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("profile-preferences").is_none());
+        assert!(cx.debug_bounds("tile-pin-2").is_some());
+        click(cx, "share-profile");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text()))
+                .as_deref(),
+            Some("https://open.spotify.com/user/second.user")
+        );
+        spot.read_with(cx, |s, _| {
+            assert!(s.player.catalog.profile.ids.is_empty());
+            assert!(s.player.catalog.profile_info.is_none());
+            assert!(s.rows.is_empty());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(
+            spot.read_with(cx, |s, _| (s.page, s.find.tab)),
+            (Page::Search, Tab::Profiles)
+        );
+        assert!(jobs.is_empty() && commands.is_empty());
+    }
+
     #[gpui::test]
     fn public_profile_is_lazy_and_separate_from_library(cx: &mut TestAppContext) {
         use crate::catalog::{Batch, Item, Kind, Target};
@@ -5270,7 +5471,8 @@ mod tests {
         assert_eq!(spot.read_with(cx, |s, _| s.web.stage), Setup::Connections);
         assert!(cx.debug_bounds("soloist-key").is_none());
         assert!(cx.debug_bounds("playlists").is_none());
-        assert!(cx.debug_bounds("finish-setup").unwrap().bottom() <= px(490.));
+        assert!(cx.debug_bounds("finish-setup").is_none());
+        assert!(cx.debug_bounds("link-session").unwrap().bottom() <= px(490.));
         cx.simulate_keystrokes("space ctrl-k");
         assert!(commands.is_empty());
         jobs.drain().for_each(drop);
@@ -5285,6 +5487,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("finish-setup").is_none());
         click(cx, "link-session");
         assert!(matches!(jobs.try_recv(), Ok(Request::Session(_))));
         spot.update(cx, |s, cx| {
@@ -5292,6 +5495,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("finish-setup").unwrap().bottom() <= px(490.));
         click(cx, "finish-setup");
         assert_eq!(cx.windows().len(), 1);
         assert!(!audio_tx.is_closed());
@@ -5317,6 +5521,7 @@ mod tests {
         let (engine, rx) = flume::unbounded();
         l.link.engine = engine;
         l.profile = "Test".into();
+        l.metadata_ready = true;
         let (spot, cx) = cx.add_window_view(move |w, cx| {
             let mut s = Spot::new(w, cx, Player::empty());
             s.live = Some(l);
@@ -5380,7 +5585,33 @@ mod tests {
     }
 
     #[gpui::test]
-    fn restored_account_skips_setup(cx: &mut TestAppContext) {
+    fn restored_web_login_cannot_skip_librespot(cx: &mut TestAppContext) {
+        use super::{Command, Setup};
+        let (l, _, jobs) = mock();
+        let (spot, cx) = cx.add_window_view(move |w, cx| {
+            let mut s = Spot::new(w, cx, Player::empty());
+            s.live = Some(l);
+            s.web.stage = Setup::Restoring;
+            s.reply(Reply::Profile(identity(), false), cx);
+            s
+        });
+        cx.simulate_resize(size(px(760.), px(490.)));
+        cx.run_until_parked();
+        assert_eq!(spot.read_with(cx, |s, _| s.web.stage), Setup::Connections);
+        assert!(cx.debug_bounds("finish-setup").is_none());
+        cx.update(|w, cx| {
+            spot.update(cx, |s, cx| s.dispatch(Command::FinishSetup, w, cx));
+        });
+        assert_eq!(spot.read_with(cx, |s, _| s.web.stage), Setup::Connections);
+        jobs.drain().for_each(drop);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(matches!(jobs.try_recv(), Ok(Request::Session(_))));
+        assert_eq!(spot.read_with(cx, |s, _| s.web.stage), Setup::Connections);
+    }
+
+    #[gpui::test]
+    fn restored_account_with_librespot_skips_setup(cx: &mut TestAppContext) {
         use super::Setup;
         let (l, _, _) = mock();
         let (spot, cx) = cx.add_window_view(move |w, cx| {

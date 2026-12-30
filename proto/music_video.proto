@@ -1,0 +1,10 @@
+// Subset of spotify.bumblebee.video_associations.v1 used by VIDEO_ASSOCIATIONS.
+syntax = "proto3";
+
+message VideoAssociations {
+    repeated MusicVideo videos = 1;
+}
+
+message MusicVideo {
+    string uri = 1;
+}

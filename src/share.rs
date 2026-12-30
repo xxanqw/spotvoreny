@@ -12,6 +12,9 @@ pub enum Link {
 
 pub(crate) fn parts(uri: &str) -> Option<(&str, &str)> {
     let (kind, id) = uri.strip_prefix("spotify:")?.split_once(':')?;
+    if kind == "user" {
+        return crate::account::valid_user(id).then_some((kind, id));
+    }
     if !matches!(
         kind,
         "track" | "album" | "artist" | "playlist" | "episode" | "show" | "audiobook"
@@ -41,6 +44,9 @@ impl Link {
             return p.catalog.profile_url.as_ref().map(ToString::to_string);
         }
         let (kind, id) = parts(self.uri(p)?)?;
+        if kind == "user" {
+            return Some(crate::account::profile_url(id)?.into());
+        }
         Some(format!("https://open.spotify.com/{kind}/{id}"))
     }
 }

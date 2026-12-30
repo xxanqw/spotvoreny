@@ -49,6 +49,7 @@ pub enum Request {
     Add(AddItems, AddTo),
     Change(String, String, bool),
     Artist(String, String),
+    MusicVideo(String),
     Canvas(String, crate::canvas_video::Stream),
     PlayVideo(
         Box<crate::podcast::video::Manifest>,
@@ -103,22 +104,33 @@ impl Identity {
         Some(Self {
             id: string(&me["id"]),
             name: profile_name(me)?,
-            avatar: items(&me["images"])
-                .filter_map(|image| {
-                    let url = image["url"].as_str()?;
-                    crate::assets::spotify_art(&reqwest::Url::parse(url).ok()?)
-                        .then_some((image["width"].as_u64().unwrap_or_default(), url))
-                })
-                .max_by_key(|(width, _)| *width)
-                .map(|(_, url)| url.to_owned())
-                .unwrap_or_default(),
+            avatar: profile_image(&me["images"]),
             url: me["id"].as_str().and_then(profile_url),
         })
     }
 }
 
+pub fn profile_image(images: &Value) -> String {
+    items(images)
+        .filter_map(|image| {
+            let url = image["url"].as_str()?;
+            crate::assets::spotify_art(&reqwest::Url::parse(url).ok()?)
+                .then_some((image["width"].as_u64().unwrap_or_default(), url))
+        })
+        .max_by_key(|(width, _)| *width)
+        .map(|(_, url)| url.to_owned())
+        .unwrap_or_default()
+}
+
+pub fn valid_user(id: &str) -> bool {
+    !matches!(id.trim(), "" | "." | "..")
+        && id.len() <= 256
+        && !id.contains([':', '/', '\\', '?', '#'])
+        && !id.chars().any(char::is_control)
+}
+
 pub fn profile_url(id: &str) -> Option<reqwest::Url> {
-    if matches!(id, "" | "." | "..") {
+    if !valid_user(id) {
         return None;
     }
     let mut url = reqwest::Url::parse("https://open.spotify.com/user/").ok()?;
@@ -172,6 +184,7 @@ pub enum Reply {
     Changed(String, String, bool),
     AlreadyAdded(String, String),
     Artist(String, Card),
+    MusicVideo(String, bool),
     ArtistHeader(usize, String, String, String),
     EpisodeDetails(u64, Option<Box<crate::podcast::Details>>),
     Lyrics(String, Result<Option<Words>, &'static str>),
@@ -539,10 +552,23 @@ impl Account {
                 login.playback = None;
                 save = true;
             }
+            // A saved grant can expire. Verify it once at sign-in and keep
+            // that worker for catalog requests. Token refreshes skip this step.
+            let worker = match &login.playback {
+                Some(credentials) => crate::metadata::Worker::start(credentials).await.ok(),
+                None => None,
+            };
+            if !self.user.is_empty() {
+                self.clear_workers();
+            }
+            let connected = worker.is_some();
+            if let Some(worker) = worker {
+                self.catalog_worker = crate::metadata::CatalogClient::connected(worker);
+            }
             self.user = user.to_owned();
             identity.id.clone_from(&self.user);
             self.cache = Arc::new(Mutex::new(Cache::open(&self.user)));
-            Some(identity)
+            Some((identity, connected))
         } else {
             None
         };
@@ -555,10 +581,14 @@ impl Account {
         if save && login.refresh.is_some() {
             let _ = self.events.send(Reply::Save(login.clone()));
         }
-        let connected = login.playback.is_some();
+        let saved_grant = login.playback.is_some();
         self.login = Some(login);
-        if let Some(identity) = identity {
+        if let Some((identity, connected)) = identity {
             let _ = self.events.send(Reply::Profile(identity, connected));
+            if saved_grant && !connected {
+                // Keep the grant for the next launch in case the failure was transient.
+                let _ = self.events.send(Reply::LoginFailed(tr::session_failed()));
+            }
             let searches = self.cache.lock().expect("library cache").store.searches();
             let _ = self.events.send(Reply::SearchHistory(searches));
         }
@@ -726,6 +756,7 @@ impl Api {
             }
             Request::DjIdeas(key, ..) => Some(Reply::DjIdeas(*key, Default::default())),
             Request::Artist(uri, _) => Some(Reply::Artist(uri.clone(), Card::default())),
+            Request::MusicVideo(uri) => Some(Reply::MusicVideo(uri.clone(), false)),
             _ => None,
         };
         let search = match &job {
@@ -794,6 +825,65 @@ impl Api {
             .json()
             .await?)
     }
+    async fn search(&self, q: &crate::search::Query) -> Result<crate::search::Batch> {
+        use crate::search::{Batch, Tab};
+        if let Some(path) = q.direct() {
+            return Ok(Batch::parse(&self.get(&path, &[]).await?, q));
+        }
+        if let Some(id) = q.profile_id() {
+            let credentials = self.credentials.as_ref().context("missing session")?;
+            let uri = format!("spotify:user:{id}");
+            let page = self
+                .catalog
+                .load(credentials, tr::current(), &uri, 0)
+                .await?;
+            return Batch::profile(&id, page).context("missing profile");
+        }
+        let profiles = async {
+            let credentials = self.credentials.as_ref().context("missing session")?;
+            let uri = format!("{}{}", crate::discovery::PROFILE_SEARCH, q.term);
+            self.catalog
+                .load(credentials, tr::current(), &uri, q.offset)
+                .await
+        };
+        if q.tab == Tab::Profiles {
+            return Ok(Batch::default().with_profiles(profiles.await?));
+        }
+        let offset = q.offset.to_string();
+        let params = [
+            ("type", q.tab.types()),
+            ("q", q.term.as_str()),
+            ("limit", "10"),
+            ("offset", offset.as_str()),
+            (
+                "best_match",
+                if q.tab == Tab::All { "true" } else { "false" },
+            ),
+        ];
+        let media = self.get("/search", &params);
+        if q.tab != Tab::All || self.credentials.is_none() {
+            return Ok(Batch::parse(&media.await?, q));
+        }
+        // A missing or slow metadata session must not break music search.
+        let (media, profiles) = tokio::join!(
+            media,
+            tokio::time::timeout(Duration::from_secs(2), profiles)
+        );
+        let page = profiles.ok().and_then(Result::ok).unwrap_or_else(|| {
+            // Retry independently when the user selects Profiles.
+            crate::catalog::Batch {
+                next: Some(0),
+                ..Default::default()
+            }
+        });
+        let batch = match media {
+            Ok(value) => Batch::parse(&value, q),
+            Err(_) if !page.items.is_empty() => Batch::default(),
+            Err(err) => return Err(err),
+        };
+        Ok(batch.with_profiles(page))
+    }
+
     async fn artist(&self, uri: &str, artist: &str) -> Card {
         let mut card = Card {
             id: artist.to_owned(),
@@ -1103,29 +1193,7 @@ impl Api {
                 Reply::Resolved(uri, t)
             }
             Search(q) => {
-                let value = if let Some(path) = q.direct() {
-                    self.get(&path, &[]).await?
-                } else {
-                    self.get(
-                        "/search",
-                        &[
-                            ("type", q.tab.types()),
-                            ("q", &q.term),
-                            ("limit", "10"),
-                            ("offset", &q.offset.to_string()),
-                            (
-                                "best_match",
-                                if q.tab == crate::search::Tab::All {
-                                    "true"
-                                } else {
-                                    "false"
-                                },
-                            ),
-                        ],
-                    )
-                    .await?
-                };
-                let batch = crate::search::Batch::parse(&value, &q);
+                let batch = self.search(&q).await?;
                 Reply::Results(q, Box::new(batch))
             }
             Like(track, on) => {
@@ -1220,6 +1288,11 @@ impl Api {
                     next = Some(Load(list, 0));
                 }
                 Reply::Changed(id, uri, add)
+            }
+            MusicVideo(uri) => {
+                let credentials = self.credentials.as_ref().context("missing session")?;
+                let available = self.catalog.has_music_video(credentials, &uri).await?;
+                Reply::MusicVideo(uri, available)
             }
             Artist(uri, id) => {
                 let store = self.cache().store.clone();
@@ -1391,7 +1464,6 @@ pub fn start() -> (flume::Sender<Request>, flume::Receiver<Reply>) {
                                 let _ = a.events.send(Reply::LoginFailed(issue.message()));
                             } else {
                                 a.connection(None);
-                                a.clear_workers();
                             }
                         }
                     }

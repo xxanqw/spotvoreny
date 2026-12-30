@@ -128,6 +128,9 @@ pub(super) fn has_mix_cover(item: &Item) -> bool {
 }
 
 pub(super) fn picture(item: &Item, d: f32, remote: bool) -> Div {
+    if item.kind == Kind::Profile {
+        return profile_photo(&item.name, &item.image, d);
+    }
     if item.uri == catalog::EPISODES_URI {
         return row()
             .size(px(d))
@@ -158,10 +161,11 @@ fn release_summary(
     let mut artists = row().min_w_0().overflow_hidden();
     let mut artist_width = 0.;
     for (i, (id, name)) in release.artists.iter().enumerate() {
+        let linked = account::valid(id) && !catalog::various_artists(id, name);
         if i > 0 {
             artists = artists.child(label(", ", 14., INK).flex_none());
             artist_width += 8.;
-        } else if account::valid(id)
+        } else if linked
             && let Some(entry) = catalog.entries.iter().find(|e| {
                 e.item.uri.strip_prefix("spotify:artist:") == Some(id.as_str())
                     && !e.item.image.is_empty()
@@ -176,7 +180,7 @@ fn release_summary(
         }
         artist_width += text_width(name, 14., window) * 1.1;
         let name = bold(name.clone(), 14., INK);
-        artists = if account::valid(id) {
+        artists = if linked {
             artists.child(
                 clickable(("album-artist", i), Cmd::AlbumArtist(n, i), cx)
                     .min_w_0()

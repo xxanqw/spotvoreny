@@ -233,7 +233,7 @@ impl Catalog {
         };
         for section in result.sections {
             let mut ids = Vec::new();
-            for card in section.cards {
+            for card in section.cards.into_iter().filter(Item::navigable) {
                 let release = batch.releases.remove(&card.uri);
                 let n = self.add(card);
                 if let Some(release) = release {

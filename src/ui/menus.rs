@@ -44,8 +44,13 @@ impl Spot {
                 ))
                 .when(self.player.catalog.profile_url.is_some(), |s| {
                     s.child(
-                        account_entry("profile-web", tr::open_spotify(), Cmd::OpenProfile, cx)
-                            .child(icon("external", 16., SUB)),
+                        account_entry(
+                            "profile-web",
+                            tr::open_spotify(),
+                            Cmd::OpenSpotify(Link::Page(Page::Profile)),
+                            cx,
+                        )
+                        .child(icon("external", 16., SUB)),
                     )
                 })
             })

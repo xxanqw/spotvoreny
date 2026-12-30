@@ -1,4 +1,4 @@
-//! One mixed request per query. Tabs share its first page and page independently.
+//! Web API media and librespot profiles share a first page and page independently.
 use super::*;
 use crate::i18n as tr;
 use account::{art, items, string};
@@ -15,18 +15,28 @@ pub enum Tab {
     Shows,
     Episodes,
     Books,
+    Profiles,
 }
 
+const TAB_COUNT: usize = Tab::CATEGORIES.len() + 1;
+
 impl Tab {
-    pub const CATEGORIES: [Self; 7] = [
+    pub const CATEGORIES: [Self; 8] = [
         Self::Tracks,
         Self::Artists,
         Self::Albums,
         Self::Playlists,
+        Self::Profiles,
         Self::Shows,
         Self::Episodes,
         Self::Books,
     ];
+
+    fn web_categories() -> impl Iterator<Item = Self> {
+        Self::CATEGORIES
+            .into_iter()
+            .filter(|&t| t != Self::Profiles)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +48,7 @@ impl Tab {
             Self::Shows => tr::podcasts(),
             Self::Episodes => tr::episodes(),
             Self::Books => tr::audiobooks(),
+            Self::Profiles => tr::profiles(),
         }
     }
 
@@ -51,6 +62,7 @@ impl Tab {
             Self::Shows => "show",
             Self::Episodes => "episode",
             Self::Books => "audiobook",
+            Self::Profiles => "user",
         }
     }
 
@@ -60,6 +72,7 @@ impl Tab {
             Kind::Album => Self::Albums,
             Kind::Show => Self::Shows,
             Kind::Audiobook => Self::Books,
+            Kind::Profile => Self::Profiles,
             Kind::Playlist | Kind::Dj | Kind::Radio => Self::Playlists,
         }
     }
@@ -77,19 +90,33 @@ pub struct Query {
 }
 
 impl Query {
-    pub fn direct(&self) -> Option<String> {
-        let (kind, id) = if let Some(link) = self.term.strip_prefix("https://open.spotify.com/") {
+    fn link(&self) -> Option<(&str, &str)> {
+        if let Some(link) = self.term.strip_prefix("https://open.spotify.com/") {
             let path = link.split(['?', '#']).next()?.trim_end_matches('/');
             let path = if path.starts_with("intl-") {
                 path.split_once('/')?.1
             } else {
                 path
             };
-            path.split_once('/')?
+            path.split_once('/')
         } else {
-            crate::share::parts(&self.term)?
+            crate::share::parts(&self.term)
+        }
+    }
+
+    pub fn profile_id(&self) -> Option<String> {
+        let ("user", id) = self.link()? else {
+            return None;
         };
-        (account::valid(id) && Tab::CATEGORIES.iter().any(|t| t.types() == kind))
+        let id = percent_encoding::percent_decode_str(id)
+            .decode_utf8()
+            .ok()?;
+        account::valid_user(&id).then(|| id.into_owned())
+    }
+
+    pub fn direct(&self) -> Option<String> {
+        let (kind, id) = self.link()?;
+        (account::valid(id) && Tab::web_categories().any(|t| t.types() == kind))
             .then(|| format!("/{kind}s/{id}"))
     }
 }
@@ -98,8 +125,9 @@ impl Query {
 pub struct Batch {
     tracks: Vec<Track>,
     media: Vec<Item>,
-    next: [Option<usize>; 8],
+    next: [Option<usize>; TAB_COUNT],
     best: String,
+    profile_page: Option<Box<catalog::Batch>>,
 }
 
 fn names(value: &Value) -> String {
@@ -131,6 +159,21 @@ fn next_offset(page: &Value, offset: usize) -> Option<usize> {
 }
 
 impl Batch {
+    pub fn profile(id: &str, page: catalog::Batch) -> Option<Self> {
+        let info = page.profile.as_ref()?;
+        Some(Self {
+            media: vec![discovery::profile_item(id, &info.name, info.photo.clone())?],
+            profile_page: Some(Box::new(page)),
+            ..Default::default()
+        })
+    }
+
+    pub fn with_profiles(mut self, page: catalog::Batch) -> Self {
+        self.next[Tab::Profiles as usize] = page.next;
+        self.media.extend(page.items);
+        self
+    }
+
     fn push(&mut self, v: &Value) {
         let uri = string(&v["uri"]);
         let Some((kind, _)) = crate::share::parts(&uri) else {
@@ -175,7 +218,7 @@ impl Batch {
             subtitle
         };
         self.media
-            .extend(discovery::item(v, kind, subtitle, art(&v["images"])));
+            .extend(discovery::item(v, kind, subtitle, art(&v["images"])).filter(Item::navigable));
     }
 
     pub fn parse(value: &Value, query: &Query) -> Self {
@@ -184,7 +227,7 @@ impl Batch {
             batch.push(value);
             return batch;
         }
-        for tab in Tab::CATEGORIES {
+        for tab in Tab::web_categories() {
             if query.tab != Tab::All && tab != query.tab {
                 continue;
             }
@@ -230,6 +273,7 @@ impl Recent {
             }
             Self::Media(m) => {
                 !m.name.is_empty()
+                    && m.navigable()
                     && share::parts(&m.uri)
                         .is_some_and(|(kind, _)| kind == Tab::media(m.kind).types())
             }
@@ -253,11 +297,11 @@ impl Recent {
 pub struct Results {
     pub term: String,
     pub tab: Tab,
-    groups: [Vec<Id>; 8],
-    pub strips: [scroll::Strip; 8],
+    groups: [Vec<Id>; TAB_COUNT],
+    pub strips: [scroll::Strip; TAB_COUNT],
     pub best: Option<(Tab, Id)>,
-    next: [Option<usize>; 8],
-    empty_pages: [u8; 8],
+    next: [Option<usize>; TAB_COUNT],
+    empty_pages: [u8; TAB_COUNT],
     pub pending: Option<Query>,
     pub error: Option<&'static str>,
     pub recent: Vec<Recent>,
@@ -377,9 +421,16 @@ impl Results {
         for m in batch.media {
             self.insert(Tab::media(m.kind), p.catalog.add(m));
         }
+        // A pasted profile link already fetched the first page of public playlists.
+        if let Some(page) = batch.profile_page
+            && let [n] = self.ids(Tab::Profiles)
+            && !p.catalog.entries[*n].data.busy
+        {
+            p.catalog.apply(Target::Detail(*n), 0, *page, vec![]);
+        }
         if q.tab == Tab::All {
             self.next = batch.next;
-            self.empty_pages = [0; 8];
+            self.empty_pages = [0; TAB_COUNT];
             self.rank(p, &batch.best);
         } else {
             let i = q.tab as usize;
@@ -409,6 +460,9 @@ impl Results {
         }
         let term = self.term.to_lowercase();
         for (i, e) in p.catalog.entries.iter().enumerate() {
+            if !e.item.navigable() {
+                continue;
+            }
             if e.item.name.to_lowercase().contains(&term)
                 || e.item.subtitle.to_lowercase().contains(&term)
             {
@@ -686,7 +740,7 @@ mod tests {
     #[test]
     fn every_search_category_uses_its_own_advancing_offset() {
         let mut page = json!({});
-        for tab in Tab::CATEGORIES {
+        for tab in Tab::web_categories() {
             let n = 10 * tab as usize;
             page[format!("{}s", tab.types())] = json!({
                 "items": [null],
@@ -694,7 +748,7 @@ mod tests {
             });
         }
         let mixed = Batch::parse(&page, &Query::default());
-        for tab in Tab::CATEGORIES {
+        for tab in Tab::web_categories() {
             assert_eq!(mixed.next[tab as usize], Some(10 * tab as usize));
             let q = Query {
                 tab,
@@ -799,7 +853,7 @@ mod tests {
             }
             .direct()
         };
-        for tab in Tab::CATEGORIES {
+        for tab in Tab::web_categories() {
             let kind = tab.types();
             let path = Some(format!("/{kind}s/{id}"));
             assert_eq!(direct(format!("spotify:{kind}:{id}")), path);
@@ -813,6 +867,45 @@ mod tests {
         assert_eq!(direct(format!("https://example.com/album/{id}")), None);
         assert_eq!(direct(format!("spotify:unknown:{id}")), None);
         assert_eq!(direct("artist:who?".into()), None);
+    }
+
+    #[test]
+    fn profile_links_use_user_ids_and_never_request_media_paths() {
+        let query = |term: &str| Query {
+            term: term.into(),
+            ..Default::default()
+        };
+        for term in [
+            "spotify:user:public%20user",
+            "https://open.spotify.com/intl-uk/user/public%20user?si=abc",
+        ] {
+            assert_eq!(query(term).profile_id().as_deref(), Some("public user"));
+            assert_eq!(query(term).direct(), None);
+        }
+        assert_eq!(query("spotify:user:6rqhFgbbKwnb9MLmUQDhG6").direct(), None);
+        for term in [
+            "spotify:user:..",
+            "spotify:user:x:playlist:xx",
+            "https://open.spotify.com/user/..%2Fme",
+            "https://example.com/user/name",
+        ] {
+            assert_eq!(query(term).profile_id(), None);
+        }
+    }
+
+    #[test]
+    fn compilation_artist_is_not_a_search_destination_but_albums_are() {
+        let artist =
+            json!({"uri":"spotify:artist:0LyfQWJT6nXafLPZqxe9Of","name":"Різні виконавці"});
+        let page = json!({
+            "best_match":{"items":[artist]},
+            "artists":{"items":[artist,{"uri":"spotify:artist:1111111111111111111111","name":" various ARTISTS "}]},
+            "albums":{"items":[{"uri":"spotify:album:2222222222222222222222","name":"Compilation","artists":[artist]}]}
+        });
+        let results = Batch::parse(&page, &Query::default());
+        assert_eq!(results.media.len(), 1);
+        assert_eq!(results.media[0].kind, Kind::Album);
+        assert_eq!(results.media[0].subtitle, "Різні виконавці");
     }
 
     #[test]
