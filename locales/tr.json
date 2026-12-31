@@ -8,6 +8,7 @@
   "orchestra": "Orkestra",
   "contributor": "Katılımcı",
   "language": "Dil",
+  "track_unavailable": "Parça kullanılamıyor",
   "no_available_tracks": "Bu çalma listesinde çalınabilir şarkılar yok",
   "empty_playlist": "Bu çalma listesi boş",
   "select_soloist": "Spotify Connect → Soloist. Tekrar dene",

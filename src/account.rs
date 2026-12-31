@@ -227,6 +227,20 @@ pub(crate) fn art(images: &Value) -> String {
         .unwrap_or_default()
         .into()
 }
+fn playability(obj: &Value) -> Option<bool> {
+    // A relinked recording can be playable even when the original is restricted.
+    obj["is_playable"].as_bool().or_else(|| {
+        let restricted = obj["restrictions"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty());
+        (restricted
+            || obj["available_markets"]
+                .as_array()
+                .is_some_and(Vec::is_empty))
+        .then_some(false)
+    })
+}
+
 pub(crate) fn track(v: &Value) -> Option<Track> {
     let obj = if v["item"].is_object() {
         &v["item"]
@@ -241,6 +255,7 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
         uri,
         title: string(&obj["name"]),
         explicit: obj["explicit"].as_bool(),
+        playable: playability(obj),
         artist: items(&obj["artists"])
             .filter_map(|a| a["name"].as_str())
             .collect::<Vec<_>>()
@@ -1699,6 +1714,30 @@ mod tests {
         v["followers"] = json!({"total":2});
         let pl = playlist(&v).unwrap();
         assert_eq!((pl.public, pl.saves), (Some(true), Some(2)));
+    }
+
+    #[test]
+    fn availability_distinguishes_restrictions_relinking_and_missing_metadata() {
+        let uri = "spotify:track:2L83xcI0jiClBPjQuUacd0";
+        for (fields, expected) in [
+            (json!({"is_playable":false}), Some(false)),
+            (json!({"restrictions":{"reason":"market"}}), Some(false)),
+            (json!({"available_markets":[]}), Some(false)),
+            (json!({"available_markets":["GB"]}), None),
+            (json!({"is_playable":null,"restrictions":{}}), None),
+            (
+                json!({"is_playable":true,"linked_from":{"uri":"spotify:track:1111111111111111111111"}}),
+                Some(true),
+            ),
+        ] {
+            let mut item = fields;
+            item["uri"] = json!(uri);
+            for row in [json!({"item": item}), json!({"track":item}), item] {
+                let parsed = track(&row).unwrap();
+                assert_eq!(parsed.playable, expected);
+                assert_eq!(parsed.uri, uri);
+            }
+        }
     }
 
     #[test]

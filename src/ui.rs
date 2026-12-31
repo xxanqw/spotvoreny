@@ -546,6 +546,18 @@ fn explicit_badge() -> Div {
         .child(bold("E", 10., INK))
 }
 
+fn unavailable_badge(compact: bool) -> Stateful<Div> {
+    row()
+        .id("unavailable")
+        .flex_none()
+        .tooltip(|_, cx| cx.new(|_| Tip(tr::track_unavailable())).into())
+        .child(icon("unavailable", 15., SUB))
+        .when(!compact, |s| {
+            s.gap(px(5.))
+                .child(label(tr::track_unavailable(), 12., SUB))
+        })
+}
+
 fn song(
     t: &Track,
     size: f32,
@@ -571,26 +583,35 @@ fn song(
         - 2.)
         .max(0.);
     let title_size = if dense { 14. } else { 16. };
-    let inline = dense && available >= 44. && !artists.is_empty();
+    let badge = t.unavailable().then(|| {
+        let width = text_width(tr::track_unavailable(), 12., window).ceil() + 20.;
+        let compact = width + if dense { 160. } else { 110. } > available;
+        (compact, if compact { 15. } else { width })
+    });
+    let room = (available - badge.map_or(0., |(_, width)| width + 8.)).max(0.);
+    let inline = dense && room >= 44. && !artists.is_empty();
     let title_width = if inline {
-        available
-            - 9.
-            - text_width(&artists, 14., window)
-                .ceil()
-                .min(available * 0.42)
+        room - 9. - text_width(&artists, 14., window).ceil().min(room * 0.42)
     } else {
-        available
+        room
     };
     let title = single_line(&t.title, title_width, title_size, window);
     let artist_width = if inline {
-        available - 9. - text_width(&title, title_size, window).ceil()
+        room - 9. - text_width(&title, title_size, window).ceil()
     } else if explicit {
         (available - 20.).max(0.)
     } else {
         available
     };
     let shortened = title != t.title;
-    let name = label(title, title_size, if active { GREEN } else { INK })
+    let color = if t.unavailable() {
+        SUB
+    } else if active {
+        GREEN
+    } else {
+        INK
+    };
+    let name = label(title, title_size, color)
         .id("song-title")
         .when_some(link, |el, (id, _)| {
             el.debug_selector(move || format!("song-title-{id}"))
@@ -608,6 +629,20 @@ fn song(
         )
         .flex_none()
         .when(shortened, |el| full_text_tip(el, &t.title));
+    let name = if let Some((compact, _)) = badge {
+        row()
+            .min_w_0()
+            .gap(px(8.))
+            .child(name)
+            .child(
+                unavailable_badge(compact).when_some(link, |badge, (id, _)| {
+                    badge.debug_selector(move || format!("unavailable-{id}"))
+                }),
+            )
+            .into_any_element()
+    } else {
+        name.into_any_element()
+    };
     let artist = || {
         let shown = single_line(&artists, artist_width, 14., window);
         let clipped = shown != artists && shown.ends_with('…');
@@ -2620,7 +2655,7 @@ impl Spot {
         for index in rows {
             let id = self.rows[index];
             let t = &p.tracks[id];
-            let active = p.current == id;
+            let active = p.current == id && !t.unavailable();
             let cmd = if active && p.source == self.page {
                 Cmd::Toggle
             } else {
@@ -2631,7 +2666,9 @@ impl Spot {
                 .as_ref()
                 .is_some_and(|l| l.smart.suggested(p, self.page, id));
             let number = row()
-                .group_hover("track-row", |s| s.opacity(0.))
+                .when(!t.unavailable(), |s| {
+                    s.group_hover("track-row", |s| s.opacity(0.))
+                })
                 .justify_center()
                 .w(number_width)
                 .flex_none()
@@ -2705,24 +2742,26 @@ impl Spot {
                         .flex_none()
                         .justify_center()
                         .child(number)
-                        .child(
-                            clickable(("row-play", index), cmd, cx)
-                                .absolute()
-                                .inset_0()
-                                .justify_center()
-                                .debug_selector(|| format!("row-play-{index}"))
-                                .opacity(0.)
-                                .group_hover("track-row", |s| s.opacity(1.))
-                                .child(icon(
-                                    if active && p.source == self.page && p.playing {
-                                        "pause"
-                                    } else {
-                                        "play"
-                                    },
-                                    17.,
-                                    INK,
-                                )),
-                        ),
+                        .when(!t.unavailable(), |s| {
+                            s.child(
+                                clickable(("row-play", index), cmd, cx)
+                                    .absolute()
+                                    .inset_0()
+                                    .justify_center()
+                                    .debug_selector(|| format!("row-play-{index}"))
+                                    .opacity(0.)
+                                    .group_hover("track-row", |s| s.opacity(1.))
+                                    .child(icon(
+                                        if active && p.source == self.page && p.playing {
+                                            "pause"
+                                        } else {
+                                            "play"
+                                        },
+                                        17.,
+                                        INK,
+                                    )),
+                            )
+                        }),
                 )
                 .child(song(
                     t,
@@ -3596,18 +3635,20 @@ impl Spot {
                             width - 32. - if removable { 32. } else { 0. },
                             window,
                         ))
-                        .child(
-                            clickable(("queue-play", i), play, cx)
-                                .absolute()
-                                .left(px(8.))
-                                .top(px(8.))
-                                .size(px(48.))
-                                .bg(rgba(0x00000099))
-                                .justify_center()
-                                .opacity(0.)
-                                .group_hover("queued", |s| s.opacity(1.))
-                                .child(icon("play", 17., INK)),
-                        )
+                        .when(!p.tracks[id].unavailable(), |s| {
+                            s.child(
+                                clickable(("queue-play", i), play, cx)
+                                    .absolute()
+                                    .left(px(8.))
+                                    .top(px(8.))
+                                    .size(px(48.))
+                                    .bg(rgba(0x00000099))
+                                    .justify_center()
+                                    .opacity(0.)
+                                    .group_hover("queued", |s| s.opacity(1.))
+                                    .child(icon("play", 17., INK)),
+                            )
+                        })
                         .when(removable, |s| {
                             s.child(
                                 button("remove", "close", 16., SUB, Cmd::QueueRemove(i), cx)
@@ -4182,7 +4223,9 @@ impl Spot {
                         false,
                     ));
                 }
-                if !self.live.as_ref().is_some_and(live::Live::dj_active) {
+                if !p.tracks[id].unavailable()
+                    && !self.live.as_ref().is_some_and(live::Live::dj_active)
+                {
                     lines.push(("add", tr::add_to_queue().into(), Cmd::QueueAdd(id), false));
                 }
                 if song {

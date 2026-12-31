@@ -8,6 +8,7 @@
   "orchestra": "오케스트라",
   "contributor": "공헌자",
   "language": "언어",
+  "track_unavailable": "재생할 수 없는 곡",
   "no_available_tracks": "이 재생 목록에 재생 가능한 노래가 없습니다",
   "empty_playlist": "이 재생 목록은 빈",
   "select_soloist": "Spotify Connect → Soloist. 다시 시도해봐",

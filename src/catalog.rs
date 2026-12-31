@@ -160,6 +160,8 @@ pub struct Batch {
     pub discovered_on: Vec<Item>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub plays: std::collections::HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub playability: std::collections::HashMap<String, bool>,
     #[serde(default)]
     pub description: String,
     pub bio: String,

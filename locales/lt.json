@@ -8,6 +8,7 @@
   "orchestra": "Orkestra",
   "contributor": "Dalyvautojas",
   "language": "Kalba",
+  "track_unavailable": "Daina nepasiekiama",
   "no_available_tracks": "Šioje įrašų sąraše nėra įrašomų dainų",
   "empty_playlist": "Šis įrašų sąrašas yra tuščias",
   "select_soloist": "Spotify Connect → Soloist. Pabandyk dar kartą",

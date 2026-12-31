@@ -8,6 +8,7 @@
   "orchestra": "Оркестър",
   "contributor": "Приносчик",
   "language": "Език",
+  "track_unavailable": "Песента не е налична",
   "no_available_tracks": "В тази плейлист няма възпроизвеждаеми песни",
   "empty_playlist": "Този плейлист е празен",
   "select_soloist": "Spotify Connect → Soloist. Опитай пак",

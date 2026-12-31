@@ -8,6 +8,7 @@
   "orchestra": "आर्केस्ट्रा",
   "contributor": "योगदानकर्ता",
   "language": "भाषा",
+  "track_unavailable": "गीत उपलब्ध छैन",
   "no_available_tracks": "यस प्लेलिस्टमा कुनै प्ले योग्य गीतहरू छैनन्",
   "empty_playlist": "यो प्लेलिस्ट खाली छ",
   "select_soloist": "Spotify Connect → Soloist. फेरि प्रयास गर्नुहोस्",

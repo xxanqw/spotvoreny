@@ -17,6 +17,8 @@ pub struct Track {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playable: Option<bool>,
     pub artist: String,
     pub album: String,
     pub album_uri: String,
@@ -30,6 +32,11 @@ pub struct Track {
 }
 
 impl Track {
+    // Older snapshots and partial playback updates may have no availability data.
+    pub fn unavailable(&self) -> bool {
+        self.playable == Some(false)
+    }
+
     pub fn artist_link(&self, index: usize) -> Option<(&str, &str)> {
         let (id, name) = self
             .artists
@@ -527,6 +534,12 @@ impl Player {
     pub fn track(&self) -> &Track {
         &self.tracks[self.current]
     }
+    pub fn playable_uris<'a>(&'a self, ids: impl Iterator<Item = &'a Id>) -> Vec<&'a str> {
+        ids.map(|&id| &self.tracks[id])
+            .filter(|t| !t.unavailable())
+            .map(|t| t.uri.as_str())
+            .collect()
+    }
     pub fn like(&mut self, id: Id) {
         let likes = &mut self.prefs.liked;
         if likes.contains(&id) {
@@ -547,7 +560,8 @@ impl Player {
         }
         self.device = to;
     }
-    pub fn start(&mut self, page: Page, order: Vec<Id>, id: Id) {
+    pub fn start(&mut self, page: Page, mut order: Vec<Id>, id: Id) {
+        order.retain(|&i| !self.tracks[i].unavailable());
         let Some(index) = order.iter().position(|i| *i == id) else {
             return;
         };

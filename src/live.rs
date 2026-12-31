@@ -256,10 +256,14 @@ impl Live {
     pub(super) fn intern(&mut self, p: &mut Player, mut t: Track) -> Id {
         if let Some(&id) = self.index.get(&t.uri) {
             let existing = &mut p.tracks[id];
+            // Only a new availability signal can change the catalog decision.
+            if t.playable.is_some() {
+                existing.playable = t.playable;
+            }
             if t.title.is_empty() {
                 return id;
             }
-            // Partial playback updates can omit the catalog's content rating.
+            t.playable = existing.playable;
             t.explicit = t.explicit.or(existing.explicit);
             if t.uri.starts_with("spotify:episode:") {
                 crate::podcast::merge_episode(&mut t, existing);
@@ -1360,13 +1364,7 @@ impl Spot {
                         && let Some(n) = l.pending_liked.take()
                         && (l.status.logged_in || l.devices.remote.is_some())
                     {
-                        let uris = p
-                            .prefs
-                            .liked
-                            .iter()
-                            .skip(n)
-                            .map(|&id| &p.tracks[id].uri)
-                            .collect::<Vec<_>>();
+                        let uris = p.playable_uris(p.prefs.liked.iter().skip(n));
                         if !uris.is_empty() {
                             l.play_on_device(Page::Liked, json!({"uris":uris}));
                         }
@@ -2149,7 +2147,27 @@ impl Spot {
                             || matches!(page,Page::List(i) if p.prefs.playlists[i].uri==l.status.context)))
                 {
                     self.set_playing(!self.playing_or_buffering());
-                } else if let Page::Media(i) = page
+                    return true;
+                }
+                // Keep native Spotify contexts (including their unloaded pages).
+                // Only set an explicit start offset when the first row is blocked.
+                let mut index = index;
+                if index.is_none() && rows.first().is_some_and(|&id| p.tracks[id].unavailable()) {
+                    index = rows.iter().position(|&id| !p.tracks[id].unavailable());
+                    let more = match page {
+                        Page::Media(n) => p.catalog.entries[n].data.next.is_some(),
+                        Page::List(i) => l.loading_list.as_deref().is_some_and(|id| {
+                            p.prefs.playlists[i].uri.strip_prefix("spotify:playlist:") == Some(id)
+                        }),
+                        Page::Liked => l.loading_liked,
+                        _ => false,
+                    };
+                    if index.is_none() && !more {
+                        self.message(tr::track_unavailable());
+                        return true;
+                    }
+                }
+                if let Page::Media(i) = page
                     && !custom
                     && index.is_none()
                     && (p.catalog.entries[i].item.kind.context()
@@ -2199,7 +2217,7 @@ impl Spot {
                 } else {
                     let n = index.unwrap_or_default();
                     let body = if matches!(cmd, QueueJump(_)) {
-                        json!({"uris":p.upcoming.iter().skip(n).copied().map(uri).collect::<Vec<_>>()})
+                        json!({"uris":p.playable_uris(p.upcoming.iter().skip(n))})
                     } else if let Page::Media(i) = page
                         && !custom
                         && p.catalog.entries[i].item.kind.context()
@@ -2212,7 +2230,7 @@ impl Spot {
                     {
                         json!({"context_uri":p.prefs.playlists[i].uri,"offset":{"uri":uri(id)}})
                     } else {
-                        json!({"uris":rows.iter().skip(n).copied().map(uri).collect::<Vec<_>>()})
+                        json!({"uris":p.playable_uris(rows.iter().skip(n))})
                     };
                     if body["uris"].as_array().is_some_and(Vec::is_empty) {
                         self.message(tr::no_tracks())
@@ -2282,6 +2300,7 @@ mod tests {
     };
     use serde_json::Value;
     use serde_json::json;
+    mod availability;
     mod podcasts;
     mod saved_podcasts;
 
@@ -5936,6 +5955,7 @@ mod tests {
         assert!(!l.owned(&p, page));
         p.prefs.playlists[0].owner_id = l.user_id.clone();
         assert!(l.owned(&p, page));
+        p.tracks[2].playable = Some(false);
         l.toggle_mix(&p, page, false);
         assert!(l.smart.order(&p, page).is_some());
         assert!(commands.is_empty() && jobs.is_empty());
@@ -5945,6 +5965,8 @@ mod tests {
         };
         assert_eq!(body["position_ms"], 17000);
         assert_eq!(body["uris"][0], p.track().uri);
+        assert_eq!(body["uris"][1], p.tracks[3].uri);
+        assert_eq!(body["uris"].as_array().unwrap().len(), 2);
         assert!(!l.resume_mix(&p, page));
         p.current = 4;
         p.playing = true;
@@ -5954,6 +5976,7 @@ mod tests {
         };
         assert_eq!(linear["uris"][0], p.track().uri);
         assert_eq!(linear["uris"][1], p.tracks[1].uri);
+        assert_eq!(linear["uris"][2], p.tracks[3].uri);
         assert_eq!(linear["position_ms"], 17000);
         assert!(l.smart.order(&p, page).is_none());
     }

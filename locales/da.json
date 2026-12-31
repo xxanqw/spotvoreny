@@ -8,6 +8,7 @@
   "orchestra": "Orkester",
   "contributor": "Medvirkende",
   "language": "Sprog",
+  "track_unavailable": "Nummeret er ikke tilgængeligt",
   "no_available_tracks": "Der er ingen afspilningsmuligheder på listen",
   "empty_playlist": "Denne spilleliste er tom",
   "select_soloist": "Spotify Connect → Soloist. Prøv igen",

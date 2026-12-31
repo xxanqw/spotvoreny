@@ -8,6 +8,7 @@
   "orchestra": "Orkester",
   "contributor": "Ainuükandja",
   "language": "Keel",
+  "track_unavailable": "Lugu pole saadaval",
   "no_available_tracks": "Selles mängimislistas ei ole mängitavaid laule",
   "empty_playlist": "See mängureist on tühi",
   "select_soloist": "Spotify Connect → Soloist. Proovi uuesti",

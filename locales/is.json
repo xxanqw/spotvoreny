@@ -8,6 +8,7 @@
   "orchestra": "Hljómsveitir",
   "contributor": "Framkvæmdastjóri",
   "language": "Tungumál",
+  "track_unavailable": "Lagið er ekki í boði",
   "no_available_tracks": "Engin leikaleg lög á þessum leikaöflunni",
   "empty_playlist": "Þessi leikirlist er tóm",
   "select_soloist": "Spotify Connect → Soloist. Prófaðu aftur",

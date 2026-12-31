@@ -8,6 +8,7 @@
   "orchestra": "Orchester",
   "contributor": "Mitwirkender",
   "language": "Sprache",
+  "track_unavailable": "Titel nicht verfügbar",
   "no_available_tracks": "Keine spielbaren Songs in dieser Playlist",
   "empty_playlist": "Diese Wiedergabeliste ist leer",
   "select_soloist": "Spotify Connect → Soloist. Versuchen Sie es noch einmal",

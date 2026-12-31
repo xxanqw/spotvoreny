@@ -8,6 +8,7 @@
   "orchestra": "Orkester",
   "contributor": "Bidragsberettigede",
   "language": "Språk",
+  "track_unavailable": "Låten er ikke tilgjengelig",
   "no_available_tracks": "Ingen spillbare sanger i denne spillelisten",
   "empty_playlist": "Denne spillelisten er tom",
   "select_soloist": "Spotify Connect → Soloist. Prøv igjen",

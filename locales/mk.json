@@ -8,6 +8,7 @@
   "orchestra": "Оркеста",
   "contributor": "Дополнител",
   "language": "Јазик",
+  "track_unavailable": "Песната не е достапна",
   "no_available_tracks": "Нема играни песни во оваа списка",
   "empty_playlist": "Оваа списка е празна",
   "select_soloist": "Spotify Connect → Soloist. Пробај уште еднаш",

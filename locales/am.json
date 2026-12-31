@@ -8,6 +8,7 @@
   "orchestra": "ኦርኬስትራ",
   "contributor": "አስተዋፅዖ",
   "language": "ቋንቋ",
+  "track_unavailable": "ትራኩ አይገኝም",
   "no_available_tracks": "በዚህ የመጫወቻ ዝርዝር ውስጥ የሚጫወቱ ዘፈኖች የሉም",
   "empty_playlist": "ይህ የመጫወቻ ዝርዝር ባዶ ነው",
   "select_soloist": "Spotify Connect → Soloist. እንደገና ሞክር",

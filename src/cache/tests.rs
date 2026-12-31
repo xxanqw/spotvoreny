@@ -229,7 +229,7 @@ fn interrupted_and_inconsistent_loads_never_replace_a_complete_cache() {
     assert_eq!(db.begin(&c, T, &tx, false), Plan::Fetch);
     db.page(&c, 0, &page(100, 0, 0), T, &tx).unwrap();
     assert_eq!(db.begin(&c, T, &tx, false), Plan::Ready);
-    assert!(db.store.read::<Saved>("liked").is_none());
+    assert!(db.store.read::<Saved>(&c.key()).is_none());
     db.cancel(&c);
     assert_eq!(load(&mut db, T, c.clone(), 100, 0).0, 2);
     assert_eq!(db.begin(&c, T + LIBRARY_TTL, &tx, false), Plan::Fetch);
@@ -243,7 +243,7 @@ fn interrupted_and_inconsistent_loads_never_replace_a_complete_cache() {
         db.page(&c, 50, &page(99, 50, 0), T + LIBRARY_TTL, &tx)
             .is_err()
     );
-    let saved = db.store.read::<Saved>("liked").unwrap();
+    let saved = db.store.read::<Saved>(&c.key()).unwrap();
     assert_eq!(saved.tracks.len(), 100);
     assert_eq!(saved.tracks[3].title, "Song 3");
 }
@@ -287,6 +287,8 @@ fn playlists_reuse_snapshots_across_restarts_and_refresh_on_change() {
         Plan::CheckRevision
     );
     assert!(db.check_revision(&list, "a", T + 86400 + LIBRARY_TTL));
+    let mut expired = library(T + FULL_SYNC, "a");
+    assert_eq!(expired.begin(&list, T + FULL_SYNC, &tx, false), Plan::Fetch);
     let mut db = library(T + 2 * 86400, "b");
     assert_eq!(db.contains_track(ID, &uri, T + 2 * 86400), None);
     assert_eq!(load(&mut db, T + 2 * 86400, list.clone(), 74, 0).0, 2);

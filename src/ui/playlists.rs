@@ -477,26 +477,31 @@ impl Spot {
                     .gap(px(18.))
                     .justify_center()
                     .child(arrow(false))
-                    .child(
-                        clickable(
-                            "preview-play",
-                            if active {
-                                Cmd::Toggle
-                            } else {
-                                Cmd::Choose(index)
-                            },
-                            cx,
+                    .when(t.unavailable(), |s| {
+                        s.child(unavailable_badge(true).h(px(44.)))
+                    })
+                    .when(!t.unavailable(), |s| {
+                        s.child(
+                            clickable(
+                                "preview-play",
+                                if active {
+                                    Cmd::Toggle
+                                } else {
+                                    Cmd::Choose(index)
+                                },
+                                cx,
+                            )
+                            .size(px(44.))
+                            .rounded_full()
+                            .bg(rgb(GREEN))
+                            .justify_center()
+                            .child(icon(
+                                if active { "pause" } else { "play" },
+                                20.,
+                                SIDE,
+                            )),
                         )
-                        .size(px(44.))
-                        .rounded_full()
-                        .bg(rgb(GREEN))
-                        .justify_center()
-                        .child(icon(
-                            if active { "pause" } else { "play" },
-                            20.,
-                            SIDE,
-                        )),
-                    )
+                    })
                     .child(arrow(true)),
             );
         self.menu_overlay(card, true, cx)

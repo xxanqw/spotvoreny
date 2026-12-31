@@ -8,6 +8,7 @@
   "orchestra": "Orkester",
   "contributor": "Bidragsgivare",
   "language": "Språk",
+  "track_unavailable": "Låten är inte tillgänglig",
   "no_available_tracks": "Inga spelabara låtar i den här spellistan",
   "empty_playlist": "Den här spellistan är tom",
   "select_soloist": "Spotify Connect → Soloist. Försök igen",

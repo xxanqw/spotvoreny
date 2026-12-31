@@ -8,6 +8,7 @@
   "orchestra": "オーケストラ",
   "contributor": "貢献者",
   "language": "言語",
+  "track_unavailable": "この曲は再生できません",
   "no_available_tracks": "この再生リストには再生可能な曲はない",
   "empty_playlist": "この再生リストは空いている",
   "select_soloist": "Spotify Connect → Soloist. もう一度やってみてください",

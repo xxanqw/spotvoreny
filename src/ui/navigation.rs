@@ -154,7 +154,7 @@ impl Spot {
 
     // Both side columns use the same visible order as opening a page. A row
     // number therefore selects the right song even if some tracks are hidden.
-    fn page_tracks(&self, page: Page) -> impl Iterator<Item = Id> + '_ {
+    pub(crate) fn page_tracks(&self, page: Page) -> impl Iterator<Item = Id> + '_ {
         let p = &self.player;
         let mut hidden = None;
         let mut limit = usize::MAX;
@@ -316,7 +316,11 @@ impl Spot {
                 let track = &p.tracks[id];
                 (
                     track.title.as_str(),
-                    track.artist.clone(),
+                    if track.unavailable() {
+                        tr::track_unavailable().into()
+                    } else {
+                        track.artist.clone()
+                    },
                     track_art(track, 40.),
                     Cmd::PreviousTrack(index, id),
                 )
@@ -479,7 +483,7 @@ impl Spot {
                     track_art(t, d),
                     t.title.as_str(),
                     t.artist.clone(),
-                    Some(cmd),
+                    (!t.unavailable()).then_some(cmd),
                     Some(Popup::Track(id)),
                 )
             }
@@ -582,6 +586,10 @@ impl Spot {
                 .gap(px(8.))
                 .flex_none()
                 .py(px(6.))
+                .when(
+                    matches!(item, Preview::Track(id) if p.tracks[id].unavailable()),
+                    |s| s.child(unavailable_badge(true)),
+                )
                 .when_some(play, |s, cmd| {
                     let playing = p.playing && matches!(cmd, Cmd::Toggle);
                     s.child(
@@ -644,7 +652,16 @@ impl Spot {
                             .h(px(42.))
                             .flex_none()
                             .child(track_art(track, 36.))
-                            .child(label(track.title.clone(), 14., INK).min_w_0().flex_1())
+                            .child(
+                                label(
+                                    track.title.clone(),
+                                    14.,
+                                    if track.unavailable() { SUB } else { INK },
+                                )
+                                .min_w_0()
+                                .flex_1(),
+                            )
+                            .when(track.unavailable(), |s| s.child(unavailable_badge(true)))
                             .child(label(track.display_duration(), 12., SUB)),
                     );
                 }

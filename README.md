@@ -34,6 +34,8 @@ You can also download the x86_64 Arch package from [GitHub Releases](https://git
 
 ## Playback and navigation
 
+Tracks that Spotify marks as unavailable stay in their original positions with a **Track unavailable** label. In narrow lists, hover over the crossed circle to see the label. Spotvoreny skips these tracks when building a queue.
+
 Search by display name and choose **Profiles** to see matching listeners. You can also paste a Spotify profile link or `spotify:user:` URI. Open a profile to browse its public playlists.
 
 The **Music video** label in **Now Playing** and the expanded player indicates that Spotify lists a video for the current song.

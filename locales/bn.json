@@ -8,6 +8,7 @@
   "orchestra": "অর্কেস্টার",
   "contributor": "অবদানকারী",
   "language": "ভাষা",
+  "track_unavailable": "গানটি উপলভ্য নয়",
   "no_available_tracks": "এই প্লেলিস্টে কোন প্লেযোগ্য গান নেই",
   "empty_playlist": "এই প্লেলিস্টটি খালি",
   "select_soloist": "Spotify Connect → Soloist. আবার চেষ্টা করো",

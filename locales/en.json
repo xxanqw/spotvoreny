@@ -8,6 +8,7 @@
   "orchestra": "Orchestra",
   "contributor": "Contributor",
   "language": "Language",
+  "track_unavailable": "Track unavailable",
   "no_available_tracks": "No playable tracks in this playlist",
   "empty_playlist": "This playlist is empty",
   "select_soloist": "Select Soloist in Spotify Connect and try again",

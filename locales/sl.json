@@ -8,6 +8,7 @@
   "orchestra": "Orkester",
   "contributor": "Sodelovalec",
   "language": "Jezik",
+  "track_unavailable": "Skladba ni na voljo",
   "no_available_tracks": "V tem seznamu ni igranjih pesmi",
   "empty_playlist": "Ta seznam je prazen",
   "select_soloist": "Spotify Connect → Soloist. Poskusite še enkrat",

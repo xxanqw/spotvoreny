@@ -8,6 +8,7 @@
   "orchestra": "乐团",
   "contributor": "贡献者",
   "language": "语言",
+  "track_unavailable": "歌曲不可用",
   "no_available_tracks": "在这个播放列表中没有可播放的歌曲",
   "empty_playlist": "这个播放列表是空的",
   "select_soloist": "Spotify Connect → Soloist. 再试一次",

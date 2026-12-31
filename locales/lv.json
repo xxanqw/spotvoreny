@@ -8,6 +8,7 @@
   "orchestra": "Orķestra",
   "contributor": "Pievienojums",
   "language": "Valoda",
+  "track_unavailable": "Dziesma nav pieejama",
   "no_available_tracks": "Šajā playlistā nav spēlējamo dziesmu",
   "empty_playlist": "Šis playlistas ir tuvs",
   "select_soloist": "Spotify Connect → Soloist. Izdzīvojiet vēlreiz",

@@ -8,6 +8,7 @@
   "orchestra": "Orkesteri",
   "contributor": "Toimittaja",
   "language": "Kieli",
+  "track_unavailable": "Kappale ei ole saatavilla",
   "no_available_tracks": "Tässä levylistassa ei ole lauluja",
   "empty_playlist": "Tämä levylistä on tyhjä",
   "select_soloist": "Spotify Connect → Soloist. Yritä uudestaan",

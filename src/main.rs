@@ -1542,6 +1542,27 @@ impl Spot {
         }
         self.playlist_menu.dismiss.take();
         self.playlist_menu.child = None;
+        // Check the actual selection before starting a device, changing the
+        // current queue or recording a search result. Keep display indices intact.
+        let target = match cmd {
+            Choose(i) => self.rows.get(i).copied(),
+            PlayFrom(page, Some(i)) => self.page_tracks(page).nth(i),
+            PlaySingle(id) | QueueAdd(id) => Some(id),
+            QueueJump(i) => self
+                .player
+                .manual
+                .iter()
+                .chain(&self.player.upcoming)
+                .nth(i)
+                .copied(),
+            _ => None,
+        };
+        if target.is_some_and(|id| self.player.tracks[id].unavailable()) {
+            self.popup = None;
+            self.message(tr::track_unavailable());
+            cx.notify();
+            return;
+        }
         self.remember_result(cmd);
         if let Go(page @ Page::Media(n)) = cmd
             && self.player.catalog.entries[n].item.kind == Kind::Audiobook
@@ -1996,7 +2017,11 @@ impl Spot {
                     && ids.contains(&self.player.current)
                 {
                     self.player.playing ^= true
-                } else if let Some(&id) = ids.get(index.unwrap_or_default()) {
+                } else if let Some(&id) = ids
+                    .iter()
+                    .skip(index.unwrap_or_default())
+                    .find(|&&id| !self.player.tracks[id].unavailable())
+                {
                     self.player.start(page, ids, id)
                 } else {
                     self.message(tr::no_tracks())
@@ -2064,7 +2089,8 @@ impl Spot {
                 self.message(tr::queued())
             }
             AppendList => {
-                let ids = self.visible(cx);
+                let mut ids = self.visible(cx);
+                ids.retain(|&id| !self.player.tracks[id].unavailable());
                 self.player.manual.extend(ids);
                 self.message(tr::queued())
             }

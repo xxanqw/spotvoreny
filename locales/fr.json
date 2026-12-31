@@ -8,6 +8,7 @@
   "orchestra": "Orchestre",
   "contributor": "Contributeur",
   "language": "Langue",
+  "track_unavailable": "Titre indisponible",
   "no_available_tracks": "Aucune chanson jouable dans cette liste de lecture",
   "empty_playlist": "Cette playlist est vide",
   "select_soloist": "Spotify Connect → Soloist. Essayez encore",

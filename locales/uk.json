@@ -8,6 +8,7 @@
   "orchestra": "Оркестр",
   "contributor": "Учасник",
   "language": "Мова",
+  "track_unavailable": "Трек недоступний",
   "no_available_tracks": "У плейлісті немає доступних треків",
   "empty_playlist": "Плейліст порожній",
   "select_soloist": "Вибери Soloist у Spotify Connect і спробуй знову",

@@ -159,26 +159,28 @@ impl Live {
         let Some(list) = p.prefs.playlists.get(i) else {
             return false;
         };
-        if p.source != page || (!p.playing && self.smart.resume.as_ref() != Some(&list.uri)) {
+        if p.source != page
+            || p.track().unavailable()
+            || (!p.playing && self.smart.resume.as_ref() != Some(&list.uri))
+        {
             return false;
         }
         self.smart.resume = None;
         let mixed = self.smart.order(p, page);
         let order = mixed.unwrap_or(&list.tracks);
-        let position = order.iter().position(|&id| id == p.current);
-        let mut body = if let Some(pos) = position {
-            if mixed.is_some() {
-                json!({"uris":order.iter().map(|&id|&p.tracks[id].uri).collect::<Vec<_>>(),"offset":{"position":pos}})
-            } else {
-                json!({"context_uri":list.uri,"offset":{"position":pos}})
-            }
+        let mut body = if mixed.is_none()
+            && let Some(pos) = order.iter().position(|&id| id == p.current)
+        {
+            json!({"context_uri":list.uri,"offset":{"position":pos}})
         } else {
-            // The currently playing recommendation is no longer in the new
-            // order. Finish it at the same position before the original songs.
-            let uris = std::iter::once(&p.track().uri)
-                .chain(order.iter().map(|&id| &p.tracks[id].uri))
-                .collect::<Vec<_>>();
-            json!({"uris":uris})
+            let mut uris = p.playable_uris(order.iter());
+            if let Some(pos) = uris.iter().position(|&uri| uri == p.track().uri) {
+                json!({"uris":uris,"offset":{"position":pos}})
+            } else {
+                // Finish a recommendation that is no longer in the new order.
+                uris.insert(0, &p.track().uri);
+                json!({"uris":uris})
+            }
         };
         body["position_ms"] = json!(
             self.status
@@ -250,13 +252,20 @@ impl Live {
             .collect();
         let unique = tracks
             .iter()
-            .filter(|t| account::track_id(&t.uri).is_some() && known.insert(t.uri.as_str()))
+            .filter(|t| {
+                !t.unavailable()
+                    && account::track_id(&t.uri).is_some()
+                    && known.insert(t.uri.as_str())
+            })
             .take(p.prefs.playlists[i].tracks.len().div_ceil(3))
             .cloned()
             .collect::<Vec<_>>();
         let candidates = unique
             .into_iter()
-            .map(|t| self.intern_recent(p, t))
+            .filter_map(|t| {
+                let id = self.intern_recent(p, t);
+                (!p.tracks[id].unavailable()).then_some(id)
+            })
             .collect();
         let mix = Mix::new(
             &p.prefs.playlists[i],

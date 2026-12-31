@@ -8,6 +8,7 @@
   "orchestra": "Orquestra",
   "contributor": "Contribuent",
   "language": "Idioma",
+  "track_unavailable": "Cançó no disponible",
   "no_available_tracks": "No hi ha cançons reproducibles en aquesta llista de reproducció",
   "empty_playlist": "Aquesta llista de reproducció és buit",
   "select_soloist": "Spotify Connect → Soloist. Torneu a intentar-ho",

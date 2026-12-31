@@ -8,6 +8,7 @@
   "orchestra": "Nhạc nhạc",
   "contributor": "Người đóng góp",
   "language": "Ngôn ngữ",
+  "track_unavailable": "Bài hát không khả dụng",
   "no_available_tracks": "Không có bài hát có thể chơi trong danh sách chơi này",
   "empty_playlist": "Danh sách chơi này trống",
   "select_soloist": "Spotify Connect → Soloist. Hãy thử lại",

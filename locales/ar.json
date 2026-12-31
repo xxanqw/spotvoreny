@@ -8,6 +8,7 @@
   "orchestra": "الفرقة",
   "contributor": "المساهمة",
   "language": "اللغة",
+  "track_unavailable": "الأغنية غير متاحة",
   "no_available_tracks": "لا توجد أغاني قابلة للعب في هذه القائمة",
   "empty_playlist": "هذه القائمة فارغة",
   "select_soloist": "Spotify Connect → Soloist. حاول مرة أخرى",

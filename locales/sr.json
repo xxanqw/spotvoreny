@@ -8,6 +8,7 @@
   "orchestra": "Оркестр",
   "contributor": "Доносиоц",
   "language": "Jezik",
+  "track_unavailable": "Песма није доступна",
   "no_available_tracks": "У овој листи не може да се играју песме",
   "empty_playlist": "Ова листа је празна",
   "select_soloist": "Spotify Connect → Soloist. Покушај поново",

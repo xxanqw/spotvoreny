@@ -322,10 +322,18 @@ async fn partner(session: &Session, body: &Value) -> Result<Value> {
     Ok(data)
 }
 fn track_row(t: librespot_metadata::Track) -> Option<Track> {
+    // Missing files alone are inconclusive. An empty country allowlist
+    // with no alternate recording is how TRACK_V4 reports a withdrawn song.
+    let restricted = t.files.is_empty()
+        && t.alternatives.is_empty()
+        && t.restrictions
+            .iter()
+            .any(|r| r.countries_allowed.as_ref().is_some_and(Vec::is_empty));
     Some(Track {
         uri: t.id.to_uri().ok()?,
         title: t.name,
         explicit: Some(t.is_explicit),
+        playable: restricted.then_some(false),
         artist: t
             .artists
             .iter()
@@ -525,6 +533,26 @@ fn play_counts(rows: &Value) -> HashMap<String, u64> {
             Some((uri.to_owned(), number(&t["playcount"])?))
         })
         .collect()
+}
+
+fn playability(rows: &Value) -> HashMap<String, bool> {
+    items(rows)
+        .filter_map(|row| {
+            let t = &row["track"];
+            let uri = t["uri"].as_str()?;
+            crate::account::track_id(uri)?;
+            Some((uri.to_owned(), t["playability"]["playable"].as_bool()?))
+        })
+        .collect()
+}
+
+fn apply_playability(tracks: &mut [Track], flags: &HashMap<String, bool>) {
+    // Page order can differ, especially when Spotify relinks a recording.
+    for t in tracks {
+        if let Some(&playable) = flags.get(&t.uri) {
+            t.playable = Some(playable && !t.unavailable());
+        }
+    }
 }
 
 fn gallery(visuals: &Value) -> Vec<String> {
@@ -1113,7 +1141,9 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
             }
         });
         if let Ok(data) = response {
-            b.plays = play_counts(&data["data"]["albumUnion"]["tracksV2"]["items"]);
+            let rows = &data["data"]["albumUnion"]["tracksV2"]["items"];
+            b.plays = play_counts(rows);
+            b.playability = playability(rows);
         }
         let Some(album) = album else {
             return Ok(b);
@@ -1146,11 +1176,13 @@ pub async fn metadata(session: &Session, uri: &str, offset: usize) -> Result<Bat
         let related_query = artist_query(uri, true);
         let overview_tracks = async {
             let overview = partner(session, &overview_query).await.unwrap_or_default();
-            let keys = items(&overview["data"]["artistUnion"]["discography"]["topTracks"]["items"])
+            let rows = &overview["data"]["artistUnion"]["discography"]["topTracks"]["items"];
+            let keys = items(rows)
                 .filter_map(|row| SpotifyUri::from_uri(row["track"]["uri"].as_str()?).ok())
                 .take(10)
                 .collect();
-            let popular = tracks(session, keys).await;
+            let mut popular = tracks(session, keys).await;
+            apply_playability(&mut popular, &playability(rows));
             (overview, popular)
         };
         let (meta, (overview, popular), related) = tokio::join!(
@@ -1576,6 +1608,7 @@ impl Spotify {
                             .await
                         {
                             b.plays = extra.plays;
+                            apply_playability(&mut b.tracks, &extra.playability);
                             if let Some(meta) = extra.releases.remove(&m.uri)
                                 && let Some(release) = b.releases.get_mut(&m.uri)
                             {
@@ -1735,6 +1768,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let song = &rows["request-key"];
         assert_eq!(song.title, "First");
+        assert!(!song.unavailable());
         assert!(song.image.ends_with(&"03".repeat(20)));
         assert!(song.thumbnail.ends_with(&"04".repeat(20)));
     }
@@ -1804,6 +1838,55 @@ mod tests {
         )
         .await;
         assert_eq!(positions, [0, 3, 4]);
+    }
+
+    #[test]
+    fn restricted_metadata_allows_alternate_recordings() {
+        use librespot_protocol::metadata;
+        let mut track = metadata::Track::new();
+        track.set_gid(vec![1; 16]);
+        let album = track.album.mut_or_insert_default();
+        album.set_gid(vec![2; 16]);
+        album.date.mut_or_insert_default().set_year(2026);
+        let mut restriction = metadata::Restriction::new();
+        restriction.set_countries_allowed(String::new());
+        track.restriction.push(restriction);
+        let parse = |t: &metadata::Track| {
+            track_row(librespot_metadata::Track::try_from(t).unwrap()).unwrap()
+        };
+        assert!(parse(&track).unavailable());
+        let mut alternate = metadata::Track::new();
+        alternate.set_gid(vec![3; 16]);
+        track.alternative.push(alternate);
+        assert!(!parse(&track).unavailable());
+    }
+
+    #[test]
+    fn album_playability_matches_by_uri_without_hiding_tracks_or_using_play_counts() {
+        let album = json!({"name":"Album","uri":"spotify:album:2KSCZ4B1q3YqOKMBKsjA0a"});
+        let card = item(&album, Kind::Album, String::new(), String::new()).unwrap();
+        let dental = "spotify:track:2L83xcI0jiClBPjQuUacd0";
+        let arson = "spotify:track:528Jal73xVTyEEyuFarhOc";
+        let toolbox = "spotify:track:5o5uX4biCzljhgghl2uQ28";
+        let page = json!({"items":[
+            {"uri":toolbox,"name":"Toolbox"},
+            {"uri":dental,"name":"Dental Floss","duration_ms":177000},
+            {"uri":arson,"name":"Arson","is_playable":true}
+        ]});
+        let mut batch = album_tracks(&page, &card, &album, 0).unwrap();
+        let rows = json!([
+            {"track":{"uri":arson,"playcount":"0"}},
+            {"track":{"uri":toolbox,"playability":{"playable":true}}},
+            {"track":{"uri":dental,"playability":{"playable":false}}}
+        ]);
+        apply_playability(&mut batch.tracks, &playability(&rows));
+        let cached: Batch = serde_json::from_value(serde_json::to_value(batch).unwrap()).unwrap();
+        assert_eq!(cached.tracks.len(), 3);
+        assert_eq!(cached.tracks[0].playable, Some(true));
+        assert_eq!(cached.tracks[1].title, "Dental Floss");
+        assert_eq!(cached.tracks[1].seconds, 177);
+        assert!(cached.tracks[1].unavailable());
+        assert!(!cached.tracks[2].unavailable());
     }
 
     #[test]

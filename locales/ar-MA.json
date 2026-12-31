@@ -8,6 +8,7 @@
   "orchestra": "الأوركسترا",
   "contributor": "المشارك",
   "language": "اللغة",
+  "track_unavailable": "الأغنية ما متوفراش",
   "no_available_tracks": "ما كاين شي أغنية قابلة للعب في القائمة التشغيل",
   "empty_playlist": "هاد القائمة التشغيلية فارغة",
   "select_soloist": "Spotify Connect → Soloist. حاول مرة أخرى",

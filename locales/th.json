@@ -8,6 +8,7 @@
   "orchestra": "ออร์เคสตรา",
   "contributor": "ผู้ร่วมมือ",
   "language": "ภาษา",
+  "track_unavailable": "ไม่สามารถเล่นเพลงนี้ได้",
   "no_available_tracks": "ไม่มีเพลงที่สามารถเล่นได้ในรายการเล่นนี้",
   "empty_playlist": "รายการเล่นนี้ว่างเปล่า",
   "select_soloist": "Spotify Connect → Soloist. ลองอีกที",

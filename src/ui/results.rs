@@ -279,7 +279,8 @@ impl Spot {
                 } else {
                     self.media_content(&self.player.catalog.entries[id].item, 48.)
                 };
-                let play = tab.songs().then_some(Cmd::QuickResult(tab, id, true));
+                let play = (tab.songs() && !self.player.tracks[id].unavailable())
+                    .then_some(Cmd::QuickResult(tab, id, true));
                 menu = menu.child(
                     self.quick_row(i, Cmd::QuickResult(tab, id, false), content, play, cx)
                         .debug_selector(move || format!("suggestion-{i}"))
@@ -311,7 +312,8 @@ impl Spot {
                 .enumerate()
             {
                 let content = self.recent_content(entry, 48.);
-                let play = matches!(entry, Recent::Track(_)).then_some(Cmd::RecentSearch(i, true));
+                let play = matches!(entry, Recent::Track(t) if !t.unavailable())
+                    .then_some(Cmd::RecentSearch(i, true));
                 menu = menu.child(
                     self.quick_row(i, Cmd::RecentSearch(i, false), content, play, cx)
                         .debug_selector(move || format!("quick-search-{i}"))
@@ -403,7 +405,9 @@ impl Spot {
     }
 
     fn track_content(&self, t: &Track, d: f32) -> (Div, String, String) {
-        let caption = if t.uri.starts_with("spotify:episode:") {
+        let caption = if t.unavailable() {
+            tr::track_unavailable().into()
+        } else if t.uri.starts_with("spotify:episode:") {
             format!("{} • {}", tr::episode(), t.artist)
         } else {
             tr::track_by(&t.artist)
@@ -431,7 +435,7 @@ impl Spot {
         let (playable, current) = match entry {
             Recent::Query(_) => (false, false),
             Recent::Track(t) => (
-                true,
+                !t.unavailable(),
                 p.source == Page::Search && p.track().uri == t.uri && p.track().title == t.title,
             ),
             Recent::Media(m) => (
@@ -735,7 +739,9 @@ impl Spot {
         let (cover, title, caption, cmd, play) = if tab.songs() {
             let t = &p.tracks[id];
             let cmd = self.search_play(tab, id);
-            let caption = if tab == Tab::Tracks {
+            let caption = if t.unavailable() {
+                tr::track_unavailable().into()
+            } else if tab == Tab::Tracks {
                 tr::track_by(&t.artist)
             } else {
                 t.artist.clone()
@@ -750,7 +756,7 @@ impl Spot {
                 t.title.clone(),
                 caption,
                 open,
-                Some(cmd),
+                (!t.unavailable()).then_some(cmd),
             )
         } else {
             let m = &p.catalog.entries[id].item;
@@ -881,16 +887,18 @@ impl Spot {
                         .size(px(cover_size))
                         .flex_none()
                         .child(track_art(t, cover_size))
-                        .child(
-                            clickable("preview-play", cmd, cx)
-                                .absolute()
-                                .inset_0()
-                                .justify_center()
-                                .bg(rgba(0x00000088))
-                                .opacity(0.)
-                                .group_hover("preview-song", |s| s.opacity(1.))
-                                .child(icon(if playing { "pause" } else { "play" }, 17., INK)),
-                        ),
+                        .when(!t.unavailable(), |s| {
+                            s.child(
+                                clickable("preview-play", cmd, cx)
+                                    .absolute()
+                                    .inset_0()
+                                    .justify_center()
+                                    .bg(rgba(0x00000088))
+                                    .opacity(0.)
+                                    .group_hover("preview-song", |s| s.opacity(1.))
+                                    .child(icon(if playing { "pause" } else { "play" }, 17., INK)),
+                            )
+                        }),
                 )
                 .child(
                     col()
@@ -899,7 +907,9 @@ impl Spot {
                         .child(label(
                             t.title.clone(),
                             if compact { 16. } else { 15. },
-                            if id == self.player.current {
+                            if t.unavailable() {
+                                SUB
+                            } else if id == self.player.current {
                                 GREEN
                             } else {
                                 INK
@@ -908,6 +918,9 @@ impl Spot {
                         .child(
                             row()
                                 .min_w_0()
+                                .when(t.unavailable(), |s| {
+                                    s.child(unavailable_badge(true).mr(px(4.)))
+                                })
                                 .when(t.explicit == Some(true), |s| {
                                     s.child(explicit_badge().mr(px(4.)))
                                 })

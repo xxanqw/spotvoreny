@@ -8,6 +8,7 @@
   "orchestra": "Orkestar",
   "contributor": "Ponuđivač",
   "language": "Jezik",
+  "track_unavailable": "Pjesma nije dostupna",
   "no_available_tracks": "Nema igranju pjesama u ovoj spisak",
   "empty_playlist": "Ovaj spisak je prazan",
   "select_soloist": "Spotify Connect → Soloist. Pokušaj opet",

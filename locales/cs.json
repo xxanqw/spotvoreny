@@ -8,6 +8,7 @@
   "orchestra": "Orchestra",
   "contributor": "Přispěvatel",
   "language": "Jazyk",
+  "track_unavailable": "Skladba není dostupná",
   "no_available_tracks": "Žádné nahrávací písničky v tomto seznamu",
   "empty_playlist": "Tento přehrávací seznam je prázdný",
   "select_soloist": "Spotify Connect → Soloist. Zkus to znovu",

@@ -626,9 +626,13 @@ impl Spot {
                 Some(i),
                 track_art(t, g.d),
                 t.title.clone(),
-                t.artist.clone(),
+                if t.unavailable() {
+                    tr::track_unavailable().into()
+                } else {
+                    t.artist.clone()
+                },
                 Cmd::Reveal(Page::Recent, i),
-                true,
+                !t.unavailable(),
             )
         } else {
             let m = &p.catalog.entries[i].item;

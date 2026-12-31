@@ -8,6 +8,7 @@
   "orchestra": "Orkestra",
   "contributor": "Tərəfdaş",
   "language": "Dil",
+  "track_unavailable": "Mahnı əlçatan deyil",
   "no_available_tracks": "Bu playlistdə heç bir ifa olunan mahnı yoxdur",
   "empty_playlist": "Bu playlist boşdur",
   "select_soloist": "Spotify Connect → Soloist. Yenə cəhd edin",

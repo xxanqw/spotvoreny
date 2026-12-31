@@ -134,7 +134,7 @@ impl Store {
                     .uri
                     .strip_prefix("spotify:album:")
                     .filter(|id| valid(id))?;
-                return Some((format!("album-v2-{id}-{offset}"), 24 * 3600));
+                return Some((format!("album-v3-{id}-{offset}"), 24 * 3600));
             }
             let id = item
                 .uri
@@ -291,10 +291,10 @@ impl Store {
 impl Collection {
     fn key(&self) -> String {
         match self {
-            Self::Liked => "liked".into(),
+            Self::Liked => "liked-v2".into(),
             Self::Library => "playlists-v2".into(), // includes owner IDs and collaboration flags
             Self::Recent => "recent-v2".into(),     // includes the cursor for older plays
-            Self::List(id) => format!("list-{id}"),
+            Self::List(id) => format!("list-v2-{id}"),
         }
     }
 }
@@ -469,11 +469,12 @@ impl Cache {
             } else {
                 fresh(old.checked, time, ttl)
             };
-            // Older caches predate per-entry authors. Keep them as a preview
-            // while fetching the missing data even on an unchanged snapshot.
-            let missing_credits =
-                matches!(c, Collection::List(_)) && old.credits.len() != old.tracks.len();
-            if hit && !missing_credits {
+            // Availability can change without a playlist edit. Periodically
+            // refresh metadata while keeping the old rows visible.
+            let refresh_tracks = matches!(c, Collection::List(_))
+                && (old.credits.len() != old.tracks.len()
+                    || !fresh(old.full_sync, time, FULL_SYNC));
+            if hit && !refresh_tracks {
                 if *c == Collection::Library {
                     self.versions_at = old.checked;
                     self.versions = old.versions.clone();
@@ -491,11 +492,11 @@ impl Cache {
                 ));
                 load.old_likes = Some(old);
                 load.refreshing = true;
-            } else if missing_credits
+            } else if refresh_tracks
                 || *c == Collection::Recent
                 || matches!(c, Collection::List(_)) && revision.is_none()
             {
-                if !missing_credits && matches!(c, Collection::List(_)) && old.revision.is_some() {
+                if !refresh_tracks && matches!(c, Collection::List(_)) && old.revision.is_some() {
                     plan = Plan::CheckRevision;
                 }
                 // Never append older plays to a snapshot about to be replaced.

@@ -8,6 +8,7 @@
   "orchestra": "Orkeszter",
   "contributor": "Céltevő",
   "language": "Nyelv",
+  "track_unavailable": "A szám nem érhető el",
   "no_available_tracks": "A lejátszólistában nincs lejátható dal",
   "empty_playlist": "Ez a lejátszólistája üres",
   "select_soloist": "Spotify Connect → Soloist. Próbáld meg újra",

@@ -8,6 +8,7 @@
   "orchestra": "Orchestra",
   "contributor": "Contributor",
   "language": "Limbă",
+  "track_unavailable": "Piesă indisponibilă",
   "no_available_tracks": "Nu există cântece care să fie jucate în această listă de jocuri",
   "empty_playlist": "Această listă de reproducere este goală",
   "select_soloist": "Spotify Connect → Soloist. Încearcă din nou",
