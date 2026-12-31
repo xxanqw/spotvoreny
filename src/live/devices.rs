@@ -12,6 +12,7 @@ impl Spot {
         let Some(l) = &mut self.live else { return };
         self.large = false;
         self.queue = false;
+        l.refresh_jam(!l.devices.panel_open);
         l.devices.panel_open = true;
         if l.devices.loading || l.devices.pending.is_some() {
             return;

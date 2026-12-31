@@ -29,6 +29,7 @@ enum Query {
     Episode(String),
     Lyrics(String, Option<String>),
     Dj(String, crate::dj::Action),
+    Jam(crate::jam::Action),
     Audio(String, String, Vec<crate::playback::Setting>),
     Catalog(u64, LookupKind),
 }
@@ -96,6 +97,9 @@ impl Worker {
     }
     pub async fn episode(&mut self, uri: &str) -> Result<Box<crate::podcast::Details>> {
         self.exchange(&Query::Episode(uri.into())).await
+    }
+    pub async fn jam(&mut self, action: crate::jam::Action) -> Result<crate::jam::Outcome> {
+        self.exchange(&Query::Jam(action)).await
     }
     pub async fn dj(
         &mut self,
@@ -369,6 +373,10 @@ pub fn run() -> Result<()> {
                     .block_on(crate::playback::exchange(&session, id, name, changes))
                     .ok();
                 serde_json::to_writer(&mut output, &settings)?
+            }
+            Query::Jam(action) => {
+                let result = rt.block_on(crate::jam::send(&session, action));
+                serde_json::to_writer(&mut output, &result)?
             }
             Query::Dj(device, action) => {
                 let played = rt

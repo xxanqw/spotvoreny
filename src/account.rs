@@ -32,6 +32,7 @@ pub enum Request {
     Mix(crate::mix::Request),
     Contributors(Vec<String>),
     Connect(crate::connect::Job),
+    Jam(u64, crate::jam::Action),
     Discover(Target, usize, Option<Item>),
     SaveItem(usize, Item, bool),
     Login(Login, tokio::sync::oneshot::Receiver<()>),
@@ -144,6 +145,7 @@ pub enum Reply {
     Mix(crate::mix::Rows, bool),
     Contributors(Vec<crate::playlist::credits::User>),
     Connect(crate::connect::Event),
+    Jam(u64, crate::jam::Outcome),
     Preview(Target, Batch),
     Discover(Target, usize, Result<Batch, LoadError>),
     SavedItem(usize, String, Option<bool>),
@@ -320,6 +322,7 @@ struct Account {
     retry_at: Option<tokio::time::Instant>,
     attempts: u32,
     dj_worker: SharedWorker,
+    jam_worker: SharedWorker,
     artist_worker: SharedWorker,
     canvas: crate::canvas_video::Cache,
     lyric_worker: SharedWorker,
@@ -439,6 +442,7 @@ impl Account {
             cache: Default::default(),
             http,
             dj_worker: Default::default(),
+            jam_worker: Default::default(),
             artist_worker: Default::default(),
             artist_task: None,
             search_task: None,
@@ -465,6 +469,7 @@ impl Account {
         self.search_task = None;
         self.catalog_worker = Default::default();
         self.dj_worker = Default::default();
+        self.jam_worker = Default::default();
         self.artist_worker = Default::default();
         if let Some(task) = self.lyrics_task.take() {
             task.abort()
@@ -626,6 +631,7 @@ impl Account {
         self.artist_worker = Default::default();
         self.lyric_worker = Default::default();
         self.dj_worker = Default::default();
+        self.jam_worker = Default::default();
         self.canvas = Default::default();
         self.catalog_worker = crate::metadata::CatalogClient::connected(worker);
 
@@ -691,6 +697,7 @@ impl Account {
             Request::PlayDj(..) | Request::JumpDj(..) | Request::AskDj(..) | Request::Audio(..) => {
                 &self.dj_worker
             }
+            Request::Jam(..) => &self.jam_worker,
             _ => &self.artist_worker,
         }
         .clone();
@@ -748,6 +755,15 @@ async fn take_worker(
 
 impl Api {
     async fn execute(&self, job: Request, auth: Result<()>) -> Option<Request> {
+        if let Request::Jam(key, action) = job {
+            let result = if auth.is_ok() {
+                self.jam(action).await
+            } else {
+                Err(crate::jam::Failure::Offline)
+            };
+            let _ = self.events.send(Reply::Jam(key, result));
+            return None;
+        }
         if let Request::Connect(request) = job {
             let event = request.run(&self.http, &self.access, auth.is_ok()).await;
             let _ = self.events.send(Reply::Connect(event));
@@ -964,6 +980,19 @@ impl Api {
         let result = worker.audio(id, name, changes).await.map_err(|_| error)?;
         *slot = Some(worker);
         result.ok_or(error)
+    }
+    async fn jam(&self, action: crate::jam::Action) -> crate::jam::Outcome {
+        use crate::jam::Failure;
+        let credentials = self.credentials.as_ref().ok_or(Failure::SignIn)?;
+        let mut slot = self.worker.lock().await;
+        let mut worker = take_worker(&mut slot, credentials)
+            .await
+            .map_err(|_| Failure::Offline)?;
+        let result = worker.jam(action).await.map_err(|_| Failure::Unconfirmed)?;
+        if !matches!(result, Err(Failure::SignIn | Failure::Offline)) {
+            *slot = Some(worker);
+        }
+        result
     }
     async fn send_dj(
         &self,

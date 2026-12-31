@@ -13,7 +13,7 @@
 
 An unofficial Spotify desktop client for Linux, built with Rust and GPUI. Choose from 74 languages and regional variants during setup or in Settings. New translations are machine-assisted and may need corrections.
 
-Browse your library, watch podcasts, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles local playback. Spotvoreny requires librespot for Spotify metadata, profile search, lyrics, episode transcripts, chapters, video, Canvas, radio, and DJ.
+Browse your library, watch podcasts, explore mixes, make DJ requests, and follow synced lyrics. Soloist handles local playback. Spotvoreny requires librespot for Spotify metadata, profile search, lyrics, episode transcripts, chapters, video, Canvas, radio, DJ, and Jam.
 
 In a Spotify Blend, hover over a participant’s avatar to see whether Spotify linked them to the song or to the artist. In regular playlists, **Added by** appears only when at least two people have added tracks. Use the column menu to enable **Plays** and select its heading to sort. A dash means the play count is unavailable.
 
@@ -31,6 +31,14 @@ You can also download the x86_64 Arch package from [GitHub Releases](https://git
 2. Launch Spotvoreny, enter your Client ID and Client Secret, then sign in through your browser. Keep your secret private.
 3. For local playback, connect [Soloist](https://developer.spotify.com/dashboard/soloist) with a Premium account and select **Spotvoreny** in Spotify Connect.
 4. Connect librespot with the same Spotify account to finish setup. If you previously skipped this step, Spotvoreny will ask you to complete it on your next launch.
+
+## Spotify Jam (experimental)
+
+1. With [Spotify Premium](https://support.spotify.com/article/jam/), start playback on **Spotvoreny**. Open the **Connect** panel from the device icon next to the volume slider. Check the active device and choose **Start a Jam**.
+2. On a phone using a different Spotify account, scan the QR code or open the copied invitation in the official Spotify app. Choose **Join**. Remote listening requires Premium on the guest account too.
+3. Keep **Connect** open to see the participant list refresh every eight seconds. Ask the guest to add a track and check the queue. To close the session for everyone, select **End Jam** and confirm. Closing the panel leaves the Jam running.
+
+Jam uses Spotify’s undocumented Social Connect service through your existing librespot sign-in. Spotify can restrict access or change the service. Spotvoreny checks the session after starting or ending it. If the result is uncertain, refresh **Connect** before trying again. Only the host sees the invitation and end controls. The QR code is generated locally. Treat the invitation as private.
 
 ## Playback and navigation
 
