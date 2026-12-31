@@ -111,6 +111,9 @@ impl Spot {
             .px(px(8.))
             .pb(px(8.))
             .overflow_y_scroll();
+        if let Some(jam) = self.jam_panel(cx) {
+            list = list.child(jam);
+        }
         if devices.loading {
             for _ in 0..2 {
                 list = list.child(

@@ -8,6 +8,7 @@ mod discovery;
 mod display;
 mod dj;
 mod i18n;
+mod jam;
 use catalog::{Item, Kind, LibraryFilter, Target};
 mod auth;
 mod live;
@@ -133,6 +134,7 @@ enum Command {
     Update,
     Restart,
     Transfer(usize),
+    Jam(jam::Control),
     Artist,
     CollapseNow,
     Lyrics,
@@ -516,6 +518,9 @@ impl Spot {
                         }
                         if let Some(l) = s.live.as_mut() {
                             l.poll_device(now);
+                            if l.poll_jam(now) {
+                                cx.notify();
+                            }
                             if l.requests.tick(now)
                                 || (l.requests.retry_at.is_some()
                                     && matches!(s.popup, Some(Popup::Dj(_))))
@@ -1616,8 +1621,8 @@ impl Spot {
         match cmd {
             SetupKey | FinishSetup | CancelLogin | RetrySession | Reauthorize | LinkSession
             | RetryLyrics | Authorize | WebDashboard | CopyRedirect | Logout | Dashboard
-            | PasteKey | Update | Restart | Transfer(_) | Lyrics | SideLyrics | OpenArtist
-            | OpenTrack(_) | DjJump | DjIdea(_) | DjSend(_) => {}
+            | PasteKey | Update | Restart | Transfer(_) | Jam(_) | Lyrics | SideLyrics
+            | OpenArtist | OpenTrack(_) | DjJump | DjIdea(_) | DjSend(_) => {}
             Submenu(_) | ToggleSaved(_) => unreachable!(),
             ApplySaved => {
                 if let Some(Popup::Saved(id)) = popup {

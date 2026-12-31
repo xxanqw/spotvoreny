@@ -1,4 +1,5 @@
 mod devices;
+mod jams;
 mod podcasts;
 mod smart;
 use super::*;
@@ -36,6 +37,7 @@ pub struct Live {
     pub link: soloist::Link,
     pub status: soloist::Status,
     pub devices: connect::Devices,
+    pub jam: jams::State,
     pub smart: smart::Shuffle,
     api: flume::Sender<Request>,
     index: HashMap<String, Id>,
@@ -155,6 +157,7 @@ impl Live {
             busy: false,
             status: Default::default(),
             devices: Default::default(),
+            jam: Default::default(),
             smart: Default::default(),
             podcasts: Default::default(),
             full_lyrics: false,
@@ -927,6 +930,7 @@ impl Spot {
                     }
                 }
             }
+            Reply::Jam(key, result) => l.jam.receive(key, result),
             Reply::Connect(event) => {
                 if let Some(message) = l.device_event(event, p) {
                     self.message(message);
@@ -1036,6 +1040,7 @@ impl Spot {
                 l.music_videos.clear();
                 self.web.error = None;
                 l.metadata_ready = true;
+                l.jam.reset();
                 l.busy = false;
                 l.cancel = None;
                 l.reset_details();
@@ -1061,6 +1066,7 @@ impl Spot {
                 l.requests = Default::default();
                 self.dj_input.update(cx, |f, _| f.reset());
                 l.devices = Default::default();
+                l.jam.reset();
                 self.audio = Default::default();
                 l.smart = Default::default();
                 l.issue = None;
@@ -1154,6 +1160,7 @@ impl Spot {
                 l.requests = Default::default();
                 self.dj_input.update(cx, |f, _| f.reset());
                 l.devices = Default::default();
+                l.jam.reset();
                 self.audio = Default::default();
                 l.smart = Default::default();
                 l.issue = None;
@@ -1972,6 +1979,7 @@ impl Spot {
             Restart => engine(Control::Restart),
             Open(Popup::Device) => self.open_devices(),
             Transfer(index) => l.transfer(index),
+            Jam(control) => self.jam_control(control, cx),
             OpenArtist => {
                 if let Some(card) = &l.card
                     && account::valid(&card.id)
@@ -2301,6 +2309,7 @@ mod tests {
     use serde_json::Value;
     use serde_json::json;
     mod availability;
+    mod jams;
     mod podcasts;
     mod saved_podcasts;
 

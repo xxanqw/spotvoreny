@@ -19,6 +19,7 @@ pub(crate) use footer_text::FooterText;
 mod home;
 mod intro;
 pub(crate) use home::HomeFilter;
+mod jams;
 mod languages;
 mod library;
 pub(crate) use languages::LanguagePicker;
